@@ -30,7 +30,7 @@ class AdminKeyTable(keys: Map<Int, ByteArray>) {
          */
         val PRODUCTION = AdminKeyTable(
             mapOf(
-                0x01 to "daf8fb8beae09327662cb4ad1c3505f3c45fba6af9c13d7c61e79827f9b312a4".dataFromHexString()!!
+                0x01 to "dada83f076380720009b348a533b2e42ffe0cd91d2418719acb2e4a757e8c579".dataFromHexString()!!
             )
         )
     }
