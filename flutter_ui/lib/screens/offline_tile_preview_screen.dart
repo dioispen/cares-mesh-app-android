@@ -13,8 +13,76 @@ import '../services/offline_public_facility_service.dart';
 import '../services/offline_shelter_service.dart';
 import '../services/taiwan_mbtiles_source.dart';
 
+const Map<PublicFacilityType, Set<String>> _facilitySearchAliases = {
+  PublicFacilityType.fireStation: {'消防', '消防局', '消防隊', 'fire'},
+  PublicFacilityType.policeStation: {'警察', '警察局', '派出所', 'police'},
+  PublicFacilityType.station: {'車站', '火車站', '臺鐵', '台鐵', 'station'},
+  PublicFacilityType.busStop: {'公車站', '公車', 'bus'},
+};
+
+Set<PublicFacilityType> _matchingFacilityTypesForAlias(String normalizedQuery) {
+  return {
+    for (final entry in _facilitySearchAliases.entries)
+      if (entry.value.contains(normalizedQuery)) entry.key,
+  };
+}
+
 class OfflineTilePreviewScreen extends StatefulWidget {
-  const OfflineTilePreviewScreen({super.key});
+  const OfflineTilePreviewScreen({
+    super.key,
+    this.getCurrentPosition,
+    this.positionStream,
+    this.findNearbyShelters,
+    this.findNearbyFacilities,
+  });
+
+  final Future<Position> Function()? getCurrentPosition;
+  final Stream<Position> Function()? positionStream;
+  final Future<List<NearbyShelter>> Function(double latitude, double longitude)?
+  findNearbyShelters;
+  final Future<List<NearbyPublicFacility>> Function(
+    double latitude,
+    double longitude,
+  )?
+  findNearbyFacilities;
+
+  @visibleForTesting
+  static List<NearbyPublicFacility> filterFacilities(
+    Iterable<NearbyPublicFacility> facilities, {
+    PublicFacilityType? typeFilter,
+    required String query,
+    int limit = 40,
+  }) {
+    final normalizedQuery = query.trim().toLowerCase();
+    var filtered = typeFilter == null
+        ? facilities
+        : facilities.where((facility) => facility.location.type == typeFilter);
+
+    if (normalizedQuery.isNotEmpty) {
+      final nameMatches = filtered
+          .where(
+            (facility) =>
+                facility.location.name.toLowerCase().contains(
+                  normalizedQuery,
+                ) ||
+                facility.location.address.toLowerCase().contains(
+                  normalizedQuery,
+                ),
+          )
+          .toList(growable: false);
+      if (nameMatches.isNotEmpty) {
+        filtered = nameMatches;
+      } else {
+        final matchingTypes = _matchingFacilityTypesForAlias(normalizedQuery);
+        filtered = matchingTypes.isEmpty
+            ? const <NearbyPublicFacility>[]
+            : filtered.where(
+                (facility) => matchingTypes.contains(facility.location.type),
+              );
+      }
+    }
+    return filtered.take(limit).toList(growable: false);
+  }
 
   @override
   State<OfflineTilePreviewScreen> createState() =>
@@ -34,6 +102,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   TaiwanMbtilesSource? _source;
   StreamSubscription<Position>? _positionSubscription;
+  int _locationRequestId = 0;
+  int _positionUpdateId = 0;
   Object? _loadError;
   bool _locationLoading = false;
   String? _locationError;
@@ -59,9 +129,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   @override
   void dispose() {
+    _locationRequestId++;
+    _positionUpdateId++;
     _searchController.dispose();
     _dragOffset.dispose();
     unawaited(_positionSubscription?.cancel());
+    _positionSubscription = null;
     unawaited(_source?.close());
     super.dispose();
   }
@@ -91,29 +164,55 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   Future<void> _refreshLocation() async {
     if (!mounted) return;
+    final requestId = ++_locationRequestId;
+    final previousSubscription = _positionSubscription;
+    _positionSubscription = null;
+    unawaited(previousSubscription?.cancel());
     setState(() {
       _locationLoading = true;
       _locationError = null;
     });
     try {
-      final position = await LocationService().getCurrentPosition();
-      if (!mounted) return;
-      await _applyPosition(position, recenter: true);
-      _positionSubscription?.cancel();
-      _positionSubscription = Geolocator.getPositionStream(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-          distanceFilter: 5,
-        ),
-      ).listen((position) => unawaited(_applyPosition(position)));
+      final position =
+          await (widget.getCurrentPosition?.call() ??
+              LocationService().getCurrentPosition());
+      if (!mounted || requestId != _locationRequestId) return;
+      await _applyPosition(position, requestId: requestId, recenter: true);
+      if (!mounted || requestId != _locationRequestId) return;
+      final stream =
+          widget.positionStream?.call() ??
+          Geolocator.getPositionStream(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 5,
+            ),
+          );
+      _positionSubscription = stream.listen(
+        (position) =>
+            unawaited(_handleStreamPosition(position, requestId: requestId)),
+        onError: (Object error, StackTrace stackTrace) {
+          if (!mounted || requestId != _locationRequestId) return;
+          _positionSubscription = null;
+          setState(() {
+            _locationLoading = false;
+            _locationError = _formatLocationStreamError(error);
+          });
+        },
+        onDone: () {
+          if (requestId == _locationRequestId) {
+            _positionSubscription = null;
+          }
+        },
+        cancelOnError: true,
+      );
     } on LocationServiceException catch (error) {
-      if (!mounted) return;
+      if (!mounted || requestId != _locationRequestId) return;
       setState(() {
         _locationLoading = false;
         _locationError = error.message;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || requestId != _locationRequestId) return;
       setState(() {
         _locationLoading = false;
         _locationError = '無法取得目前定位：$error';
@@ -121,20 +220,67 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     }
   }
 
+  Future<void> _handleStreamPosition(
+    Position position, {
+    required int requestId,
+  }) async {
+    try {
+      await _applyPosition(position, requestId: requestId);
+    } catch (error) {
+      if (!mounted || requestId != _locationRequestId) return;
+      setState(() {
+        _locationLoading = false;
+        _locationError = '定位更新失敗：$error';
+      });
+    }
+  }
+
+  String _formatLocationStreamError(Object error) {
+    if (error is LocationServiceException) return error.message;
+    if (error is LocationServiceDisabledException) {
+      return '定位服務已關閉，請重新開啟定位後重試。';
+    }
+    if (error is PermissionDeniedException) {
+      return '定位權限已撤銷，請至系統設定允許定位。';
+    }
+    return '定位更新失敗：$error';
+  }
+
   Future<void> _applyPosition(
     Position position, {
+    required int requestId,
     bool recenter = false,
   }) async {
-    if (!mounted) return;
-    final shelters = await OfflineShelterService.instance.findNearby(
-      latitude: position.latitude,
-      longitude: position.longitude,
-    );
-    final facilities = await OfflinePublicFacilityService.instance.findNearby(
-      latitude: position.latitude,
-      longitude: position.longitude,
-    );
-    if (!mounted) return;
+    if (!mounted || requestId != _locationRequestId) return;
+    final updateId = ++_positionUpdateId;
+    final shelters =
+        await (widget.findNearbyShelters?.call(
+              position.latitude,
+              position.longitude,
+            ) ??
+            OfflineShelterService.instance.findNearby(
+              latitude: position.latitude,
+              longitude: position.longitude,
+            ));
+    if (!mounted ||
+        requestId != _locationRequestId ||
+        updateId != _positionUpdateId) {
+      return;
+    }
+    final facilities =
+        await (widget.findNearbyFacilities?.call(
+              position.latitude,
+              position.longitude,
+            ) ??
+            OfflinePublicFacilityService.instance.findNearby(
+              latitude: position.latitude,
+              longitude: position.longitude,
+            ));
+    if (!mounted ||
+        requestId != _locationRequestId ||
+        updateId != _positionUpdateId) {
+      return;
+    }
     setState(() {
       _position = position;
       _locationLoading = false;
@@ -335,26 +481,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     });
   }
 
-  List<NearbyPublicFacility> get _filteredFacilities {
-    final query = _searchQuery.trim().toLowerCase();
-    var facilities = _nearbyFacilities;
-    if (_facilityTypeFilter != null) {
-      facilities = facilities
-          .where((facility) => facility.location.type == _facilityTypeFilter)
-          .toList(growable: false);
-    }
-    if (query.isNotEmpty) {
-      final nameMatches = facilities
-          .where(
-            (facility) =>
-                facility.location.name.toLowerCase().contains(query) ||
-                facility.location.address.toLowerCase().contains(query),
-          )
-          .toList(growable: false);
-      if (nameMatches.isNotEmpty) facilities = nameMatches;
-    }
-    return facilities.take(40).toList(growable: false);
-  }
+  List<NearbyPublicFacility> get _filteredFacilities =>
+      OfflineTilePreviewScreen.filterFacilities(
+        _nearbyFacilities,
+        typeFilter: _facilityTypeFilter,
+        query: _searchQuery,
+      );
 
   List<NearbyShelter> get _searchedShelters {
     final query = _searchQuery.trim().toLowerCase();
