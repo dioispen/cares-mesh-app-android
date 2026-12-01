@@ -216,6 +216,11 @@ class MeshForegroundService : Service() {
             AppShutdownCoordinator.cancelPendingShutdown()
             isShuttingDown = false
         }
+        // The app was opened again and called the shutdown off (FlutterChatActivity): serve this
+        // intent normally instead of ignoring every one until a kill that will never come.
+        if (isShuttingDown && intent?.action != ACTION_QUIT && !AppShutdownCoordinator.isShutdownPending) {
+            isShuttingDown = false
+        }
         if (isShuttingDown && intent?.action != ACTION_QUIT) {
             return START_NOT_STICKY
         }

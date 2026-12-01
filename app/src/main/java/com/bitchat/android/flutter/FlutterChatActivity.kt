@@ -20,6 +20,8 @@ import com.bitchat.android.experiment.ExperimentTools
 import com.bitchat.android.identity.AdminNoticeRecipientKeyStore
 import com.bitchat.android.mesh.BluetoothMeshService
 import com.bitchat.android.mesh.MeshService
+import com.bitchat.android.service.AppShutdownCoordinator
+import com.bitchat.android.service.MeshForegroundService
 import com.bitchat.android.service.MeshServiceHolder
 import com.bitchat.android.ui.ChatViewModel
 import com.bitchat.android.util.AppConstants
@@ -86,6 +88,11 @@ class FlutterChatActivity : FlutterFragmentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Opened again within the notification quit's shutdown: call it off before anything else,
+        // or the process is killed under the starting UI. Before getOrCreate, so a mesh the
+        // shutdown already stopped is replaced with a fresh one.
+        val resumedFromShutdown = AppShutdownCoordinator.cancelPendingShutdown()
+
         // Resolve the mesh instances before super.onCreate(): when the Activity is recreated,
         // FragmentActivity restores the FlutterFragment inside super.onCreate(), and that calls
         // configureFlutterEngine(), which needs chatViewModel. getOrCreate only constructs the
@@ -129,6 +136,17 @@ class FlutterChatActivity : FlutterFragmentActivity() {
         // A notification tap that started the Activity (cold start). Not when it is recreated:
         // its intent is the one it was first started with, and that tap is already pending.
         if (savedInstanceState == null) receiveNotificationTap(intent)
+
+        if (resumedFromShutdown) restartMeshAfterCancelledShutdown()
+    }
+
+    /**
+     * The cancelled shutdown had already stopped the mesh and the foreground service's
+     * notification; ACTION_START brings both back. Dart's startMesh would too, but only after
+     * setup and sign-in.
+     */
+    private fun restartMeshAfterCancelledShutdown() {
+        try { MeshForegroundService.start(applicationContext) } catch (_: Exception) { }
     }
 
     override fun onDestroy() {
@@ -140,6 +158,7 @@ class FlutterChatActivity : FlutterFragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (AppShutdownCoordinator.cancelPendingShutdown()) restartMeshAfterCancelledShutdown()
         receiveNotificationTap(intent)
     }
 
