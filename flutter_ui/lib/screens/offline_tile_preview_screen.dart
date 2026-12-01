@@ -1107,10 +1107,10 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                       const Icon(Icons.warning_amber_rounded),
                       const SizedBox(width: 8),
                       Expanded(
-                        child: Text(
-                          '瓦片載入失敗：請確認 '
-                          '${TaiwanMbtilesSource.fileName} 已放入 '
-                          '${TaiwanMbtilesSource.directoryName}',
+                        // 可選取，方便使用者複製路徑或回報錯誤原文。
+                        child: SelectableText(
+                          describeMbtilesLoadError(_loadError!),
+                          key: const ValueKey('offline-map-load-error'),
                           style: const TextStyle(fontSize: 12),
                         ),
                       ),
