@@ -4,14 +4,10 @@ import android.app.Application
 import android.os.Process
 import androidx.core.app.NotificationManagerCompat
 import com.bitchat.android.mesh.MeshService
-import com.bitchat.android.net.ArtiTorManager
-import com.bitchat.android.net.TorMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -20,10 +16,17 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Coordinates a full application shutdown:
  * - Stop mesh cleanly
- * - Stop Tor without changing persistent setting
- * - Clear in-memory AppState
  * - Stop foreground service/notification
- * - Kill the process after completion or after a 5s timeout
+ * - Wait for pending conversation writes (at most 5 s)
+ * - Clear in-memory AppState and kill the process
+ *
+ * Tor and Nostr are not touched: CARES runs mesh-only and never starts them (see
+ * BitchatApplication). Stopping a Tor that never ran waited out its whole stop timeout, so every
+ * quit took the full 5 s, during which a relaunch landed in the dying process.
+ *
+ * Until the kill, [cancelPendingShutdown] can call the shutdown off (the app was opened again).
+ * Steps that cannot be undone in-process (PowerManager, AppState) therefore run only after the
+ * wait, right before the kill; the mesh is restarted by MeshForegroundService's ACTION_START.
  */
 object AppShutdownCoordinator {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -31,10 +34,20 @@ object AppShutdownCoordinator {
     @Volatile
     private var shutdownJob: Job? = null
 
-    fun cancelPendingShutdown() {
+    /** Whether a requested shutdown is still on its way to killing the process. */
+    val isShutdownPending: Boolean
+        get() = shutdownJob?.isActive == true
+
+    /**
+     * Calls off a pending shutdown. Returns true when one was pending, so the caller knows the
+     * mesh was stopped and has to be started again.
+     */
+    fun cancelPendingShutdown(): Boolean {
+        val wasPending = isShutdownPending
         shutdownToken.incrementAndGet()
         shutdownJob?.cancel()
         shutdownJob = null
+        return wasPending
     }
 
     fun requestFullShutdownAndKill(
@@ -56,34 +69,22 @@ object AppShutdownCoordinator {
 
             // Stop mesh (best-effort)
             try { mesh?.stopServices() } catch (_: Exception) { }
-            try { com.bitchat.android.nostr.NostrRelayManager.shared.disconnect() } catch (_: Exception) { }
-            try { com.bitchat.android.mesh.PowerManager.getInstance(app).shutdown() } catch (_: Exception) { }
-
-            // Stop Tor temporarily (do not change user setting)
-            val torProvider = ArtiTorManager.getInstance()
-            val torStop = async {
-                try { torProvider.applyMode(app, TorMode.OFF) } catch (_: Exception) { }
-            }
-            val conversationFlush = async {
-                try {
-                    com.bitchat.android.services.AppStateStore
-                        .awaitConversationPersistence()
-                } catch (_: Exception) { }
-            }
-
-            // Clear AppState in-memory store
-            try { com.bitchat.android.services.AppStateStore.clear() } catch (_: Exception) { }
 
             // Stop foreground and clear notification
             try { stopForeground() } catch (_: Exception) { }
             try { notificationManager.cancel(10001) } catch (_: Exception) { }
 
-            // Wait up to 5 seconds for shutdown tasks
+            // Wait up to 5 seconds for pending conversation writes
             withTimeoutOrNull(5000) {
-                try { torStop.await() } catch (_: Exception) { }
-                try { conversationFlush.await() } catch (_: Exception) { }
-                delay(100)
+                try {
+                    com.bitchat.android.services.AppStateStore.awaitConversationPersistence()
+                } catch (_: Exception) { }
             }
+
+            // Past this point the shutdown is committed: nothing below can be undone in-process.
+            if (!isActive || shutdownToken.get() != token) return@launch
+            try { com.bitchat.android.mesh.PowerManager.getInstance(app).shutdown() } catch (_: Exception) { }
+            try { com.bitchat.android.services.AppStateStore.clear() } catch (_: Exception) { }
 
             // Stop the service itself
             if (!isActive || shutdownToken.get() != token) return@launch
