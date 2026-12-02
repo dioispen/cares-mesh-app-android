@@ -1,32 +1,21 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../services/geo_distance.dart';
 import '../services/location_service.dart';
 import '../services/map_viewport_selector.dart';
 import '../services/offline_public_facility_service.dart';
 import '../services/offline_shelter_service.dart';
+import '../services/shelter_query_center.dart';
 import '../services/taiwan_mbtiles_source.dart';
-
-const Map<PublicFacilityType, Set<String>> _facilitySearchAliases = {
-  PublicFacilityType.fireStation: {'消防', '消防局', '消防隊', 'fire'},
-  PublicFacilityType.policeStation: {'警察', '警察局', '派出所', 'police'},
-  PublicFacilityType.station: {'車站', '火車站', '臺鐵', '台鐵', 'station'},
-  PublicFacilityType.busStop: {'公車站', '公車', 'bus'},
-};
-
-Set<PublicFacilityType> _matchingFacilityTypesForAlias(String normalizedQuery) {
-  return {
-    for (final entry in _facilitySearchAliases.entries)
-      if (entry.value.contains(normalizedQuery)) entry.key,
-  };
-}
+import '../widgets/query_center_sheet.dart';
 
 class OfflineTilePreviewScreen extends StatefulWidget {
   const OfflineTilePreviewScreen({
@@ -35,6 +24,7 @@ class OfflineTilePreviewScreen extends StatefulWidget {
     this.positionStream,
     this.loadShelters,
     this.loadFacilities,
+    this.queryCenterNotifier,
   });
 
   static const int maxVisibleShelters = ViewportMarkerSelector.maxShelters;
@@ -44,44 +34,7 @@ class OfflineTilePreviewScreen extends StatefulWidget {
   final Stream<Position> Function()? positionStream;
   final Future<List<ShelterLocation>> Function()? loadShelters;
   final Future<List<PublicFacilityLocation>> Function()? loadFacilities;
-
-  @visibleForTesting
-  static List<NearbyPublicFacility> filterFacilities(
-    Iterable<NearbyPublicFacility> facilities, {
-    PublicFacilityType? typeFilter,
-    required String query,
-    int limit = maxVisibleFacilities,
-  }) {
-    final normalizedQuery = query.trim().toLowerCase();
-    var filtered = typeFilter == null
-        ? facilities
-        : facilities.where((facility) => facility.location.type == typeFilter);
-
-    if (normalizedQuery.isNotEmpty) {
-      final nameMatches = filtered
-          .where(
-            (facility) =>
-                facility.location.name.toLowerCase().contains(
-                  normalizedQuery,
-                ) ||
-                facility.location.address.toLowerCase().contains(
-                  normalizedQuery,
-                ),
-          )
-          .toList(growable: false);
-      if (nameMatches.isNotEmpty) {
-        filtered = nameMatches;
-      } else {
-        final matchingTypes = _matchingFacilityTypesForAlias(normalizedQuery);
-        filtered = matchingTypes.isEmpty
-            ? const <NearbyPublicFacility>[]
-            : filtered.where(
-                (facility) => matchingTypes.contains(facility.location.type),
-              );
-      }
-    }
-    return filtered.take(limit).toList(growable: false);
-  }
+  final ValueNotifier<QueryCenter>? queryCenterNotifier;
 
   @override
   State<OfflineTilePreviewScreen> createState() =>
@@ -92,10 +45,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   static const _minZoom = 10.0;
   static const _maxZoom = 19.0;
   static const _defaultZoom = 15.0;
+  static const _coordinatePinZoom = 16.0;
   static const _initialLatitude = 25.033;
   static const _initialLongitude = 121.5654;
+  static const _longPressDuration = Duration(milliseconds: 500);
+  static const _longPressMoveSlop = 10.0;
 
-  final TextEditingController _searchController = TextEditingController();
   final Map<int, Offset> _activePointers = {};
   final ValueNotifier<Offset> _dragOffset = ValueNotifier(Offset.zero);
   final LinkedHashMap<String, Future<Uint8List?>> _tileLoads = LinkedHashMap();
@@ -113,7 +68,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   Size _mapViewportSize = Size.zero;
   bool _mapViewUpdateScheduled = false;
   bool _pinchZoomChanged = false;
-  String _searchQuery = '';
+  bool _pickMode = false;
+  bool _updatingQueryCenter = false;
+  Timer? _longPressTimer;
+  int? _longPressPointer;
+  Offset? _longPressPosition;
+  double _longPressTotalMovement = 0;
+  int? _markerPointerDownId;
+  bool _longPressTriggered = false;
   PublicFacilityType? _facilityTypeFilter;
   List<ShelterLocation> _allShelters = const [];
   List<PublicFacilityLocation> _allFacilities = const [];
@@ -130,23 +92,86 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   NearbyShelter? _selectedShelter;
   NearbyPublicFacility? _selectedFacility;
 
+  ValueNotifier<QueryCenter> get _queryCenterNotifier =>
+      widget.queryCenterNotifier ?? shelterQueryCenterNotifier;
+
+  QueryCenter get _queryCenter => _queryCenterNotifier.value;
+
+  bool get _hasValidPosition => _position != null && _locationError == null;
+
+  bool get _showInitialLocationOverlay =>
+      !_pickMode &&
+      !_queryCenter.isPinned &&
+      _position == null &&
+      _locationError == null;
+
   @override
   void initState() {
     super.initState();
+    _queryCenterNotifier.addListener(_onExternalQueryCenterChanged);
+    if (_queryCenter case PinnedQueryCenter(
+      :final latitude,
+      :final longitude,
+      :final source,
+    )) {
+      _centerLatitude = latitude;
+      _centerLongitude = longitude;
+      _zoom = source == QueryCenterSource.coordinates
+          ? _coordinatePinZoom
+          : _defaultZoom;
+      _pendingFallbackFit = false;
+    }
     unawaited(_openSource());
     unawaited(_loadOfflineData());
     unawaited(_refreshLocation());
   }
 
   @override
+  void didUpdateWidget(covariant OfflineTilePreviewScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldNotifier =
+        oldWidget.queryCenterNotifier ?? shelterQueryCenterNotifier;
+    final nextNotifier = _queryCenterNotifier;
+    if (oldNotifier != nextNotifier) {
+      oldNotifier.removeListener(_onExternalQueryCenterChanged);
+      nextNotifier.addListener(_onExternalQueryCenterChanged);
+      _recomputeVisibleMarkers();
+    }
+  }
+
+  @override
   void dispose() {
     _locationRequestId++;
-    _searchController.dispose();
+    _cancelLongPress();
+    _queryCenterNotifier.removeListener(_onExternalQueryCenterChanged);
     _dragOffset.dispose();
     unawaited(_positionSubscription?.cancel());
     _positionSubscription = null;
     unawaited(_source?.close());
     super.dispose();
+  }
+
+  void _setQueryCenterValue(QueryCenter next) {
+    _updatingQueryCenter = true;
+    try {
+      _queryCenterNotifier.value = next;
+    } finally {
+      _updatingQueryCenter = false;
+    }
+  }
+
+  void _onExternalQueryCenterChanged() {
+    if (_updatingQueryCenter || !mounted) return;
+    setState(() {
+      if (_queryCenter case PinnedQueryCenter(
+        :final latitude,
+        :final longitude,
+      )) {
+        _centerLatitude = latitude;
+        _centerLongitude = longitude;
+      }
+      _recomputeVisibleMarkers();
+    });
   }
 
   Future<void> _loadOfflineData() async {
@@ -305,18 +330,27 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _position = position;
       _locationLoading = false;
       _locationError = null;
-      if (recenter) {
-        _centerLatitude = position.latitude;
-        _centerLongitude = position.longitude;
-        _zoom = _defaultZoom;
+      if (!_queryCenter.isPinned) {
+        if (recenter) {
+          _centerLatitude = position.latitude;
+          _centerLongitude = position.longitude;
+          _zoom = _defaultZoom;
+        }
+        _recomputeVisibleMarkers(allowFallbackAutoFit: recenter);
       }
-      _recomputeVisibleMarkers(allowFallbackAutoFit: recenter);
     });
   }
 
-  (double, double) get _referencePoint => _position != null
-      ? (_position!.latitude, _position!.longitude)
-      : (_centerLatitude, _centerLongitude);
+  (double, double) get _referencePoint => switch (_queryCenter) {
+    PinnedQueryCenter(:final latitude, :final longitude) => (
+      latitude,
+      longitude,
+    ),
+    FollowGpsQueryCenter() =>
+      _hasValidPosition
+          ? (_position!.latitude, _position!.longitude)
+          : (_centerLatitude, _centerLongitude),
+  };
 
   List<NearbyShelter>? _resolveFallbackNearestShelters(
     double refLat,
@@ -395,7 +429,6 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     );
 
     final (effectiveRefLat, effectiveRefLon) = _referencePoint;
-    final normalizedQuery = _searchQuery.trim().toLowerCase();
 
     final shelterResult = ViewportMarkerSelector.selectSheltersInViewport(
       _allShelters,
@@ -403,72 +436,23 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       referenceLatitude: effectiveRefLat,
       referenceLongitude: effectiveRefLon,
       maxCount: OfflineTilePreviewScreen.maxVisibleShelters,
-      where: normalizedQuery.isEmpty
-          ? null
-          : (shelter) => shelter.name.toLowerCase().contains(normalizedQuery),
     );
     _visibleShelters = shelterResult.items;
     _sheltersTotalInBounds = shelterResult.totalInBounds;
     _sheltersTruncated = shelterResult.isTruncated;
 
-    final facilityResult = _selectVisibleFacilities(
+    final typeFilter = _facilityTypeFilter;
+    final facilityResult = ViewportMarkerSelector.selectFacilitiesInViewport(
+      _allFacilities,
       bounds: bounds,
       referenceLatitude: effectiveRefLat,
       referenceLongitude: effectiveRefLon,
-      normalizedQuery: normalizedQuery,
+      maxCount: OfflineTilePreviewScreen.maxVisibleFacilities,
+      where: typeFilter == null
+          ? null
+          : (facility) => facility.type == typeFilter,
     );
     _visibleFacilities = facilityResult.items;
-  }
-
-  ViewportSelectionResult<NearbyPublicFacility> _selectVisibleFacilities({
-    required GeoBounds bounds,
-    required double referenceLatitude,
-    required double referenceLongitude,
-    required String normalizedQuery,
-  }) {
-    final typeFilter = _facilityTypeFilter;
-    if (normalizedQuery.isEmpty) {
-      return ViewportMarkerSelector.selectFacilitiesInViewport(
-        _allFacilities,
-        bounds: bounds,
-        referenceLatitude: referenceLatitude,
-        referenceLongitude: referenceLongitude,
-        maxCount: OfflineTilePreviewScreen.maxVisibleFacilities,
-        where: typeFilter == null
-            ? null
-            : (facility) => facility.type == typeFilter,
-      );
-    }
-
-    final nameMatches = ViewportMarkerSelector.selectFacilitiesInViewport(
-      _allFacilities,
-      bounds: bounds,
-      referenceLatitude: referenceLatitude,
-      referenceLongitude: referenceLongitude,
-      maxCount: OfflineTilePreviewScreen.maxVisibleFacilities,
-      where: (facility) {
-        if (typeFilter != null && facility.type != typeFilter) return false;
-        return facility.name.toLowerCase().contains(normalizedQuery) ||
-            facility.address.toLowerCase().contains(normalizedQuery);
-      },
-    );
-    if (nameMatches.items.isNotEmpty) return nameMatches;
-
-    final matchingTypes = _matchingFacilityTypesForAlias(normalizedQuery);
-    if (matchingTypes.isEmpty) {
-      return const ViewportSelectionResult(items: [], totalInBounds: 0);
-    }
-    return ViewportMarkerSelector.selectFacilitiesInViewport(
-      _allFacilities,
-      bounds: bounds,
-      referenceLatitude: referenceLatitude,
-      referenceLongitude: referenceLongitude,
-      maxCount: OfflineTilePreviewScreen.maxVisibleFacilities,
-      where: (facility) {
-        if (typeFilter != null && facility.type != typeFilter) return false;
-        return matchingTypes.contains(facility.type);
-      },
-    );
   }
 
   int get _sourceZoom => sourceZoomFor(_zoom);
@@ -493,6 +477,22 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _mapViewportSize.width / 2 + deltaX,
       _mapViewportSize.height / 2 + point.dy - center.dy,
     );
+  }
+
+  (double, double) _unprojectScreenPosition(Offset screenPosition) {
+    final adjusted = screenPosition - _dragOffset.value;
+    final dx = adjusted.dx - _mapViewportSize.width / 2;
+    final dy = adjusted.dy - _mapViewportSize.height / 2;
+    final worldPixels = worldPixelsForZoom(_zoom);
+    final longitude = normalizeLongitude(
+      _centerLongitude + dx / worldPixels * 360.0,
+    );
+    final nextY = (mercatorY(_centerLatitude) + dy / worldPixels).clamp(
+      0.0,
+      1.0,
+    );
+    final latitude = inverseMercatorY(nextY);
+    return (latitude, longitude);
   }
 
   Future<Uint8List?> _tileData(int zoom, int column, int row) {
@@ -557,9 +557,92 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     });
   }
 
+  void _startLongPress(int pointer, Offset position) {
+    _cancelLongPress();
+    _longPressPointer = pointer;
+    _longPressPosition = position;
+    _longPressTotalMovement = 0;
+    _longPressTimer = Timer(_longPressDuration, () {
+      _triggerLongPress(pointer);
+    });
+  }
+
+  void _cancelLongPress() {
+    _longPressTimer?.cancel();
+    _longPressTimer = null;
+    _longPressPointer = null;
+    _longPressPosition = null;
+    _longPressTotalMovement = 0;
+  }
+
+  void _triggerLongPress(int pointer) {
+    if (!mounted ||
+        _pickMode ||
+        _longPressPointer != pointer ||
+        _activePointers.length != 1) {
+      _cancelLongPress();
+      return;
+    }
+    final pressPosition = _longPressPosition;
+    _cancelLongPress();
+    if (pressPosition == null) return;
+
+    final (lat, lon) = _unprojectScreenPosition(pressPosition);
+    final previous = _queryCenter;
+    final pinned = PinnedQueryCenter(
+      latitude: lat,
+      longitude: lon,
+      label: formatCoordinateLabel(lat, lon),
+      source: QueryCenterSource.longPress,
+    );
+
+    _longPressTriggered = true;
+    _dragOffset.value = Offset.zero;
+    _setQueryCenterValue(pinned);
+    setState(() {
+      _pendingFallbackFit = false;
+      _selectedShelter = null;
+      _selectedFacility = null;
+      _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+    });
+    unawaited(HapticFeedback.mediumImpact());
+
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      SnackBar(
+        content: const Text('已將此處設為查詢點'),
+        action: SnackBarAction(
+          label: '復原',
+          onPressed: () => _restoreQueryCenter(previous),
+        ),
+      ),
+    );
+  }
+
+  void _restoreQueryCenter(QueryCenter previous) {
+    if (!mounted) return;
+    _setQueryCenterValue(previous);
+    setState(() {
+      _selectedShelter = null;
+      _selectedFacility = null;
+      _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+    });
+  }
+
   void _onPointerDown(PointerDownEvent event) {
-    if (_activePointers.isNotEmpty) _commitDrag();
+    final startedOnMarker = _markerPointerDownId == event.pointer;
+    _markerPointerDownId = null;
+
+    if (_activePointers.isNotEmpty) {
+      _cancelLongPress();
+      _commitDrag();
+    }
     _activePointers[event.pointer] = event.localPosition;
+
+    if (_activePointers.length == 1 && !_pickMode && !startedOnMarker) {
+      _startLongPress(event.pointer, event.localPosition);
+    }
   }
 
   void _onPointerMove(PointerMoveEvent event) {
@@ -567,6 +650,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     if (previous == null) return;
 
     if (_activePointers.length >= 2) {
+      _cancelLongPress();
       final other = _activePointers.entries
           .where((entry) => entry.key != event.pointer)
           .firstOrNull;
@@ -584,24 +668,45 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           });
         }
       }
-    } else {
-      final dx = event.localPosition.dx - previous.dx;
-      final dy = event.localPosition.dy - previous.dy;
-      _dragOffset.value += Offset(dx, dy);
+    } else if (!_longPressTriggered) {
+      final delta = event.localPosition - previous;
+      if (_longPressPointer == event.pointer) {
+        _longPressTotalMovement += delta.distance;
+        if (_longPressTotalMovement > _longPressMoveSlop) {
+          _cancelLongPress();
+        }
+      }
+      _dragOffset.value += delta;
     }
     _activePointers[event.pointer] = event.localPosition;
   }
 
   void _onPointerUp(PointerUpEvent event) {
+    if (_longPressPointer == event.pointer) _cancelLongPress();
     _activePointers.remove(event.pointer);
     if (_activePointers.length < 2 && _pinchZoomChanged) _commitPinchZoom();
-    if (_activePointers.isEmpty) _commitDrag();
+    if (_activePointers.isEmpty) {
+      if (_longPressTriggered) {
+        _longPressTriggered = false;
+        _dragOffset.value = Offset.zero;
+      } else {
+        _commitDrag();
+      }
+    }
   }
 
   void _onPointerCancel(PointerCancelEvent event) {
+    if (_longPressPointer == event.pointer) _cancelLongPress();
     _activePointers.remove(event.pointer);
     if (_activePointers.length < 2 && _pinchZoomChanged) _commitPinchZoom();
-    if (_activePointers.isEmpty) _commitDrag();
+    if (_activePointers.isEmpty) {
+      if (_longPressTriggered) {
+        _longPressTriggered = false;
+        _dragOffset.value = Offset.zero;
+      } else {
+        _commitDrag();
+      }
+    }
   }
 
   void _commitPinchZoom() {
@@ -637,24 +742,86 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     });
   }
 
-  void _recenter() {
+  void _moveToCurrentPosition() {
+    final position = _position;
+    if (position == null || _locationError != null) return;
     setState(() {
-      if (_position != null) {
-        _centerLatitude = _position!.latitude;
-        _centerLongitude = _position!.longitude;
-      } else {
-        _centerLatitude = _initialLatitude;
-        _centerLongitude = _initialLongitude;
-      }
+      _centerLatitude = position.latitude;
+      _centerLongitude = position.longitude;
       _zoom = _defaultZoom;
-      _recomputeVisibleMarkers(allowFallbackAutoFit: true);
+      _recomputeVisibleMarkers(allowFallbackAutoFit: !_queryCenter.isPinned);
     });
   }
 
-  void _onSearchChanged(String query) {
+  Future<void> _openQueryCenterSheet() async {
+    final action = await showQueryCenterSheet(context);
+    if (!mounted || action == null) return;
+    switch (action) {
+      case QueryCenterSheetSelected(:final center):
+        _applyPinnedFromSheet(center);
+      case QueryCenterSheetStartMapPick():
+        _enterPickMode();
+    }
+  }
+
+  void _applyPinnedFromSheet(PinnedQueryCenter center) {
+    _setQueryCenterValue(center);
     setState(() {
-      _searchQuery = query;
-      _recomputeVisibleMarkers();
+      _pickMode = false;
+      _pendingFallbackFit = false;
+      _selectedShelter = null;
+      _selectedFacility = null;
+      _centerLatitude = center.latitude;
+      _centerLongitude = center.longitude;
+      _zoom = _coordinatePinZoom;
+      _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+    });
+  }
+
+  void _clearQueryCenter() {
+    _setQueryCenterValue(const QueryCenter.followGps());
+    setState(() {
+      _selectedShelter = null;
+      _selectedFacility = null;
+      if (_hasValidPosition) {
+        _centerLatitude = _position!.latitude;
+        _centerLongitude = _position!.longitude;
+        _zoom = _defaultZoom;
+        _recomputeVisibleMarkers(allowFallbackAutoFit: true);
+      } else {
+        _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+      }
+    });
+  }
+
+  void _enterPickMode() {
+    _cancelLongPress();
+    setState(() {
+      _pickMode = true;
+    });
+  }
+
+  void _cancelPickMode() {
+    setState(() {
+      _pickMode = false;
+    });
+  }
+
+  void _confirmMapPick() {
+    _commitDrag();
+    final pinned = PinnedQueryCenter(
+      latitude: _centerLatitude,
+      longitude: _centerLongitude,
+      label: formatCoordinateLabel(_centerLatitude, _centerLongitude),
+      source: QueryCenterSource.mapPick,
+    );
+    _setQueryCenterValue(pinned);
+    setState(() {
+      _pickMode = false;
+      _pendingFallbackFit = false;
+      _selectedShelter = null;
+      _selectedFacility = null;
+      _recomputeVisibleMarkers(allowFallbackAutoFit: false);
     });
   }
 
@@ -690,6 +857,32 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     PublicFacilityType.policeStation => '警察局',
   };
 
+  List<Widget> _buildDistanceLines({
+    required double primaryDistanceMeters,
+    required double targetLatitude,
+    required double targetLongitude,
+  }) {
+    if (_queryCenter.isPinned) {
+      final lines = <Widget>[
+        Text('距離查詢點 ${formatDistanceMeters(primaryDistanceMeters)}'),
+      ];
+      if (_hasValidPosition) {
+        final gpsDistanceMeters = distanceMetersBetween(
+          _position!.latitude,
+          _position!.longitude,
+          targetLatitude,
+          targetLongitude,
+        );
+        lines.add(Text('距離目前位置 ${formatDistanceMeters(gpsDistanceMeters)}'));
+      }
+      return lines;
+    }
+    final referenceLabel = _hasValidPosition ? '目前位置' : '地圖中心';
+    return [
+      Text('距離$referenceLabel ${formatDistanceMeters(primaryDistanceMeters)}'),
+    ];
+  }
+
   Future<void> _showShelterDetails(NearbyShelter shelter) async {
     await showModalBottomSheet<void>(
       context: context,
@@ -708,10 +901,10 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 8),
-              Text(
-                shelter.distanceMeters < 1000
-                    ? '距離${_position != null ? '目前位置' : '地圖中心'} ${shelter.distanceMeters.round()} 公尺'
-                    : '距離${_position != null ? '目前位置' : '地圖中心'} ${(shelter.distanceMeters / 1000).toStringAsFixed(1)} 公里',
+              ..._buildDistanceLines(
+                primaryDistanceMeters: shelter.distanceMeters,
+                targetLatitude: shelter.location.latitude,
+                targetLongitude: shelter.location.longitude,
               ),
               const SizedBox(height: 6),
               Text('緯度 ${shelter.location.latitude.toStringAsFixed(6)}'),
@@ -756,10 +949,10 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 Text(facility.location.address),
               ],
               const SizedBox(height: 8),
-              Text(
-                facility.distanceMeters < 1000
-                    ? '距離${_position != null ? '目前位置' : '地圖中心'} ${facility.distanceMeters.round()} 公尺'
-                    : '距離${_position != null ? '目前位置' : '地圖中心'} ${(facility.distanceMeters / 1000).toStringAsFixed(1)} 公里',
+              ..._buildDistanceLines(
+                primaryDistanceMeters: facility.distanceMeters,
+                targetLatitude: facility.location.latitude,
+                targetLongitude: facility.location.longitude,
               ),
             ],
           ),
@@ -883,171 +1076,398 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     ).showSnackBar(const SnackBar(content: Text('無法開啟資料來源連結')));
   }
 
-  Widget _buildControls() {
+  Widget _buildQueryCenterField() {
+    switch (_queryCenter) {
+      case PinnedQueryCenter(:final label):
+        return Material(
+          color: const Color(0xFFF3E5F5),
+          borderRadius: BorderRadius.circular(10),
+          child: InkWell(
+            key: const ValueKey('query-center-field'),
+            borderRadius: BorderRadius.circular(10),
+            onTap: _openQueryCenterSheet,
+            child: Container(
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xFFCE93D8)),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              padding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '📌 $label',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF4A148C),
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('query-center-clear'),
+                    tooltip: '清除查詢點',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _clearQueryCenter,
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      size: 20,
+                      color: Color(0xFF4A148C),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      case FollowGpsQueryCenter():
+        if (_locationError != null) {
+          return Container(
+            key: const ValueKey('query-center-location-error'),
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFF3E0),
+              border: Border.all(color: const Color(0xFFEF6C00)),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  '⚠ 無法取得定位',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFFE65100),
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  _locationError!,
+                  style: const TextStyle(
+                    color: Color(0xFF795548),
+                    fontSize: 12,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    OutlinedButton(
+                      key: const ValueKey('location-error-retry'),
+                      onPressed: _refreshLocation,
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      child: const Text('重試'),
+                    ),
+                    FilledButton.tonal(
+                      key: const ValueKey('location-error-manual'),
+                      onPressed: _openQueryCenterSheet,
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      child: const Text('手動指定地點'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        }
+        return Material(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(10),
+          child: InkWell(
+            key: const ValueKey('query-center-field'),
+            borderRadius: BorderRadius.circular(10),
+            onTap: _openQueryCenterSheet,
+            child: Container(
+              decoration: BoxDecoration(
+                border: Border.all(color: Colors.black26),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: const Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '📍 目前位置',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  Icon(Icons.edit_rounded, size: 18, color: Colors.black54),
+                ],
+              ),
+            ),
+          ),
+        );
+    }
+  }
+
+  Widget _buildControlPanel() {
+    return Material(
+      color: Colors.white.withValues(alpha: 0.96),
+      elevation: 4,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildQueryCenterField(),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                const Icon(
+                  Icons.health_and_safety_rounded,
+                  size: 18,
+                  color: Color(0xFFB45F42),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '畫面內避難所 $_sheltersTotalInBounds 處',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ),
+            if (_sheltersTruncated)
+              const Padding(
+                padding: EdgeInsets.only(top: 2),
+                child: Text(
+                  '僅顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處，放大地圖以顯示更多避難所',
+                  key: ValueKey('shelter-zoom-in-hint'),
+                  style: TextStyle(color: Color(0xFF9A6700), fontSize: 12),
+                ),
+              ),
+            if (_fallbackNearestDistanceMeters != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  '最近的避難所在 ${(_fallbackNearestDistanceMeters! / 1000).toStringAsFixed(1)} 公里外',
+                  key: const ValueKey('shelter-fallback-distance-hint'),
+                  style: const TextStyle(
+                    color: Color(0xFF9A6700),
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            const SizedBox(height: 6),
+            SizedBox(
+              height: 38,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: [
+                  ChoiceChip(
+                    label: const Text('全部'),
+                    selected: _facilityTypeFilter == null,
+                    onSelected: (_) => _selectFacilityType(null),
+                  ),
+                  const SizedBox(width: 6),
+                  for (final type in const [
+                    PublicFacilityType.fireStation,
+                    PublicFacilityType.policeStation,
+                    PublicFacilityType.station,
+                    PublicFacilityType.busStop,
+                  ]) ...[
+                    ChoiceChip(
+                      avatar: Icon(
+                        _facilityIcon(type),
+                        size: 16,
+                        color: _facilityColor(type),
+                      ),
+                      label: Text(_facilityTypeLabel(type)),
+                      selected: _facilityTypeFilter == type,
+                      onSelected: (_) => _selectFacilityType(type),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                ],
+              ),
+            ),
+            if (_shelterLoadError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  _shelterLoadError!,
+                  key: const ValueKey('shelter-load-error'),
+                  style: const TextStyle(
+                    color: Color(0xFF9A6700),
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            if (_facilityLoadError != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  _facilityLoadError!,
+                  key: const ValueKey('facility-load-error'),
+                  style: const TextStyle(
+                    color: Color(0xFF9A6700),
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                key: const ValueKey('offline-map-data-sources'),
+                onPressed: _showDataSources,
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.info_outline_rounded, size: 18),
+                label: const Text('資料來源與授權'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMapActionButtons() {
+    final canRecenterToGps = _hasValidPosition;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        FloatingActionButton.small(
+          heroTag: 'tile_preview_zoom_in',
+          onPressed: _zoom < _maxZoom ? () => _changeZoom(1) : null,
+          tooltip: '放大',
+          child: const Icon(Icons.add),
+        ),
+        const SizedBox(height: 8),
+        FloatingActionButton.small(
+          heroTag: 'tile_preview_zoom_out',
+          onPressed: _zoom > _minZoom ? () => _changeZoom(-1) : null,
+          tooltip: '縮小',
+          child: const Icon(Icons.remove),
+        ),
+        const SizedBox(height: 8),
+        FloatingActionButton.small(
+          key: const ValueKey('map-location-fab'),
+          heroTag: 'tile_preview_recenter',
+          onPressed: canRecenterToGps
+              ? _moveToCurrentPosition
+              : _refreshLocation,
+          tooltip: canRecenterToGps ? '回到目前位置' : '重新定位',
+          child: _locationLoading
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(
+                  canRecenterToGps
+                      ? Icons.navigation_rounded
+                      : Icons.refresh_rounded,
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildControlsAndButtons() {
     return Positioned(
       left: 12,
       right: 12,
       top: 10,
-      child: Material(
-        color: Colors.white.withValues(alpha: 0.96),
-        elevation: 4,
-        borderRadius: BorderRadius.circular(12),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const Icon(
-                    Icons.health_and_safety_rounded,
-                    size: 18,
-                    color: Color(0xFFB45F42),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      '畫面內避難所 $_sheltersTotalInBounds 處',
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                  if (_locationLoading)
-                    const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                ],
-              ),
-              if (_sheltersTruncated)
-                const Padding(
-                  padding: EdgeInsets.only(top: 2),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          if (_pickMode)
+            Align(
+              alignment: Alignment.center,
+              child: Material(
+                color: Colors.white.withValues(alpha: 0.94),
+                elevation: 3,
+                borderRadius: BorderRadius.circular(20),
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                   child: Text(
-                    '僅顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處，放大地圖以顯示更多避難所',
-                    key: ValueKey('shelter-zoom-in-hint'),
-                    style: TextStyle(color: Color(0xFF9A6700), fontSize: 12),
-                  ),
-                ),
-              if (_fallbackNearestDistanceMeters != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Text(
-                    '最近的避難所在 ${(_fallbackNearestDistanceMeters! / 1000).toStringAsFixed(1)} 公里外',
-                    key: const ValueKey('shelter-fallback-distance-hint'),
-                    style: const TextStyle(
-                      color: Color(0xFF9A6700),
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 6),
-              TextField(
-                controller: _searchController,
-                key: const ValueKey('public-facility-search'),
-                onChanged: _onSearchChanged,
-                decoration: InputDecoration(
-                  labelText: '搜尋附近避難所、消防局、警察局、車站或公車站',
-                  hintText: '輸入避難所或公共設施名稱',
-                  prefixIcon: const Icon(Icons.search_rounded),
-                  suffixIcon: _searchQuery.isEmpty
-                      ? null
-                      : IconButton(
-                          onPressed: () {
-                            _searchController.clear();
-                            _onSearchChanged('');
-                          },
-                          icon: const Icon(Icons.close_rounded),
-                        ),
-                  isDense: true,
-                  filled: true,
-                  fillColor: Colors.white,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
+                    '拖曳地圖以對準要查詢的位置',
+                    style: TextStyle(fontWeight: FontWeight.w600),
                   ),
                 ),
               ),
-              const SizedBox(height: 6),
-              SizedBox(
-                height: 38,
-                child: ListView(
-                  scrollDirection: Axis.horizontal,
+            )
+          else
+            _buildControlPanel(),
+          const SizedBox(height: 10),
+          _buildMapActionButtons(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPickModeOverlay() {
+    return Stack(
+      children: [
+        const Positioned.fill(
+          child: IgnorePointer(
+            child: Center(
+              child: Icon(
+                Icons.gps_fixed_rounded,
+                key: ValueKey('map-pick-crosshair'),
+                size: 36,
+                color: Color(0xFF7B1FA2),
+                shadows: [Shadow(color: Colors.white, blurRadius: 6)],
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          left: 12,
+          right: 12,
+          bottom: 12,
+          child: SafeArea(
+            top: false,
+            child: Material(
+              key: const ValueKey('map-pick-bottom-bar'),
+              color: Colors.white.withValues(alpha: 0.96),
+              elevation: 6,
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                child: Row(
                   children: [
-                    ChoiceChip(
-                      label: const Text('全部'),
-                      selected: _facilityTypeFilter == null,
-                      onSelected: (_) => _selectFacilityType(null),
-                    ),
-                    const SizedBox(width: 6),
-                    for (final type in const [
-                      PublicFacilityType.fireStation,
-                      PublicFacilityType.policeStation,
-                      PublicFacilityType.station,
-                      PublicFacilityType.busStop,
-                    ]) ...[
-                      ChoiceChip(
-                        avatar: Icon(
-                          _facilityIcon(type),
-                          size: 16,
-                          color: _facilityColor(type),
-                        ),
-                        label: Text(_facilityTypeLabel(type)),
-                        selected: _facilityTypeFilter == type,
-                        onSelected: (_) => _selectFacilityType(type),
+                    Expanded(
+                      child: OutlinedButton(
+                        key: const ValueKey('map-pick-cancel'),
+                        onPressed: _cancelPickMode,
+                        child: const Text('取消'),
                       ),
-                      const SizedBox(width: 6),
-                    ],
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      flex: 2,
+                      child: FilledButton(
+                        key: const ValueKey('map-pick-confirm'),
+                        onPressed: _confirmMapPick,
+                        child: const Text('以此處為查詢點'),
+                      ),
+                    ),
                   ],
                 ),
               ),
-              if (_locationError != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Text(
-                    _locationError!,
-                    style: const TextStyle(
-                      color: Color(0xFF9A6700),
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-              if (_shelterLoadError != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Text(
-                    _shelterLoadError!,
-                    key: const ValueKey('shelter-load-error'),
-                    style: const TextStyle(
-                      color: Color(0xFF9A6700),
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-              if (_facilityLoadError != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Text(
-                    _facilityLoadError!,
-                    key: const ValueKey('facility-load-error'),
-                    style: const TextStyle(
-                      color: Color(0xFF9A6700),
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton.icon(
-                  key: const ValueKey('offline-map-data-sources'),
-                  onPressed: _showDataSources,
-                  icon: const Icon(Icons.info_outline_rounded, size: 18),
-                  label: const Text('資料來源與授權'),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
-      ),
+      ],
     );
   }
 
@@ -1089,7 +1509,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 ),
               ),
             ),
-          if (_position != null)
+          if (_hasValidPosition)
             Builder(
               builder: (context) {
                 final point = _projectLocation(
@@ -1098,11 +1518,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 );
                 if (point.dx < -30 ||
                     point.dx > size.width + 30 ||
-                    point.dy < 100 ||
+                    point.dy < -30 ||
                     point.dy > size.height + 30) {
                   return const SizedBox.shrink();
                 }
                 return Positioned(
+                  key: const ValueKey('current-location-arrow'),
                   left: point.dx - 18,
                   top: point.dy - 18,
                   width: 36,
@@ -1146,27 +1567,33 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                   top: point.dy - 40,
                   width: 40,
                   height: 44,
-                  child: GestureDetector(
-                    onTap: () {
-                      setState(() {
-                        _pendingFallbackFit = false;
-                        _selectedShelter = shelter;
-                        _centerLatitude = shelter.location.latitude;
-                        _centerLongitude = shelter.location.longitude;
-                        _zoom = 17;
-                        _recomputeVisibleMarkers();
-                      });
-                      unawaited(_showShelterDetails(shelter));
-                    },
-                    child: Icon(
-                      Icons.location_on_rounded,
-                      size: selected ? 44 : 38,
-                      color: selected
-                          ? const Color(0xFFD84315)
-                          : const Color(0xFFB45F42),
-                      shadows: const [
-                        Shadow(color: Colors.white, blurRadius: 4),
-                      ],
+                  child: Listener(
+                    onPointerDown: (event) =>
+                        _markerPointerDownId = event.pointer,
+                    child: GestureDetector(
+                      onTap: _pickMode
+                          ? null
+                          : () {
+                              setState(() {
+                                _pendingFallbackFit = false;
+                                _selectedShelter = shelter;
+                                _centerLatitude = shelter.location.latitude;
+                                _centerLongitude = shelter.location.longitude;
+                                _zoom = 17;
+                                _recomputeVisibleMarkers();
+                              });
+                              unawaited(_showShelterDetails(shelter));
+                            },
+                      child: Icon(
+                        Icons.location_on_rounded,
+                        size: selected ? 44 : 38,
+                        color: selected
+                            ? const Color(0xFFD84315)
+                            : const Color(0xFFB45F42),
+                        shadows: const [
+                          Shadow(color: Colors.white, blurRadius: 4),
+                        ],
+                      ),
                     ),
                   ),
                 );
@@ -1192,25 +1619,61 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                   top: point.dy - 20,
                   width: 36,
                   height: 40,
-                  child: GestureDetector(
-                    onTap: () {
-                      setState(() {
-                        _pendingFallbackFit = false;
-                        _selectedFacility = facility;
-                        _centerLatitude = facility.location.latitude;
-                        _centerLongitude = facility.location.longitude;
-                        _zoom = 17;
-                        _recomputeVisibleMarkers();
-                      });
-                      unawaited(_showFacilityDetails(facility));
-                    },
+                  child: Listener(
+                    onPointerDown: (event) =>
+                        _markerPointerDownId = event.pointer,
+                    child: GestureDetector(
+                      onTap: _pickMode
+                          ? null
+                          : () {
+                              setState(() {
+                                _pendingFallbackFit = false;
+                                _selectedFacility = facility;
+                                _centerLatitude = facility.location.latitude;
+                                _centerLongitude = facility.location.longitude;
+                                _zoom = 17;
+                                _recomputeVisibleMarkers();
+                              });
+                              unawaited(_showFacilityDetails(facility));
+                            },
+                      child: Icon(
+                        _facilityIcon(facility.location.type),
+                        size: selected ? 36 : 32,
+                        color: _facilityColor(facility.location.type),
+                        shadows: const [
+                          Shadow(color: Colors.white, blurRadius: 4),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          if (_queryCenter case PinnedQueryCenter(
+            :final latitude,
+            :final longitude,
+          ))
+            Builder(
+              builder: (context) {
+                final point = _projectLocation(latitude, longitude);
+                if (point.dx < -30 ||
+                    point.dx > size.width + 30 ||
+                    point.dy < -30 ||
+                    point.dy > size.height + 30) {
+                  return const SizedBox.shrink();
+                }
+                return Positioned(
+                  key: const ValueKey('pinned-query-center-marker'),
+                  left: point.dx - 18,
+                  top: point.dy - 34,
+                  width: 36,
+                  height: 36,
+                  child: const IgnorePointer(
                     child: Icon(
-                      _facilityIcon(facility.location.type),
-                      size: selected ? 36 : 32,
-                      color: _facilityColor(facility.location.type),
-                      shadows: const [
-                        Shadow(color: Colors.white, blurRadius: 4),
-                      ],
+                      Icons.push_pin,
+                      size: 34,
+                      color: Color(0xFF7B1FA2),
+                      shadows: [Shadow(color: Colors.white, blurRadius: 5)],
                     ),
                   ),
                 );
@@ -1238,49 +1701,25 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
             ),
           ),
         ),
-        Positioned(
-          right: 12,
-          top: 286,
-          child: Column(
-            children: [
-              FloatingActionButton.small(
-                heroTag: 'tile_preview_zoom_in',
-                onPressed: _zoom < _maxZoom ? () => _changeZoom(1) : null,
-                tooltip: '放大',
-                child: const Icon(Icons.add),
-              ),
-              const SizedBox(height: 8),
-              FloatingActionButton.small(
-                heroTag: 'tile_preview_zoom_out',
-                onPressed: _zoom > _minZoom ? () => _changeZoom(-1) : null,
-                tooltip: '縮小',
-                child: const Icon(Icons.remove),
-              ),
-              const SizedBox(height: 8),
-              FloatingActionButton.small(
-                heroTag: 'tile_preview_recenter',
-                onPressed: _recenter,
-                tooltip: '回到目前位置',
-                child: const Icon(Icons.navigation_rounded),
-              ),
-            ],
-          ),
-        ),
-        Positioned(
-          left: 12,
-          bottom: 12,
-          child: Material(
-            color: Colors.white.withValues(alpha: 0.92),
-            borderRadius: BorderRadius.circular(8),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              child: Text(
-                '離線 MBTiles · EPSG:3857 · L${_zoom.round()} / $_maxZoom',
-                style: const TextStyle(fontSize: 12),
+        if (!_pickMode)
+          Positioned(
+            left: 12,
+            bottom: 12,
+            child: Material(
+              color: Colors.white.withValues(alpha: 0.92),
+              borderRadius: BorderRadius.circular(8),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                child: Text(
+                  '離線 MBTiles · EPSG:3857 · L${_zoom.round()} / $_maxZoom',
+                  style: const TextStyle(fontSize: 12),
+                ),
               ),
             ),
           ),
-        ),
       ],
     );
   }
@@ -1288,22 +1727,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('防災避難所・離線地圖'),
-        actions: [
-          IconButton(
-            onPressed: _refreshLocation,
-            tooltip: '重新定位',
-            icon: _locationLoading
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.my_location_rounded),
-          ),
-        ],
-      ),
+      appBar: AppBar(title: const Text('防災避難所・離線地圖')),
       body: LayoutBuilder(
         key: const ValueKey('offline-map-viewport'),
         builder: (context, constraints) {
@@ -1316,8 +1740,35 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
             fit: StackFit.expand,
             children: [
               _buildMap(size),
-              _buildControls(),
-              if (_loadError != null)
+              if (_showInitialLocationOverlay)
+                Positioned.fill(
+                  key: const ValueKey('initial-location-overlay'),
+                  child: IgnorePointer(
+                    child: ColoredBox(
+                      color: Colors.white.withValues(alpha: 0.72),
+                      child: const Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            CircularProgressIndicator(),
+                            SizedBox(height: 12),
+                            Text(
+                              '正在取得定位…',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.black87,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              _buildControlsAndButtons(),
+              if (_pickMode) _buildPickModeOverlay(),
+              if (_loadError != null && !_pickMode)
                 Positioned(
                   left: 12,
                   right: 12,

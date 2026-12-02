@@ -2,12 +2,15 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/screens/offline_tile_preview_screen.dart';
 import 'package:flutter_ui/screens/shelter_screen.dart';
+import 'package:flutter_ui/services/location_service.dart';
 import 'package:flutter_ui/services/mascot_service.dart';
 import 'package:flutter_ui/services/offline_public_facility_service.dart';
 import 'package:flutter_ui/services/offline_shelter_service.dart';
+import 'package:flutter_ui/services/shelter_query_center.dart';
 import 'package:flutter_ui/widgets/mascot_assistant.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -50,6 +53,9 @@ class _CountingShelterList extends ListBase<ShelterLocation> {
 }
 
 void main() {
+  setUp(resetShelterQueryCenter);
+  tearDown(resetShelterQueryCenter);
+
   testWidgets('shelter map supports dragging and opens its helper', (
     tester,
   ) async {
@@ -90,8 +96,15 @@ void main() {
     expect(find.widgetWithText(ChoiceChip, '消防局'), findsOneWidget);
     expect(mascotOptionsNotifier.value, shelterOptions);
 
-    final searchField = find.byKey(const ValueKey('public-facility-search'));
-    expect(searchField, findsOneWidget);
+    // Search box and AppBar 「重新定位」 action are gone.
+    expect(find.byKey(const ValueKey('public-facility-search')), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byTooltip('重新定位'),
+      ),
+      findsNothing,
+    );
     expect(
       tester.getSize(find.byKey(const ValueKey('offline-map-viewport'))).height,
       greaterThan(0),
@@ -129,15 +142,6 @@ void main() {
       isTrue,
     );
 
-    await tester.tap(searchField);
-    await tester.pump();
-    final editableText = tester.widget<EditableText>(
-      find.descendant(of: searchField, matching: find.byType(EditableText)),
-    );
-    expect(editableText.focusNode.hasFocus, isTrue);
-
-    tester.testTextInput.hide();
-    await tester.pump();
     final mascot = find.byKey(const ValueKey('mascot_character'));
     expect(mascot, findsOneWidget);
     await tester.tap(mascot);
@@ -145,155 +149,6 @@ void main() {
     expect(find.text('地圖怎麼使用？'), findsOneWidget);
     expect(mascot, findsOneWidget);
 
-    expect(tester.takeException(), isNull);
-  });
-
-  group('OfflineTilePreviewScreen.filterFacilities', () {
-    const sampleFacilities = [
-      NearbyPublicFacility(
-        location: PublicFacilityLocation(
-          id: 'fire-1',
-          type: PublicFacilityType.fireStation,
-          name: '中正分隊',
-          latitude: 25.033,
-          longitude: 121.5654,
-          address: '臺北市中正區忠孝東路一段',
-        ),
-        distanceMeters: 100,
-      ),
-      NearbyPublicFacility(
-        location: PublicFacilityLocation(
-          id: 'police-1',
-          type: PublicFacilityType.policeStation,
-          name: '仁愛派出所',
-          latitude: 25.033,
-          longitude: 121.5654,
-          address: '臺北市大安區仁愛路',
-        ),
-        distanceMeters: 200,
-      ),
-      NearbyPublicFacility(
-        location: PublicFacilityLocation(
-          id: 'station-1',
-          type: PublicFacilityType.station,
-          name: '臺北',
-          latitude: 25.033,
-          longitude: 121.5654,
-          address: '臺北市中正區北平西路3號',
-        ),
-        distanceMeters: 300,
-      ),
-      NearbyPublicFacility(
-        location: PublicFacilityLocation(
-          id: 'bus-1',
-          type: PublicFacilityType.busStop,
-          name: '捷運市政府站',
-          latitude: 25.033,
-          longitude: 121.5654,
-          address: '忠孝東路五段',
-        ),
-        distanceMeters: 400,
-      ),
-    ];
-
-    test('returns empty list when query matches no facility or alias', () {
-      expect(
-        OfflineTilePreviewScreen.filterFacilities(
-          sampleFacilities,
-          query: '查無此地點',
-        ),
-        isEmpty,
-      );
-    });
-
-    test('matches name, address, and category aliases without cross-leak', () {
-      expect(
-        OfflineTilePreviewScreen.filterFacilities(
-          sampleFacilities,
-          query: '忠孝東路',
-        ).map((f) => f.location.id),
-        ['fire-1', 'bus-1'],
-      );
-      expect(
-        OfflineTilePreviewScreen.filterFacilities(
-          sampleFacilities,
-          query: '消防局',
-        ).map((f) => f.location.id),
-        ['fire-1'],
-      );
-      expect(
-        OfflineTilePreviewScreen.filterFacilities(
-          sampleFacilities,
-          query: '公車站',
-        ).map((f) => f.location.id),
-        ['bus-1'],
-      );
-      expect(
-        OfflineTilePreviewScreen.filterFacilities(
-          sampleFacilities,
-          typeFilter: PublicFacilityType.policeStation,
-          query: '消防局',
-        ),
-        isEmpty,
-      );
-    });
-  });
-
-  testWidgets('unmatched search hides facility markers on the map', (
-    tester,
-  ) async {
-    final streamController = StreamController<Position>();
-    addTearDown(streamController.close);
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: OfflineTilePreviewScreen(
-          getCurrentPosition: () async => _testPosition(25.033, 121.5654),
-          positionStream: () => streamController.stream,
-          loadShelters: () async => const [
-            ShelterLocation(
-              name: '信義避難所',
-              latitude: 25.033,
-              longitude: 121.5654,
-            ),
-          ],
-          loadFacilities: () async => const [
-            PublicFacilityLocation(
-              id: 'fire-1',
-              type: PublicFacilityType.fireStation,
-              name: '信義分隊',
-              latitude: 25.033,
-              longitude: 121.5654,
-              address: '臺北市信義區松仁路',
-            ),
-          ],
-        ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
-
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('offline-map-drag-layer')),
-        matching: find.byIcon(Icons.local_fire_department_rounded),
-      ),
-      findsOneWidget,
-    );
-
-    await tester.enterText(
-      find.byKey(const ValueKey('public-facility-search')),
-      '完全不存在的關鍵字',
-    );
-    await tester.pump();
-
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('offline-map-drag-layer')),
-        matching: find.byIcon(Icons.local_fire_department_rounded),
-      ),
-      findsNothing,
-    );
     expect(tester.takeException(), isNull);
   });
 
@@ -322,6 +177,7 @@ void main() {
     await tester.pump();
     await tester.pump();
 
+    expect(find.text('⚠ 無法取得定位'), findsOneWidget);
     expect(find.text('定位服務已關閉，請重新開啟定位後重試。'), findsOneWidget);
     expect(streamController.hasListener, isFalse);
     expect(tester.takeException(), isNull);
@@ -363,8 +219,11 @@ void main() {
       );
       await tester.pump();
 
-      // Trigger a second refresh before the first completes.
-      await tester.tap(find.byTooltip('重新定位'));
+      // Before first fix: initial overlay is visible and FAB triggers refresh.
+      expect(find.text('正在取得定位…'), findsOneWidget);
+
+      // Trigger a second refresh via the FAB before the first completes.
+      await tester.tap(find.byKey(const ValueKey('map-location-fab')));
       await tester.pump();
       expect(getCalls, 2);
 
@@ -375,19 +234,23 @@ void main() {
       await tester.pump();
       expect(streamCalls, 0);
 
-      // The second (latest) request resolves and subscribes once.
+      // The second (latest) request resolves, hides overlay, and subscribes once.
       secondLocation.complete(_testPosition(25.033, 121.5654));
       await tester.pump();
       await tester.pump();
       await tester.pump();
       expect(streamCalls, 1);
       expect(firstStream.hasListener, isTrue);
+      expect(find.text('正在取得定位…'), findsNothing);
 
-      // Another refresh cancels the active subscription immediately.
-      await tester.tap(find.byTooltip('重新定位'));
+      // Stream error surfaces warning; tapping retry cancels & starts 3rd request.
+      firstStream.addError(const LocationServiceDisabledException());
+      await tester.pump();
+      expect(firstStream.hasListener, isFalse);
+
+      await tester.tap(find.byKey(const ValueKey('location-error-retry')));
       await tester.pump();
       expect(getCalls, 3);
-      expect(firstStream.hasListener, isFalse);
       expect(secondStream.hasListener, isFalse);
       expect(tester.takeException(), isNull);
     },
@@ -689,7 +552,7 @@ void main() {
   });
 
   testWidgets(
-    'caches fallback shelter scans across search, chip, and zoom until reference changes',
+    'caches fallback shelter scans across chip and zoom until reference changes',
     (tester) async {
       final streamController = StreamController<Position>();
       addTearDown(streamController.close);
@@ -716,20 +579,12 @@ void main() {
       expect(find.text('畫面內避難所 3 處'), findsOneWidget);
       expect(find.text('最近的避難所在 16.7 公里外'), findsOneWidget);
 
-      // With fallback cached, a chip tap, search input, and zoom each only
-      // iterate the shelter list once (for viewport selection), not 3 times.
+      // With fallback cached, a chip tap and zoom each only iterate the shelter
+      // list once (for viewport selection), not 3 times.
       final callsBeforeChip = shelters.iteratorCalls;
       await tester.tap(find.widgetWithText(ChoiceChip, '消防局'));
       await tester.pump();
       expect(shelters.iteratorCalls - callsBeforeChip, 1);
-
-      final callsBeforeSearch = shelters.iteratorCalls;
-      await tester.enterText(
-        find.byKey(const ValueKey('public-facility-search')),
-        '遠方1',
-      );
-      await tester.pump();
-      expect(shelters.iteratorCalls - callsBeforeSearch, 1);
 
       final callsBeforeZoom = shelters.iteratorCalls;
       await tester.tap(find.byTooltip('放大'));
@@ -746,4 +601,784 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  group('Query point (#171)', () {
+    testWidgets(
+      'entering coordinates pins point, shows label & purple pin, recenters at zoom 16, and clear returns to GPS',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '台北避難所',
+                  latitude: 25.033,
+                  longitude: 121.5654,
+                ),
+                ShelterLocation(
+                  name: '高雄避難所',
+                  latitude: 22.6273,
+                  longitude: 120.3014,
+                ),
+              ],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('📍 目前位置'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('pinned-query-center-marker')),
+          findsNothing,
+        );
+
+        // Open query-center sheet.
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('指定查詢地點'), findsOneWidget);
+        expect(find.text('座標'), findsOneWidget);
+        expect(find.text('改在地圖上選擇'), findsOneWidget);
+
+        // Confirm button starts disabled.
+        FilledButton confirmButton() => tester.widget<FilledButton>(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        expect(confirmButton().onPressed, isNull);
+
+        // Invalid input shows red error and keeps button disabled.
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '306000, 2770000',
+        );
+        await tester.pump();
+        expect(
+          find.byKey(const ValueKey('coordinate-parse-error')),
+          findsOneWidget,
+        );
+        expect(confirmButton().onPressed, isNull);
+
+        // Valid coordinates show preview line and enable confirm.
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '22.6273, 120.3014',
+        );
+        await tester.pump();
+        expect(
+          find.text('→ 北緯 22.6273°、東經 120.3014°'),
+          findsOneWidget,
+        );
+        expect(confirmButton().onPressed, isNotNull);
+
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        // Pinned label, purple push_pin marker, zoom 16, and Kaohsiung shelter.
+        expect(find.text('📌 22.6273, 120.3014'), findsOneWidget);
+        expect(find.textContaining('L16 /'), findsOneWidget);
+        expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+        final pinMarker = find.byKey(
+          const ValueKey('pinned-query-center-marker'),
+        );
+        expect(pinMarker, findsOneWidget);
+        final pinIcon = tester.widget<Icon>(
+          find.descendant(of: pinMarker, matching: find.byIcon(Icons.push_pin)),
+        );
+        expect(pinIcon.color, const Color(0xFF7B1FA2));
+
+        // Clear button returns to following GPS at Taipei.
+        await tester.tap(find.byKey(const ValueKey('query-center-clear')));
+        await tester.pump();
+        expect(find.text('📍 目前位置'), findsOneWidget);
+        expect(pinMarker, findsNothing);
+        expect(find.textContaining('L15 /'), findsOneWidget);
+        expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'GPS stream updates while pinned move the blue arrow without changing selected shelters',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        // Pin near (25.033, 121.5654) and put 155 shelters near pin plus 10 near GPS move.
+        final shelters = <ShelterLocation>[
+          for (var i = 0; i < 155; i++)
+            ShelterLocation(
+              name: '查詢點旁-$i',
+              latitude: 25.033 + (i % 10) * 0.0001,
+              longitude: 121.5654 + (i ~/ 10) * 0.0001,
+            ),
+        ];
+
+        final notifier = ValueNotifier<QueryCenter>(
+          const QueryCenter.pinned(
+            latitude: 25.033,
+            longitude: 121.5654,
+            label: '25.0330, 121.5654',
+            source: QueryCenterSource.coordinates,
+          ),
+        );
+        addTearDown(notifier.dispose);
+
+        final countingShelters = _CountingShelterList(shelters);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              queryCenterNotifier: notifier,
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => countingShelters,
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        await tester.pump();
+        expect(streamController.hasListener, isTrue);
+
+        final arrowFinder = find.byKey(const ValueKey('current-location-arrow'));
+        expect(arrowFinder, findsOneWidget);
+        final arrowBefore = tester.getCenter(arrowFinder);
+        final scansBefore = countingShelters.iteratorCalls;
+
+        // Move GPS slightly east; arrow moves, shelter selection does NOT recompute.
+        streamController.add(_testPosition(25.033, 121.5694));
+        await tester.pump();
+        await tester.pump();
+
+        final arrowAfter = tester.getCenter(arrowFinder);
+        expect(arrowAfter.dx, greaterThan(arrowBefore.dx + 10));
+        expect(countingShelters.iteratorCalls, scansBefore);
+        expect(find.text('📌 25.0330, 121.5654'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'map pick mode suppresses marker taps, confirms map center keeping zoom, and cancel exits cleanly',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '測試避難所',
+                  latitude: 25.033,
+                  longitude: 121.5654,
+                ),
+              ],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Zoom in once to L16 so we can verify map pick keeps the current zoom.
+        await tester.tap(find.byTooltip('放大'));
+        await tester.pump();
+        expect(find.textContaining('L16 /'), findsOneWidget);
+
+        // Enter pick mode from the sheet.
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('pick-on-map-action')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('map-pick-crosshair')), findsOneWidget);
+        expect(find.byKey(const ValueKey('map-pick-bottom-bar')), findsOneWidget);
+
+        // Tapping a shelter marker in pick mode does NOT open details.
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('測試避難所'), findsNothing);
+
+        // Cancel exits pick mode without pinning.
+        await tester.tap(find.byKey(const ValueKey('map-pick-cancel')));
+        await tester.pump();
+        expect(find.byKey(const ValueKey('map-pick-crosshair')), findsNothing);
+        expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+
+        // Re-enter pick mode, drag map, and confirm.
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('pick-on-map-action')));
+        await tester.pumpAndSettle();
+
+        final mapRect = tester.getRect(
+          find.byKey(const ValueKey('offline-map-viewport')),
+        );
+        final drag = await tester.startGesture(
+          Offset(mapRect.center.dx, mapRect.top + mapRect.height * 0.6),
+        );
+        await drag.moveBy(const Offset(120, 0));
+        await drag.up();
+        await tester.pump();
+
+        await tester.tap(find.byKey(const ValueKey('map-pick-confirm')));
+        await tester.pump();
+
+        final pinned = shelterQueryCenterNotifier.value;
+        expect(pinned, isA<PinnedQueryCenter>());
+        final pinnedCenter = pinned as PinnedQueryCenter;
+        expect(pinnedCenter.source, QueryCenterSource.mapPick);
+        expect(pinnedCenter.longitude, lessThan(121.5654));
+        expect(find.text('📌 ${pinnedCenter.label}'), findsOneWidget);
+        // Kept zoom L16.
+        expect(find.textContaining('L16 /'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'long-press pins pressed location with haptic & snackbar undo, restoring previous query center',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        final hapticCalls = <String>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          (call) async {
+            if (call.method == 'HapticFeedback.vibrate') {
+              hapticCalls.add('${call.arguments}');
+            }
+            return null;
+          },
+        );
+        addTearDown(() {
+          tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            SystemChannels.platform,
+            null,
+          );
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final mapRect = tester.getRect(
+          find.byKey(const ValueKey('offline-map-viewport')),
+        );
+        final pressPos = Offset(
+          mapRect.center.dx + 80,
+          mapRect.top + mapRect.height * 0.72,
+        );
+
+        final gesture = await tester.startGesture(pressPos);
+        await tester.pump(const Duration(milliseconds: 520));
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(shelterQueryCenterNotifier.value, isA<PinnedQueryCenter>());
+        final firstPin =
+            shelterQueryCenterNotifier.value as PinnedQueryCenter;
+        expect(firstPin.source, QueryCenterSource.longPress);
+        expect(firstPin.longitude, greaterThan(121.5654));
+        expect(firstPin.latitude, lessThan(25.033));
+        expect(hapticCalls, contains('HapticFeedbackType.mediumImpact'));
+        expect(find.text('已將此處設為查詢點'), findsOneWidget);
+        expect(find.text('復原'), findsOneWidget);
+
+        // Tap 復原 to restore FollowGps.
+        await tester.tap(find.text('復原'));
+        await tester.pumpAndSettle();
+        expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+        expect(find.text('📍 目前位置'), findsOneWidget);
+
+        // Long-press when already pinned restores the previous pin on 復原.
+        const initialPin = PinnedQueryCenter(
+          latitude: 25.033,
+          longitude: 121.5654,
+          label: '25.0330, 121.5654',
+          source: QueryCenterSource.coordinates,
+        );
+        shelterQueryCenterNotifier.value = initialPin;
+        await tester.pump();
+
+        final secondGesture = await tester.startGesture(pressPos);
+        await tester.pump(const Duration(milliseconds: 520));
+        await secondGesture.up();
+        await tester.pumpAndSettle();
+
+        expect(shelterQueryCenterNotifier.value, isNot(initialPin));
+        await tester.tap(find.text('復原'));
+        await tester.pumpAndSettle();
+        expect(shelterQueryCenterNotifier.value, initialPin);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'drag, pinch, and long-press starting on a shelter marker do not trigger long-press pin',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '中心避難所',
+                  latitude: 25.033,
+                  longitude: 121.5654,
+                ),
+              ],
+              loadFacilities: () async => const [
+                PublicFacilityLocation(
+                  id: 'fire-1',
+                  type: PublicFacilityType.fireStation,
+                  name: '南側消防局',
+                  latitude: 25.0315,
+                  longitude: 121.5654,
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final mapRect = tester.getRect(
+          find.byKey(const ValueKey('offline-map-viewport')),
+        );
+        final startPos = Offset(
+          mapRect.center.dx,
+          mapRect.top + mapRect.height * 0.72,
+        );
+
+        // 1. Drag > 10px before 500ms does NOT trigger long-press.
+        final drag = await tester.startGesture(startPos);
+        await drag.moveBy(const Offset(18, 0));
+        await tester.pump(const Duration(milliseconds: 600));
+        await drag.up();
+        await tester.pump();
+        expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+
+        // 2. Pinch (second pointer joins before 500ms) does NOT trigger long-press.
+        final p1 = await tester.startGesture(startPos);
+        await tester.pump(const Duration(milliseconds: 200));
+        final p2 = await tester.startGesture(startPos + const Offset(60, 0));
+        await tester.pump(const Duration(milliseconds: 400));
+        await p2.up();
+        await p1.up();
+        await tester.pump();
+        expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+
+        // 3. Holding on a shelter marker does NOT trigger long-press.
+        final shelterMarker = find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        );
+        final markerHold = await tester.startGesture(
+          tester.getCenter(shelterMarker),
+        );
+        await tester.pump(const Duration(milliseconds: 600));
+        await markerHold.up();
+        await tester.pump();
+        expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+
+        // 4. Holding on a facility marker does NOT trigger long-press.
+        final facilityMarker = find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.local_fire_department_rounded),
+        );
+        final facilityHold = await tester.startGesture(
+          tester.getCenter(facilityMarker),
+        );
+        await tester.pump(const Duration(milliseconds: 600));
+        await facilityHold.up();
+        await tester.pump();
+        expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'location error with nothing pinned shows warning field and manual button opens sheet without auto-opening',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async =>
+                  throw const LocationServiceException('GPS 訊號不足'),
+              loadShelters: () async => const [],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Warning field appears, initial overlay is gone, sheet is NOT auto-opened.
+        expect(find.text('正在取得定位…'), findsNothing);
+        expect(find.text('⚠ 無法取得定位'), findsOneWidget);
+        expect(find.text('GPS 訊號不足'), findsOneWidget);
+        expect(find.text('重試'), findsOneWidget);
+        expect(find.text('手動指定地點'), findsOneWidget);
+        expect(find.text('指定查詢地點'), findsNothing);
+
+        // Tapping 手動指定地點 opens the sheet.
+        await tester.tap(find.byKey(const ValueKey('location-error-manual')));
+        await tester.pumpAndSettle();
+        expect(find.text('指定查詢地點'), findsOneWidget);
+
+        // Pinning a coordinate hides the warning field; location error stays subtle
+        // (no blue arrow, FAB shows retry icon).
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '25.0330, 121.5654',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('⚠ 無法取得定位'), findsNothing);
+        expect(find.text('📌 25.0330, 121.5654'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('current-location-arrow')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('map-location-fab')),
+            matching: find.byIcon(Icons.refresh_rounded),
+          ),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'detail sheets show distance labels for following GPS, no GPS, pinned with GPS, and pinned without GPS',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+
+        // 1. Following GPS with valid position -> 「距離目前位置 ...」
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '測試避難所',
+                  latitude: 25.035,
+                  longitude: 121.5654,
+                ),
+              ],
+              loadFacilities: () async => const [
+                PublicFacilityLocation(
+                  id: 'fire-1',
+                  type: PublicFacilityType.fireStation,
+                  name: '測試消防局',
+                  latitude: 25.033,
+                  longitude: 121.5674,
+                  address: '臺北市信義區',
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('距離目前位置 '), findsOneWidget);
+        expect(find.textContaining('距離查詢點 '), findsNothing);
+        Navigator.of(tester.element(find.text('測試避難所'))).pop();
+        await tester.pumpAndSettle();
+
+        // 2. Pinned WITH GPS -> shows BOTH 「距離查詢點 ...」 and 「距離目前位置 ...」
+        shelterQueryCenterNotifier.value = const PinnedQueryCenter(
+          latitude: 25.033,
+          longitude: 121.5654,
+          label: '25.0330, 121.5654',
+          source: QueryCenterSource.coordinates,
+        );
+        await tester.pump();
+
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.local_fire_department_rounded),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('距離查詢點 '), findsOneWidget);
+        expect(find.textContaining('距離目前位置 '), findsOneWidget);
+        Navigator.of(tester.element(find.text('測試消防局'))).pop();
+        await tester.pumpAndSettle();
+
+        // 3. Pinned WITHOUT GPS -> shows ONLY 「距離查詢點 ...」
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              key: const ValueKey('screen-without-gps'),
+              getCurrentPosition: () async =>
+                  throw const LocationServiceException('無定位'),
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '無定位避難所',
+                  latitude: 25.032,
+                  longitude: 121.5654,
+                ),
+              ],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('距離查詢點 '), findsOneWidget);
+        expect(find.textContaining('距離目前位置 '), findsNothing);
+        Navigator.of(tester.element(find.text('無定位避難所'))).pop();
+        await tester.pumpAndSettle();
+
+        // 4. Following GPS WITHOUT GPS -> shows 「距離地圖中心 ...」
+        resetShelterQueryCenter();
+        await tester.pump();
+
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('距離地圖中心 '), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'query center survives disposing and re-creating the screen',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+
+        Widget buildScreen() => MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => const [],
+            loadFacilities: () async => const [],
+          ),
+        );
+
+        await tester.pumpWidget(buildScreen());
+        await tester.pump();
+        await tester.pump();
+
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '24.1477, 120.6736',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('📌 24.1477, 120.6736'), findsOneWidget);
+
+        // Dispose the screen completely.
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pump();
+
+        // Re-create the screen; pinned query center and purple pin persist.
+        await tester.pumpWidget(buildScreen());
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('📌 24.1477, 120.6736'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('pinned-query-center-marker')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'FAB moves map to GPS without clearing pin when GPS works, and calls refreshLocation on error or missing fix',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+        var locationCalls = 0;
+        var shouldFail = true;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async {
+                locationCalls++;
+                if (shouldFail) {
+                  throw const LocationServiceException('定位失敗');
+                }
+                return _testPosition(25.033, 121.5654);
+              },
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(locationCalls, 1);
+
+        // With error, FAB calls _refreshLocation().
+        shouldFail = false;
+        await tester.tap(find.byKey(const ValueKey('map-location-fab')));
+        await tester.pump();
+        await tester.pump();
+        expect(locationCalls, 2);
+
+        // Pin a far-away point (Kaohsiung), then tap FAB.
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '22.6273, 120.3014',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('📌 22.6273, 120.3014'), findsOneWidget);
+        // Blue arrow (Taipei) is off-screen while centered in Kaohsiung.
+        expect(
+          find.byKey(const ValueKey('current-location-arrow')),
+          findsNothing,
+        );
+
+        // Tapping FAB with valid GPS moves map back to GPS (Taipei) WITHOUT clearing pin.
+        await tester.tap(find.byKey(const ValueKey('map-location-fab')));
+        await tester.pump();
+        expect(locationCalls, 2);
+        expect(find.text('📌 22.6273, 120.3014'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('current-location-arrow')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'initial loading overlay does not block panel and clears when pinning before first fix',
+      (tester) async {
+        final pendingLocation = Completer<Position>();
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () => pendingLocation.future,
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('正在取得定位…'), findsOneWidget);
+        // FAB shows progress indicator while loading.
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('map-location-fab')),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsOneWidget,
+        );
+
+        // Panel is not blocked by overlay; user can open sheet and pin Kaohsiung.
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '22.6273, 120.3014',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(find.text('正在取得定位…'), findsNothing);
+        expect(find.text('📌 22.6273, 120.3014'), findsOneWidget);
+
+        // Delayed GPS fix (Taipei) resolves later: does NOT yank camera away from pin.
+        pendingLocation.complete(_testPosition(25.033, 121.5654));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('📌 22.6273, 120.3014'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('pinned-query-center-marker')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
 }

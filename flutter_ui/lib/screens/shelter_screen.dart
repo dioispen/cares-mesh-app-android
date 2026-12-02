@@ -4,6 +4,7 @@ import 'package:geolocator/geolocator.dart';
 import '../services/mascot_service.dart';
 import '../services/offline_public_facility_service.dart';
 import '../services/offline_shelter_service.dart';
+import '../services/shelter_query_center.dart';
 import 'offline_tile_preview_screen.dart';
 
 class ShelterScreen extends StatefulWidget {
@@ -13,12 +14,14 @@ class ShelterScreen extends StatefulWidget {
     this.positionStream,
     this.loadShelters,
     this.loadFacilities,
+    this.queryCenterNotifier,
   });
 
   final Future<Position> Function()? getCurrentPosition;
   final Stream<Position> Function()? positionStream;
   final Future<List<ShelterLocation>> Function()? loadShelters;
   final Future<List<PublicFacilityLocation>> Function()? loadFacilities;
+  final ValueNotifier<QueryCenter>? queryCenterNotifier;
 
   @override
   State<ShelterScreen> createState() => _ShelterScreenState();
@@ -59,5 +62,6 @@ class _ShelterScreenState extends State<ShelterScreen> with RouteAware {
     positionStream: widget.positionStream,
     loadShelters: widget.loadShelters,
     loadFacilities: widget.loadFacilities,
+    queryCenterNotifier: widget.queryCenterNotifier,
   );
 }
