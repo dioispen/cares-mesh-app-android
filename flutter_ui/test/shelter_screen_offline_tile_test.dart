@@ -43,7 +43,10 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         navigatorObservers: [mascotRouteObserver],
-        home: const ShelterScreen(),
+        home: ShelterScreen(
+          loadShelters: () async => const [],
+          loadFacilities: () async => const [],
+        ),
         builder: (context, child) => Stack(
           children: [
             child!,
@@ -221,27 +224,21 @@ void main() {
         home: OfflineTilePreviewScreen(
           getCurrentPosition: () async => _testPosition(25.033, 121.5654),
           positionStream: () => streamController.stream,
-          findNearbyShelters: (_, _) async => const [
-            NearbyShelter(
-              location: ShelterLocation(
-                name: '信義避難所',
-                latitude: 25.033,
-                longitude: 121.5654,
-              ),
-              distanceMeters: 50,
+          loadShelters: () async => const [
+            ShelterLocation(
+              name: '信義避難所',
+              latitude: 25.033,
+              longitude: 121.5654,
             ),
           ],
-          findNearbyFacilities: (_, _) async => const [
-            NearbyPublicFacility(
-              location: PublicFacilityLocation(
-                id: 'fire-1',
-                type: PublicFacilityType.fireStation,
-                name: '信義分隊',
-                latitude: 25.033,
-                longitude: 121.5654,
-                address: '臺北市信義區松仁路',
-              ),
-              distanceMeters: 80,
+          loadFacilities: () async => const [
+            PublicFacilityLocation(
+              id: 'fire-1',
+              type: PublicFacilityType.fireStation,
+              name: '信義分隊',
+              latitude: 25.033,
+              longitude: 121.5654,
+              address: '臺北市信義區松仁路',
             ),
           ],
         ),
@@ -285,8 +282,8 @@ void main() {
         home: OfflineTilePreviewScreen(
           getCurrentPosition: () async => _testPosition(25.033, 121.5654),
           positionStream: () => streamController.stream,
-          findNearbyShelters: (_, _) async => const [],
-          findNearbyFacilities: (_, _) async => const [],
+          loadShelters: () async => const [],
+          loadFacilities: () async => const [],
         ),
       ),
     );
@@ -333,8 +330,8 @@ void main() {
                   ? firstStream.stream
                   : secondStream.stream;
             },
-            findNearbyShelters: (_, _) async => const [],
-            findNearbyFacilities: (_, _) async => const [],
+            loadShelters: () async => const [],
+            loadFacilities: () async => const [],
           ),
         ),
       );
@@ -366,6 +363,266 @@ void main() {
       expect(getCalls, 3);
       expect(firstStream.hasListener, isFalse);
       expect(secondStream.hasListener, isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('dragging map updates visible shelters after drag ends', (
+    tester,
+  ) async {
+    final streamController = StreamController<Position>();
+    addTearDown(streamController.close);
+
+    // At zoom 15 on an 800x600 viewport, longitude span is ~0.034 deg (~3.5 km).
+    // Place one shelter at center and another ~0.025 deg west (outside initially).
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OfflineTilePreviewScreen(
+          getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+          positionStream: () => streamController.stream,
+          loadShelters: () async => const [
+            ShelterLocation(
+              name: '中心避難所',
+              latitude: 25.033,
+              longitude: 121.5654,
+            ),
+            ShelterLocation(
+              name: '西側避難所',
+              latitude: 25.033,
+              longitude: 121.5354,
+            ),
+          ],
+          loadFacilities: () async => const [],
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+
+    final mapRect = tester.getRect(
+      find.byKey(const ValueKey('offline-map-viewport')),
+    );
+    final dragStart = Offset(
+      mapRect.center.dx,
+      mapRect.top + mapRect.height * 0.75,
+    );
+    // Drag right (+700px) to pan west by ~0.03 deg so the west shelter enters view.
+    final drag = await tester.startGesture(dragStart);
+    await drag.moveBy(const Offset(700, 0));
+    await tester.pump();
+    // Before pointer up, visible markers are not recomputed during drag move.
+    expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+
+    await drag.up();
+    await tester.pump();
+    expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+
+    // Tap the visible shelter marker and verify it is the west shelter.
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('offline-map-drag-layer')),
+        matching: find.byIcon(Icons.location_on_rounded),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('西側避難所'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('caps visible shelters at 150 and shows zoom-in hint', (
+    tester,
+  ) async {
+    final streamController = StreamController<Position>();
+    addTearDown(streamController.close);
+
+    final shelters = [
+      for (var i = 0; i < 165; i++)
+        ShelterLocation(
+          name: '避難所-$i',
+          latitude: 25.033 + ((i % 15) - 7) * 0.0002,
+          longitude: 121.5654 + ((i ~/ 15) - 5) * 0.0002,
+        ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OfflineTilePreviewScreen(
+          getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+          positionStream: () => streamController.stream,
+          loadShelters: () async => shelters,
+          loadFacilities: () async => const [],
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      find.text('畫面內避難所 ${OfflineTilePreviewScreen.maxVisibleShelters} 處'),
+      findsOneWidget,
+    );
+    expect(find.text('放大地圖以顯示更多避難所'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('offline-map-drag-layer')),
+        matching: find.byIcon(Icons.location_on_rounded),
+      ),
+      findsNWidgets(OfflineTilePreviewScreen.maxVisibleShelters),
+    );
+
+    // Zoom in so fewer than 150 shelters remain in view; hint disappears.
+    for (var i = 0; i < 3; i++) {
+      await tester.tap(find.byTooltip('放大'));
+      await tester.pump();
+    }
+    expect(find.text('放大地圖以顯示更多避難所'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('caps public facilities and keeps type chips working', (
+    tester,
+  ) async {
+    final streamController = StreamController<Position>();
+    addTearDown(streamController.close);
+
+    final facilities = [
+      for (var i = 0; i < 160; i++)
+        PublicFacilityLocation(
+          id: 'bus-$i',
+          type: PublicFacilityType.busStop,
+          name: '公車站-$i',
+          latitude: 25.033 + (i % 10) * 0.00005,
+          longitude: 121.5654 + (i ~/ 10) * 0.00005,
+        ),
+      const PublicFacilityLocation(
+        id: 'fire-1',
+        type: PublicFacilityType.fireStation,
+        name: '信義分隊',
+        latitude: 25.034,
+        longitude: 121.566,
+      ),
+      const PublicFacilityLocation(
+        id: 'fire-2',
+        type: PublicFacilityType.fireStation,
+        name: '大安分隊',
+        latitude: 25.032,
+        longitude: 121.564,
+      ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OfflineTilePreviewScreen(
+          getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+          positionStream: () => streamController.stream,
+          loadShelters: () async => const [],
+          loadFacilities: () async => facilities,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('offline-map-drag-layer')),
+        matching: find.byIcon(Icons.directions_bus_rounded),
+      ),
+      findsNWidgets(OfflineTilePreviewScreen.maxVisibleFacilities),
+    );
+
+    await tester.tap(find.widgetWithText(ChoiceChip, '消防局'));
+    await tester.pump();
+
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('offline-map-drag-layer')),
+        matching: find.byIcon(Icons.local_fire_department_rounded),
+      ),
+      findsNWidgets(2),
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('offline-map-drag-layer')),
+        matching: find.byIcon(Icons.directions_bus_rounded),
+      ),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'falls back to nearest 3 shelters and shows distance hint when none within 10 km',
+    (tester) async {
+      final streamController = StreamController<Position>();
+      addTearDown(streamController.close);
+
+      // User at (22.0, 120.5); nearest 3 shelters are ~15-18 km north.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () async => _testPosition(22.0, 120.5),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => const [
+              ShelterLocation(name: '遠方1', latitude: 22.15, longitude: 120.5),
+              ShelterLocation(name: '遠方2', latitude: 22.17, longitude: 120.52),
+              ShelterLocation(name: '遠方3', latitude: 22.14, longitude: 120.48),
+              ShelterLocation(name: '更遠', latitude: 24.5, longitude: 121.5),
+            ],
+            loadFacilities: () async => const [],
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('畫面內避難所 3 處'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('最近的避難所在 '), findsOneWidget);
+      expect(find.textContaining(' 公里外'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        ),
+        findsNWidgets(3),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'fallback centers on nearest shelter at zoom 10 when 3 shelters cannot fit',
+    (tester) async {
+      final streamController = StreamController<Position>();
+      addTearDown(streamController.close);
+
+      // Nearest shelter is ~16.7 km away; 2nd & 3rd are hundreds of km away.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () async => _testPosition(22.0, 120.5),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => const [
+              ShelterLocation(name: '最近避難所', latitude: 22.15, longitude: 120.5),
+              ShelterLocation(name: '極遠北', latitude: 25.2, longitude: 121.6),
+              ShelterLocation(name: '極遠東北', latitude: 24.8, longitude: 121.8),
+            ],
+            loadFacilities: () async => const [],
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.textContaining('L10 /'), findsOneWidget);
+      expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+      expect(find.text('最近的避難所在 16.7 公里外'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

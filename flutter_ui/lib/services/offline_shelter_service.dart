@@ -1,8 +1,9 @@
 import 'dart:convert';
-import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import 'geo_distance.dart';
 
 class ShelterLocation {
   const ShelterLocation({
@@ -32,12 +33,19 @@ class OfflineShelterService {
 
   Future<List<ShelterLocation>>? _shelters;
 
+  Future<List<ShelterLocation>> loadAll() {
+    return _shelters ??= _loadShelters().catchError((Object error) {
+      _shelters = null;
+      throw error;
+    });
+  }
+
   Future<List<NearbyShelter>> findNearby({
     required double latitude,
     required double longitude,
   }) async {
-    _validateCoordinates(latitude, longitude);
-    final shelters = await (_shelters ??= _loadShelters());
+    validateCoordinates(latitude, longitude);
+    final shelters = await loadAll();
     return rankNearby(shelters, latitude: latitude, longitude: longitude);
   }
 
@@ -46,11 +54,11 @@ class OfflineShelterService {
     required double latitude,
     required double longitude,
   }) {
-    _validateCoordinates(latitude, longitude);
+    validateCoordinates(latitude, longitude);
     final nearby = <NearbyShelter>[];
 
     for (final shelter in shelters) {
-      final distanceMeters = _distanceMeters(
+      final distanceMeters = distanceMetersBetween(
         latitude,
         longitude,
         shelter.latitude,
@@ -108,40 +116,4 @@ List<ShelterLocation> decodeSheltersJson(String json) {
         );
       })
       .toList(growable: false);
-}
-
-double _distanceMeters(
-  double startLatitude,
-  double startLongitude,
-  double endLatitude,
-  double endLongitude,
-) {
-  const earthRadiusMeters = 6371000.0;
-  final latitudeDelta = _radians(endLatitude - startLatitude);
-  final longitudeDelta = _radians(endLongitude - startLongitude);
-  final haversine =
-      math.pow(math.sin(latitudeDelta / 2), 2) +
-      math.cos(_radians(startLatitude)) *
-          math.cos(_radians(endLatitude)) *
-          math.pow(math.sin(longitudeDelta / 2), 2);
-  return 2 * earthRadiusMeters * math.asin(math.sqrt(haversine));
-}
-
-double _radians(double degrees) => degrees * math.pi / 180;
-
-void _validateCoordinates(double latitude, double longitude) {
-  if (!latitude.isFinite || latitude < -90 || latitude > 90) {
-    throw ArgumentError.value(
-      latitude,
-      'latitude',
-      'Must be between -90 and 90',
-    );
-  }
-  if (!longitude.isFinite || longitude < -180 || longitude > 180) {
-    throw ArgumentError.value(
-      longitude,
-      'longitude',
-      'Must be between -180 and 180',
-    );
-  }
 }

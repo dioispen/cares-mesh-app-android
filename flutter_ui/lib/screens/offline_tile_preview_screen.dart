@@ -9,6 +9,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/location_service.dart';
+import '../services/map_viewport_selector.dart';
 import '../services/offline_public_facility_service.dart';
 import '../services/offline_shelter_service.dart';
 import '../services/taiwan_mbtiles_source.dart';
@@ -32,26 +33,24 @@ class OfflineTilePreviewScreen extends StatefulWidget {
     super.key,
     this.getCurrentPosition,
     this.positionStream,
-    this.findNearbyShelters,
-    this.findNearbyFacilities,
+    this.loadShelters,
+    this.loadFacilities,
   });
+
+  static const int maxVisibleShelters = ViewportMarkerSelector.maxShelters;
+  static const int maxVisibleFacilities = ViewportMarkerSelector.maxFacilities;
 
   final Future<Position> Function()? getCurrentPosition;
   final Stream<Position> Function()? positionStream;
-  final Future<List<NearbyShelter>> Function(double latitude, double longitude)?
-  findNearbyShelters;
-  final Future<List<NearbyPublicFacility>> Function(
-    double latitude,
-    double longitude,
-  )?
-  findNearbyFacilities;
+  final Future<List<ShelterLocation>> Function()? loadShelters;
+  final Future<List<PublicFacilityLocation>> Function()? loadFacilities;
 
   @visibleForTesting
   static List<NearbyPublicFacility> filterFacilities(
     Iterable<NearbyPublicFacility> facilities, {
     PublicFacilityType? typeFilter,
     required String query,
-    int limit = 40,
+    int limit = maxVisibleFacilities,
   }) {
     final normalizedQuery = query.trim().toLowerCase();
     var filtered = typeFilter == null
@@ -92,6 +91,7 @@ class OfflineTilePreviewScreen extends StatefulWidget {
 class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   static const _minZoom = 10.0;
   static const _maxZoom = 19.0;
+  static const _defaultZoom = 15.0;
   static const _initialLatitude = 25.033;
   static const _initialLongitude = 121.5654;
 
@@ -103,20 +103,26 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   TaiwanMbtilesSource? _source;
   StreamSubscription<Position>? _positionSubscription;
   int _locationRequestId = 0;
-  int _positionUpdateId = 0;
   Object? _loadError;
   bool _locationLoading = false;
   String? _locationError;
   Position? _position;
   double _centerLatitude = _initialLatitude;
   double _centerLongitude = _initialLongitude;
-  double _zoom = 15;
+  double _zoom = _defaultZoom;
   Size _mapViewportSize = Size.zero;
   bool _mapViewUpdateScheduled = false;
+  bool _pinchZoomChanged = false;
   String _searchQuery = '';
   PublicFacilityType? _facilityTypeFilter;
-  List<NearbyShelter> _nearbyShelters = const [];
-  List<NearbyPublicFacility> _nearbyFacilities = const [];
+  List<ShelterLocation> _allShelters = const [];
+  List<PublicFacilityLocation> _allFacilities = const [];
+  bool _sheltersLoaded = false;
+  bool _pendingFallbackFit = true;
+  List<NearbyShelter> _visibleShelters = const [];
+  List<NearbyPublicFacility> _visibleFacilities = const [];
+  bool _sheltersTruncated = false;
+  double? _fallbackNearestDistanceMeters;
   NearbyShelter? _selectedShelter;
   NearbyPublicFacility? _selectedFacility;
 
@@ -124,19 +130,54 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   void initState() {
     super.initState();
     unawaited(_openSource());
+    unawaited(_loadOfflineData());
     unawaited(_refreshLocation());
   }
 
   @override
   void dispose() {
     _locationRequestId++;
-    _positionUpdateId++;
     _searchController.dispose();
     _dragOffset.dispose();
     unawaited(_positionSubscription?.cancel());
     _positionSubscription = null;
     unawaited(_source?.close());
     super.dispose();
+  }
+
+  Future<void> _loadOfflineData() async {
+    await Future.wait([_loadSheltersData(), _loadFacilitiesData()]);
+  }
+
+  Future<void> _loadSheltersData() async {
+    try {
+      final shelters =
+          await (widget.loadShelters?.call() ??
+              OfflineShelterService.instance.loadAll());
+      if (!mounted) return;
+      setState(() {
+        _allShelters = shelters;
+        _sheltersLoaded = true;
+        _recomputeVisibleMarkers(allowFallbackAutoFit: _pendingFallbackFit);
+      });
+    } catch (_) {
+      // Keep empty list if offline shelter asset fails to load.
+    }
+  }
+
+  Future<void> _loadFacilitiesData() async {
+    try {
+      final facilities =
+          await (widget.loadFacilities?.call() ??
+              OfflinePublicFacilityService.instance.loadAll());
+      if (!mounted) return;
+      setState(() {
+        _allFacilities = facilities;
+        _recomputeVisibleMarkers();
+      });
+    } catch (_) {
+      // Keep empty list if offline facility asset fails to load.
+    }
   }
 
   Future<void> _openSource() async {
@@ -177,7 +218,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           await (widget.getCurrentPosition?.call() ??
               LocationService().getCurrentPosition());
       if (!mounted || requestId != _locationRequestId) return;
-      await _applyPosition(position, requestId: requestId, recenter: true);
+      _applyPosition(position, requestId: requestId, recenter: true);
       if (!mounted || requestId != _locationRequestId) return;
       final stream =
           widget.positionStream?.call() ??
@@ -188,8 +229,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
             ),
           );
       _positionSubscription = stream.listen(
-        (position) =>
-            unawaited(_handleStreamPosition(position, requestId: requestId)),
+        (position) => _handleStreamPosition(position, requestId: requestId),
         onError: (Object error, StackTrace stackTrace) {
           if (!mounted || requestId != _locationRequestId) return;
           _positionSubscription = null;
@@ -220,12 +260,9 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     }
   }
 
-  Future<void> _handleStreamPosition(
-    Position position, {
-    required int requestId,
-  }) async {
+  void _handleStreamPosition(Position position, {required int requestId}) {
     try {
-      await _applyPosition(position, requestId: requestId);
+      _applyPosition(position, requestId: requestId);
     } catch (error) {
       if (!mounted || requestId != _locationRequestId) return;
       setState(() {
@@ -246,71 +283,166 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     return '定位更新失敗：$error';
   }
 
-  Future<void> _applyPosition(
+  void _applyPosition(
     Position position, {
     required int requestId,
     bool recenter = false,
-  }) async {
+  }) {
     if (!mounted || requestId != _locationRequestId) return;
-    final updateId = ++_positionUpdateId;
-    final shelters =
-        await (widget.findNearbyShelters?.call(
-              position.latitude,
-              position.longitude,
-            ) ??
-            OfflineShelterService.instance.findNearby(
-              latitude: position.latitude,
-              longitude: position.longitude,
-            ));
-    if (!mounted ||
-        requestId != _locationRequestId ||
-        updateId != _positionUpdateId) {
-      return;
-    }
-    final facilities =
-        await (widget.findNearbyFacilities?.call(
-              position.latitude,
-              position.longitude,
-            ) ??
-            OfflinePublicFacilityService.instance.findNearby(
-              latitude: position.latitude,
-              longitude: position.longitude,
-            ));
-    if (!mounted ||
-        requestId != _locationRequestId ||
-        updateId != _positionUpdateId) {
-      return;
-    }
     setState(() {
       _position = position;
       _locationLoading = false;
       _locationError = null;
-      _nearbyShelters = shelters.take(15).toList(growable: false);
-      _nearbyFacilities = facilities;
       if (recenter) {
         _centerLatitude = position.latitude;
         _centerLongitude = position.longitude;
-        _zoom = 15;
+        _zoom = _defaultZoom;
       }
+      _recomputeVisibleMarkers(allowFallbackAutoFit: recenter);
     });
   }
 
-  int get _sourceZoom => _zoom.round().clamp(1, 15).toInt();
-  double get _sourceScale => _zoom >= 15
-      ? math.pow(2, (_zoom.round() - 15).clamp(0, 4)).toDouble()
-      : 1;
+  (double, double) get _referencePoint => _position != null
+      ? (_position!.latitude, _position!.longitude)
+      : (_centerLatitude, _centerLongitude);
 
-  double _mercatorY(double latitude) {
-    final value = latitude.clamp(-85.05112878, 85.05112878) * math.pi / 180;
-    return (1 - math.log(math.tan(value) + 1 / math.cos(value)) / math.pi) / 2;
+  void _recomputeVisibleMarkers({bool allowFallbackAutoFit = false}) {
+    if (_mapViewportSize.width <= 0 || _mapViewportSize.height <= 0) {
+      if (allowFallbackAutoFit) _pendingFallbackFit = true;
+      return;
+    }
+
+    final (refLat, refLon) = _referencePoint;
+
+    if (!_sheltersLoaded) {
+      if (allowFallbackAutoFit) _pendingFallbackFit = true;
+    } else if (_allShelters.isEmpty) {
+      _pendingFallbackFit = false;
+      _fallbackNearestDistanceMeters = null;
+    } else {
+      final hasNearby = ViewportMarkerSelector.hasShelterWithinRadius(
+        _allShelters,
+        latitude: refLat,
+        longitude: refLon,
+      );
+      if (hasNearby) {
+        _pendingFallbackFit = false;
+        _fallbackNearestDistanceMeters = null;
+      } else {
+        final nearest = ViewportMarkerSelector.selectNearestShelters(
+          _allShelters,
+          latitude: refLat,
+          longitude: refLon,
+        );
+        _fallbackNearestDistanceMeters = nearest.first.distanceMeters;
+        if (allowFallbackAutoFit) {
+          _pendingFallbackFit = false;
+          final target = ViewportMarkerSelector.fitCameraToShelters(
+            nearest,
+            viewportWidth: _mapViewportSize.width,
+            viewportHeight: _mapViewportSize.height,
+            minZoom: _minZoom,
+            maxZoom: _defaultZoom,
+          );
+          _centerLatitude = target.latitude;
+          _centerLongitude = target.longitude;
+          _zoom = target.zoom;
+        }
+      }
+    }
+
+    final bounds = GeoBounds.fromViewport(
+      centerLatitude: _centerLatitude,
+      centerLongitude: _centerLongitude,
+      zoom: _zoom,
+      viewportWidth: _mapViewportSize.width,
+      viewportHeight: _mapViewportSize.height,
+    );
+
+    final (effectiveRefLat, effectiveRefLon) = _referencePoint;
+    final normalizedQuery = _searchQuery.trim().toLowerCase();
+
+    final shelterResult = ViewportMarkerSelector.selectSheltersInViewport(
+      _allShelters,
+      bounds: bounds,
+      referenceLatitude: effectiveRefLat,
+      referenceLongitude: effectiveRefLon,
+      maxCount: OfflineTilePreviewScreen.maxVisibleShelters,
+      where: normalizedQuery.isEmpty
+          ? null
+          : (shelter) => shelter.name.toLowerCase().contains(normalizedQuery),
+    );
+    _visibleShelters = shelterResult.items;
+    _sheltersTruncated = shelterResult.isTruncated;
+
+    final facilityResult = _selectVisibleFacilities(
+      bounds: bounds,
+      referenceLatitude: effectiveRefLat,
+      referenceLongitude: effectiveRefLon,
+      normalizedQuery: normalizedQuery,
+    );
+    _visibleFacilities = facilityResult.items;
   }
 
+  ViewportSelectionResult<NearbyPublicFacility> _selectVisibleFacilities({
+    required GeoBounds bounds,
+    required double referenceLatitude,
+    required double referenceLongitude,
+    required String normalizedQuery,
+  }) {
+    final typeFilter = _facilityTypeFilter;
+    if (normalizedQuery.isEmpty) {
+      return ViewportMarkerSelector.selectFacilitiesInViewport(
+        _allFacilities,
+        bounds: bounds,
+        referenceLatitude: referenceLatitude,
+        referenceLongitude: referenceLongitude,
+        maxCount: OfflineTilePreviewScreen.maxVisibleFacilities,
+        where: typeFilter == null
+            ? null
+            : (facility) => facility.type == typeFilter,
+      );
+    }
+
+    final nameMatches = ViewportMarkerSelector.selectFacilitiesInViewport(
+      _allFacilities,
+      bounds: bounds,
+      referenceLatitude: referenceLatitude,
+      referenceLongitude: referenceLongitude,
+      maxCount: OfflineTilePreviewScreen.maxVisibleFacilities,
+      where: (facility) {
+        if (typeFilter != null && facility.type != typeFilter) return false;
+        return facility.name.toLowerCase().contains(normalizedQuery) ||
+            facility.address.toLowerCase().contains(normalizedQuery);
+      },
+    );
+    if (nameMatches.items.isNotEmpty) return nameMatches;
+
+    final matchingTypes = _matchingFacilityTypesForAlias(normalizedQuery);
+    if (matchingTypes.isEmpty) {
+      return const ViewportSelectionResult(items: [], totalInBounds: 0);
+    }
+    return ViewportMarkerSelector.selectFacilitiesInViewport(
+      _allFacilities,
+      bounds: bounds,
+      referenceLatitude: referenceLatitude,
+      referenceLongitude: referenceLongitude,
+      maxCount: OfflineTilePreviewScreen.maxVisibleFacilities,
+      where: (facility) {
+        if (typeFilter != null && facility.type != typeFilter) return false;
+        return matchingTypes.contains(facility.type);
+      },
+    );
+  }
+
+  int get _sourceZoom => sourceZoomFor(_zoom);
+  double get _sourceScale => sourceScaleFor(_zoom);
+
   Offset _worldPosition(double latitude, double longitude) {
-    final tileCount = 1 << _sourceZoom;
-    final worldPixels = tileCount * 256.0 * _sourceScale;
+    final worldPixels = worldPixelsForZoom(_zoom);
     return Offset(
       (longitude + 180) / 360 * worldPixels,
-      _mercatorY(latitude) * worldPixels,
+      mercatorY(latitude) * worldPixels,
     );
   }
 
@@ -409,6 +541,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           final nextZoom =
               (_zoom + math.log(nextDistance / previousDistance) / math.ln2)
                   .clamp(_minZoom, _maxZoom);
+          _pinchZoomChanged = true;
+          _pendingFallbackFit = false;
           _scheduleMapUpdate(() {
             _zoom = nextZoom.toDouble();
           });
@@ -424,36 +558,46 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   void _onPointerUp(PointerUpEvent event) {
     _activePointers.remove(event.pointer);
+    if (_activePointers.length < 2 && _pinchZoomChanged) _commitPinchZoom();
     if (_activePointers.isEmpty) _commitDrag();
   }
 
   void _onPointerCancel(PointerCancelEvent event) {
     _activePointers.remove(event.pointer);
+    if (_activePointers.length < 2 && _pinchZoomChanged) _commitPinchZoom();
     if (_activePointers.isEmpty) _commitDrag();
+  }
+
+  void _commitPinchZoom() {
+    _pinchZoomChanged = false;
+    setState(() {
+      _recomputeVisibleMarkers();
+    });
   }
 
   void _commitDrag() {
     final offset = _dragOffset.value;
     if (offset == Offset.zero) return;
 
-    final worldSize = (1 << _sourceZoom) * 256.0 * _sourceScale;
+    final worldSize = worldPixelsForZoom(_zoom);
     final longitudeDelta = -offset.dx / worldSize * 360;
-    final centerY = _mercatorY(_centerLatitude);
+    final centerY = mercatorY(_centerLatitude);
     final nextY = (centerY - offset.dy / worldSize).clamp(0.0, 1.0);
-    final mercator = math.pi * (1 - 2 * nextY);
-    final latitude =
-        (2 * math.atan(math.exp(mercator)) - math.pi / 2) * 180 / math.pi;
+    final latitude = inverseMercatorY(nextY);
     setState(() {
-      _centerLongitude =
-          ((_centerLongitude + longitudeDelta + 540) % 360) - 180;
+      _pendingFallbackFit = false;
+      _centerLongitude = normalizeLongitude(_centerLongitude + longitudeDelta);
       _centerLatitude = latitude;
       _dragOffset.value = Offset.zero;
+      _recomputeVisibleMarkers();
     });
   }
 
   void _changeZoom(int delta) {
     setState(() {
+      _pendingFallbackFit = false;
       _zoom = (_zoom.round() + delta).clamp(_minZoom, _maxZoom).toDouble();
+      _recomputeVisibleMarkers();
     });
   }
 
@@ -466,35 +610,24 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
         _centerLatitude = _initialLatitude;
         _centerLongitude = _initialLongitude;
       }
-      _zoom = 15;
+      _zoom = _defaultZoom;
+      _recomputeVisibleMarkers(allowFallbackAutoFit: true);
     });
   }
 
   void _onSearchChanged(String query) {
-    setState(() => _searchQuery = query);
+    setState(() {
+      _searchQuery = query;
+      _recomputeVisibleMarkers();
+    });
   }
 
   void _selectFacilityType(PublicFacilityType? type) {
     setState(() {
       _facilityTypeFilter = type;
       _selectedFacility = null;
+      _recomputeVisibleMarkers();
     });
-  }
-
-  List<NearbyPublicFacility> get _filteredFacilities =>
-      OfflineTilePreviewScreen.filterFacilities(
-        _nearbyFacilities,
-        typeFilter: _facilityTypeFilter,
-        query: _searchQuery,
-      );
-
-  List<NearbyShelter> get _searchedShelters {
-    final query = _searchQuery.trim().toLowerCase();
-    if (query.isEmpty) return _nearbyShelters;
-    return _nearbyShelters
-        .where((shelter) => shelter.location.name.toLowerCase().contains(query))
-        .take(15)
-        .toList(growable: false);
   }
 
   IconData _facilityIcon(PublicFacilityType type) => switch (type) {
@@ -541,8 +674,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
               const SizedBox(height: 8),
               Text(
                 shelter.distanceMeters < 1000
-                    ? '距離目前位置 ${shelter.distanceMeters.round()} 公尺'
-                    : '距離目前位置 ${(shelter.distanceMeters / 1000).toStringAsFixed(1)} 公里',
+                    ? '距離${_position != null ? '目前位置' : '地圖中心'} ${shelter.distanceMeters.round()} 公尺'
+                    : '距離${_position != null ? '目前位置' : '地圖中心'} ${(shelter.distanceMeters / 1000).toStringAsFixed(1)} 公里',
               ),
               const SizedBox(height: 6),
               Text('緯度 ${shelter.location.latitude.toStringAsFixed(6)}'),
@@ -589,8 +722,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
               const SizedBox(height: 8),
               Text(
                 facility.distanceMeters < 1000
-                    ? '距離目前位置 ${facility.distanceMeters.round()} 公尺'
-                    : '距離目前位置 ${(facility.distanceMeters / 1000).toStringAsFixed(1)} 公里',
+                    ? '距離${_position != null ? '目前位置' : '地圖中心'} ${facility.distanceMeters.round()} 公尺'
+                    : '距離${_position != null ? '目前位置' : '地圖中心'} ${(facility.distanceMeters / 1000).toStringAsFixed(1)} 公里',
               ),
             ],
           ),
@@ -715,7 +848,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   }
 
   Widget _buildControls() {
-    final shelters = _searchedShelters;
+    final shelters = _visibleShelters;
     return Positioned(
       left: 12,
       right: 12,
@@ -740,7 +873,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '附近避難所 ${shelters.length} / ${_nearbyShelters.length} 處',
+                      '畫面內避難所 ${shelters.length} 處',
                       style: const TextStyle(fontWeight: FontWeight.w700),
                     ),
                   ),
@@ -752,6 +885,27 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                     ),
                 ],
               ),
+              if (_sheltersTruncated)
+                const Padding(
+                  padding: EdgeInsets.only(top: 2),
+                  child: Text(
+                    '放大地圖以顯示更多避難所',
+                    key: ValueKey('shelter-zoom-in-hint'),
+                    style: TextStyle(color: Color(0xFF9A6700), fontSize: 12),
+                  ),
+                ),
+              if (_fallbackNearestDistanceMeters != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    '最近的避難所在 ${(_fallbackNearestDistanceMeters! / 1000).toStringAsFixed(1)} 公里外',
+                    key: const ValueKey('shelter-fallback-distance-hint'),
+                    style: const TextStyle(
+                      color: Color(0xFF9A6700),
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
               const SizedBox(height: 6),
               TextField(
                 controller: _searchController,
@@ -839,9 +993,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   }
 
   Widget _buildMap(Size size) {
-    _mapViewportSize = size;
-    final shelters = _searchedShelters;
-    final facilities = _filteredFacilities;
+    final shelters = _visibleShelters;
+    final facilities = _visibleFacilities;
     final mapLayer = RepaintBoundary(
       child: Stack(
         clipBehavior: Clip.none,
@@ -921,11 +1074,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 );
                 if (point.dx < -30 ||
                     point.dx > size.width + 30 ||
-                    point.dy < 120 ||
+                    point.dy < -30 ||
                     point.dy > size.height + 30) {
                   return const SizedBox.shrink();
                 }
-                final selected = identical(_selectedShelter, shelter);
+                final selected = identical(
+                  _selectedShelter?.location,
+                  shelter.location,
+                );
                 return Positioned(
                   left: point.dx - 20,
                   top: point.dy - 40,
@@ -934,10 +1090,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                   child: GestureDetector(
                     onTap: () {
                       setState(() {
+                        _pendingFallbackFit = false;
                         _selectedShelter = shelter;
                         _centerLatitude = shelter.location.latitude;
                         _centerLongitude = shelter.location.longitude;
                         _zoom = 17;
+                        _recomputeVisibleMarkers();
                       });
                       unawaited(_showShelterDetails(shelter));
                     },
@@ -964,11 +1122,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 );
                 if (point.dx < -30 ||
                     point.dx > size.width + 30 ||
-                    point.dy < 260 ||
+                    point.dy < -30 ||
                     point.dy > size.height + 30) {
                   return const SizedBox.shrink();
                 }
-                final selected = identical(_selectedFacility, facility);
+                final selected =
+                    _selectedFacility?.location.id == facility.location.id;
                 return Positioned(
                   left: point.dx - 18,
                   top: point.dy - 20,
@@ -977,10 +1136,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                   child: GestureDetector(
                     onTap: () {
                       setState(() {
+                        _pendingFallbackFit = false;
                         _selectedFacility = facility;
                         _centerLatitude = facility.location.latitude;
                         _centerLongitude = facility.location.longitude;
                         _zoom = 17;
+                        _recomputeVisibleMarkers();
                       });
                       unawaited(_showFacilityDetails(facility));
                     },
@@ -1084,47 +1245,54 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           ),
         ],
       ),
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          LayoutBuilder(
-            key: const ValueKey('offline-map-viewport'),
-            builder: (context, constraints) => _buildMap(constraints.biggest),
-          ),
-          _buildControls(),
-          if (_loadError != null)
-            Positioned(
-              left: 12,
-              right: 12,
-              bottom: 52,
-              child: Material(
-                color: Colors.white.withValues(alpha: 0.96),
-                borderRadius: BorderRadius.circular(10),
-                child: Padding(
-                  padding: const EdgeInsets.all(10),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.warning_amber_rounded),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        // 可選取，方便使用者複製路徑或回報錯誤原文。
-                        child: SelectableText(
-                          describeMbtilesLoadError(_loadError!),
-                          key: const ValueKey('offline-map-load-error'),
-                          style: const TextStyle(fontSize: 12),
-                        ),
+      body: LayoutBuilder(
+        key: const ValueKey('offline-map-viewport'),
+        builder: (context, constraints) {
+          final size = constraints.biggest;
+          if (_mapViewportSize != size) {
+            _mapViewportSize = size;
+            _recomputeVisibleMarkers(allowFallbackAutoFit: _pendingFallbackFit);
+          }
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              _buildMap(size),
+              _buildControls(),
+              if (_loadError != null)
+                Positioned(
+                  left: 12,
+                  right: 12,
+                  bottom: 52,
+                  child: Material(
+                    color: Colors.white.withValues(alpha: 0.96),
+                    borderRadius: BorderRadius.circular(10),
+                    child: Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.warning_amber_rounded),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            // 可選取，方便使用者複製路徑或回報錯誤原文。
+                            child: SelectableText(
+                              describeMbtilesLoadError(_loadError!),
+                              key: const ValueKey('offline-map-load-error'),
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: _openSource,
+                            tooltip: '重試',
+                            icon: const Icon(Icons.refresh),
+                          ),
+                        ],
                       ),
-                      IconButton(
-                        onPressed: _openSource,
-                        tooltip: '重試',
-                        icon: const Icon(Icons.refresh),
-                      ),
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }

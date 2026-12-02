@@ -1,10 +1,24 @@
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
 
 import '../services/mascot_service.dart';
+import '../services/offline_public_facility_service.dart';
+import '../services/offline_shelter_service.dart';
 import 'offline_tile_preview_screen.dart';
 
 class ShelterScreen extends StatefulWidget {
-  const ShelterScreen({super.key});
+  const ShelterScreen({
+    super.key,
+    this.getCurrentPosition,
+    this.positionStream,
+    this.loadShelters,
+    this.loadFacilities,
+  });
+
+  final Future<Position> Function()? getCurrentPosition;
+  final Stream<Position> Function()? positionStream;
+  final Future<List<ShelterLocation>> Function()? loadShelters;
+  final Future<List<PublicFacilityLocation>> Function()? loadFacilities;
 
   @override
   State<ShelterScreen> createState() => _ShelterScreenState();
@@ -40,5 +54,10 @@ class _ShelterScreenState extends State<ShelterScreen> with RouteAware {
   }
 
   @override
-  Widget build(BuildContext context) => const OfflineTilePreviewScreen();
+  Widget build(BuildContext context) => OfflineTilePreviewScreen(
+    getCurrentPosition: widget.getCurrentPosition,
+    positionStream: widget.positionStream,
+    loadShelters: widget.loadShelters,
+    loadFacilities: widget.loadFacilities,
+  );
 }

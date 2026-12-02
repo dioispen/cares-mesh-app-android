@@ -57,17 +57,24 @@ class OfflinePublicFacilityService {
 
   Future<List<PublicFacilityLocation>>? _facilities;
 
+  Future<List<PublicFacilityLocation>> loadAll() {
+    return _facilities ??= _loadFacilities().catchError((Object error) {
+      _facilities = null;
+      throw error;
+    });
+  }
+
   Future<List<NearbyPublicFacility>> findNearby({
     required double latitude,
     required double longitude,
   }) async {
     validateCoordinates(latitude, longitude);
-    final facilities = await (_facilities ??= _loadFacilities());
+    final facilities = await loadAll();
     return rankNearby(facilities, latitude: latitude, longitude: longitude);
   }
 
   Future<Set<PublicFacilityType>> get availableTypes async {
-    final facilities = await (_facilities ??= _loadFacilities());
+    final facilities = await loadAll();
     return facilities.map((facility) => facility.type).toSet();
   }
 

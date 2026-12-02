@@ -1,0 +1,448 @@
+import 'dart:math' as math;
+
+import 'geo_distance.dart';
+import 'offline_public_facility_service.dart';
+import 'offline_shelter_service.dart';
+
+const double minMercatorLatitude = -85.05112878;
+const double maxMercatorLatitude = 85.05112878;
+
+int sourceZoomFor(double zoom) => zoom.round().clamp(1, 15).toInt();
+
+double sourceScaleFor(double zoom) => zoom >= 15
+    ? math.pow(2, (zoom.round() - 15).clamp(0, 4)).toDouble()
+    : 1;
+
+double worldPixelsForZoom(double zoom) =>
+    (1 << sourceZoomFor(zoom)) * 256.0 * sourceScaleFor(zoom);
+
+double mercatorY(double latitude) {
+  final radians =
+      latitude.clamp(minMercatorLatitude, maxMercatorLatitude) * math.pi / 180;
+  return (1 - math.log(math.tan(radians) + 1 / math.cos(radians)) / math.pi) / 2;
+}
+
+double inverseMercatorY(double y) {
+  final clamped = y.clamp(0.0, 1.0);
+  final mercator = math.pi * (1 - 2 * clamped);
+  return (2 * math.atan(math.exp(mercator)) - math.pi / 2) * 180 / math.pi;
+}
+
+double normalizeLongitude(double longitude) {
+  if (longitude >= -180.0 && longitude <= 180.0) return longitude;
+  final wrapped = ((longitude + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+  if (wrapped == -180.0 && longitude > 0) return 180.0;
+  return wrapped;
+}
+
+class GeoBounds {
+  const GeoBounds({
+    required this.south,
+    required this.north,
+    required this.west,
+    required this.east,
+  });
+
+  final double south;
+  final double north;
+  final double west;
+  final double east;
+
+  bool get wrapsAntimeridian => west > east;
+
+  bool contains(double latitude, double longitude) {
+    if (latitude < south || latitude > north) return false;
+    final lon = normalizeLongitude(longitude);
+    if (west <= east) {
+      return lon >= west && lon <= east;
+    }
+    return lon >= west || lon <= east;
+  }
+
+  factory GeoBounds.fromViewport({
+    required double centerLatitude,
+    required double centerLongitude,
+    required double zoom,
+    required double viewportWidth,
+    required double viewportHeight,
+  }) {
+    validateCoordinates(centerLatitude, centerLongitude);
+    final worldPixels = worldPixelsForZoom(zoom);
+    final safeWidth = math.max(0.0, viewportWidth);
+    final safeHeight = math.max(0.0, viewportHeight);
+    final halfHeight = safeHeight / 2;
+
+    final centerY = mercatorY(centerLatitude) * worldPixels;
+    final north = inverseMercatorY((centerY - halfHeight) / worldPixels);
+    final south = inverseMercatorY((centerY + halfHeight) / worldPixels);
+
+    final lonSpan = safeWidth / worldPixels * 360.0;
+    if (lonSpan >= 360.0) {
+      return GeoBounds(south: south, north: north, west: -180.0, east: 180.0);
+    }
+    final west = normalizeLongitude(centerLongitude - lonSpan / 2);
+    final east = normalizeLongitude(centerLongitude + lonSpan / 2);
+    return GeoBounds(south: south, north: north, west: west, east: east);
+  }
+}
+
+class ViewportSelectionResult<T> {
+  const ViewportSelectionResult({
+    required this.items,
+    required this.totalInBounds,
+  });
+
+  final List<T> items;
+  final int totalInBounds;
+
+  bool get isTruncated => totalInBounds > items.length;
+}
+
+class ViewportCameraTarget {
+  const ViewportCameraTarget({
+    required this.latitude,
+    required this.longitude,
+    required this.zoom,
+  });
+
+  final double latitude;
+  final double longitude;
+  final double zoom;
+}
+
+class ViewportMarkerSelector {
+  const ViewportMarkerSelector._();
+
+  static const int maxShelters = 150;
+  static const int maxFacilities = 150;
+  static const double fallbackRadiusMeters = 10000;
+  static const int fallbackNearestCount = 3;
+
+  static ViewportSelectionResult<NearbyShelter> selectSheltersInViewport(
+    Iterable<ShelterLocation> shelters, {
+    required GeoBounds bounds,
+    required double referenceLatitude,
+    required double referenceLongitude,
+    int maxCount = maxShelters,
+    bool Function(ShelterLocation shelter)? where,
+  }) {
+    return selectInViewport<ShelterLocation, NearbyShelter>(
+      shelters,
+      bounds: bounds,
+      referenceLatitude: referenceLatitude,
+      referenceLongitude: referenceLongitude,
+      maxCount: maxCount,
+      latitudeOf: (shelter) => shelter.latitude,
+      longitudeOf: (shelter) => shelter.longitude,
+      where: where,
+      buildResult: (shelter, distanceMeters) =>
+          NearbyShelter(location: shelter, distanceMeters: distanceMeters),
+    );
+  }
+
+  static ViewportSelectionResult<NearbyPublicFacility>
+  selectFacilitiesInViewport(
+    Iterable<PublicFacilityLocation> facilities, {
+    required GeoBounds bounds,
+    required double referenceLatitude,
+    required double referenceLongitude,
+    int maxCount = maxFacilities,
+    bool Function(PublicFacilityLocation facility)? where,
+  }) {
+    return selectInViewport<PublicFacilityLocation, NearbyPublicFacility>(
+      facilities,
+      bounds: bounds,
+      referenceLatitude: referenceLatitude,
+      referenceLongitude: referenceLongitude,
+      maxCount: maxCount,
+      latitudeOf: (facility) => facility.latitude,
+      longitudeOf: (facility) => facility.longitude,
+      where: where,
+      buildResult: (facility, distanceMeters) => NearbyPublicFacility(
+        location: facility,
+        distanceMeters: distanceMeters,
+      ),
+    );
+  }
+
+  static ViewportSelectionResult<R> selectInViewport<T, R>(
+    Iterable<T> items, {
+    required GeoBounds bounds,
+    required double referenceLatitude,
+    required double referenceLongitude,
+    required int maxCount,
+    required double Function(T item) latitudeOf,
+    required double Function(T item) longitudeOf,
+    required R Function(T item, double distanceMeters) buildResult,
+    bool Function(T item)? where,
+  }) {
+    validateCoordinates(referenceLatitude, referenceLongitude);
+    if (maxCount < 0) {
+      throw ArgumentError.value(maxCount, 'maxCount', 'Must be non-negative');
+    }
+
+    const degToRad = math.pi / 180.0;
+    final refLatRad = referenceLatitude * degToRad;
+    final refLonRad = referenceLongitude * degToRad;
+    final cosRefLat = math.cos(refLatRad);
+
+    var totalInBounds = 0;
+    final heap = <_ScoredItem<T>>[];
+
+    for (final item in items) {
+      final lat = latitudeOf(item);
+      final lon = longitudeOf(item);
+      if (!bounds.contains(lat, lon)) continue;
+      if (where != null && !where(item)) continue;
+
+      totalInBounds++;
+      if (maxCount == 0) continue;
+
+      final score = _haversineScore(refLatRad, cosRefLat, refLonRad, lat, lon);
+      if (heap.length < maxCount) {
+        _heapPush(heap, _ScoredItem(item, score));
+      } else if (score < heap[0].score) {
+        _heapReplaceRoot(heap, _ScoredItem(item, score));
+      }
+    }
+
+    heap.sort((a, b) => a.score.compareTo(b.score));
+    final selected = heap
+        .map(
+          (entry) =>
+              buildResult(entry.item, _metersFromHaversineScore(entry.score)),
+        )
+        .toList(growable: false);
+
+    return ViewportSelectionResult(
+      items: selected,
+      totalInBounds: totalInBounds,
+    );
+  }
+
+  static bool hasShelterWithinRadius(
+    Iterable<ShelterLocation> shelters, {
+    required double latitude,
+    required double longitude,
+    double radiusMeters = fallbackRadiusMeters,
+  }) {
+    validateCoordinates(latitude, longitude);
+    if (radiusMeters < 0) return false;
+
+    const earthRadiusMeters = 6371000.0;
+    const degToRad = math.pi / 180.0;
+    final refLatRad = latitude * degToRad;
+    final refLonRad = longitude * degToRad;
+    final cosRefLat = math.cos(refLatRad);
+    final halfArc = (radiusMeters / (2 * earthRadiusMeters)).clamp(
+      0.0,
+      math.pi / 2,
+    );
+    final sinHalfArc = math.sin(halfArc);
+    final maxScore = sinHalfArc * sinHalfArc;
+
+    for (final shelter in shelters) {
+      final score = _haversineScore(
+        refLatRad,
+        cosRefLat,
+        refLonRad,
+        shelter.latitude,
+        shelter.longitude,
+      );
+      if (score <= maxScore) return true;
+    }
+    return false;
+  }
+
+  static List<NearbyShelter> selectNearestShelters(
+    Iterable<ShelterLocation> shelters, {
+    required double latitude,
+    required double longitude,
+    int count = fallbackNearestCount,
+  }) {
+    validateCoordinates(latitude, longitude);
+    if (count < 0) {
+      throw ArgumentError.value(count, 'count', 'Must be non-negative');
+    }
+    if (count == 0) return const [];
+
+    const degToRad = math.pi / 180.0;
+    final refLatRad = latitude * degToRad;
+    final refLonRad = longitude * degToRad;
+    final cosRefLat = math.cos(refLatRad);
+    final heap = <_ScoredItem<ShelterLocation>>[];
+
+    for (final shelter in shelters) {
+      final score = _haversineScore(
+        refLatRad,
+        cosRefLat,
+        refLonRad,
+        shelter.latitude,
+        shelter.longitude,
+      );
+      if (heap.length < count) {
+        _heapPush(heap, _ScoredItem(shelter, score));
+      } else if (score < heap[0].score) {
+        _heapReplaceRoot(heap, _ScoredItem(shelter, score));
+      }
+    }
+
+    heap.sort((a, b) => a.score.compareTo(b.score));
+    return heap
+        .map(
+          (entry) => NearbyShelter(
+            location: entry.item,
+            distanceMeters: _metersFromHaversineScore(entry.score),
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  static ViewportCameraTarget fitCameraToShelters(
+    List<NearbyShelter> shelters, {
+    required double viewportWidth,
+    required double viewportHeight,
+    double minZoom = 10.0,
+    double maxZoom = 15.0,
+  }) {
+    if (shelters.isEmpty) {
+      throw ArgumentError.value(shelters, 'shelters', 'Must not be empty');
+    }
+
+    final nearest = shelters.first.location;
+    final lowZoom = minZoom.round();
+    final highZoom = math.max(lowZoom, maxZoom.round());
+
+    if (viewportWidth <= 0 || viewportHeight <= 0) {
+      return ViewportCameraTarget(
+        latitude: nearest.latitude,
+        longitude: nearest.longitude,
+        zoom: lowZoom.toDouble(),
+      );
+    }
+
+    if (shelters.length == 1) {
+      return ViewportCameraTarget(
+        latitude: nearest.latitude,
+        longitude: nearest.longitude,
+        zoom: highZoom.toDouble(),
+      );
+    }
+
+    var minY = double.infinity;
+    var maxY = double.negativeInfinity;
+    final longitudes = <double>[];
+
+    for (final shelter in shelters) {
+      final y = mercatorY(shelter.location.latitude);
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      longitudes.add(normalizeLongitude(shelter.location.longitude));
+    }
+
+    final spanY = maxY - minY;
+    final centerLat = inverseMercatorY((minY + maxY) / 2);
+
+    longitudes.sort();
+    var maxGap = -1.0;
+    var maxGapIndex = 0;
+    for (var i = 0; i < longitudes.length; i++) {
+      final next = i + 1 < longitudes.length
+          ? longitudes[i + 1]
+          : longitudes[0] + 360.0;
+      final gap = next - longitudes[i];
+      if (gap > maxGap) {
+        maxGap = gap;
+        maxGapIndex = i;
+      }
+    }
+    final lonSpanDeg = (360.0 - maxGap).clamp(0.0, 360.0);
+    final arcWest = longitudes[(maxGapIndex + 1) % longitudes.length];
+    final centerLon = normalizeLongitude(arcWest + lonSpanDeg / 2);
+    final spanX = lonSpanDeg / 360.0;
+
+    final paddingX = math.min(40.0, viewportWidth * 0.15);
+    final paddingY = math.min(40.0, viewportHeight * 0.15);
+    final usableWidth = math.max(1.0, viewportWidth - 2 * paddingX);
+    final usableHeight = math.max(1.0, viewportHeight - 2 * paddingY);
+
+    for (var z = highZoom; z >= lowZoom; z--) {
+      final worldPixels = worldPixelsForZoom(z.toDouble());
+      if (spanX * worldPixels <= usableWidth &&
+          spanY * worldPixels <= usableHeight) {
+        return ViewportCameraTarget(
+          latitude: centerLat,
+          longitude: centerLon,
+          zoom: z.toDouble(),
+        );
+      }
+    }
+
+    return ViewportCameraTarget(
+      latitude: nearest.latitude,
+      longitude: nearest.longitude,
+      zoom: lowZoom.toDouble(),
+    );
+  }
+}
+
+class _ScoredItem<T> {
+  const _ScoredItem(this.item, this.score);
+
+  final T item;
+  final double score;
+}
+
+double _haversineScore(
+  double refLatRad,
+  double cosRefLat,
+  double refLonRad,
+  double targetLat,
+  double targetLon,
+) {
+  const degToRad = math.pi / 180.0;
+  final targetLatRad = targetLat * degToRad;
+  final dLat = (targetLatRad - refLatRad) * 0.5;
+  final dLon = (targetLon * degToRad - refLonRad) * 0.5;
+  final sinLat = math.sin(dLat);
+  final sinLon = math.sin(dLon);
+  return sinLat * sinLat + cosRefLat * math.cos(targetLatRad) * sinLon * sinLon;
+}
+
+double _metersFromHaversineScore(double score) {
+  const earthRadiusMeters = 6371000.0;
+  return 2 * earthRadiusMeters * math.asin(math.sqrt(score.clamp(0.0, 1.0)));
+}
+
+void _heapPush<T>(List<_ScoredItem<T>> heap, _ScoredItem<T> entry) {
+  heap.add(entry);
+  var index = heap.length - 1;
+  while (index > 0) {
+    final parent = (index - 1) >> 1;
+    if (heap[parent].score >= heap[index].score) break;
+    final temp = heap[parent];
+    heap[parent] = heap[index];
+    heap[index] = temp;
+    index = parent;
+  }
+}
+
+void _heapReplaceRoot<T>(List<_ScoredItem<T>> heap, _ScoredItem<T> entry) {
+  heap[0] = entry;
+  var index = 0;
+  final length = heap.length;
+  while (true) {
+    final left = (index << 1) + 1;
+    if (left >= length) break;
+    final right = left + 1;
+    var largest = left;
+    if (right < length && heap[right].score > heap[left].score) {
+      largest = right;
+    }
+    if (heap[index].score >= heap[largest].score) break;
+    final temp = heap[index];
+    heap[index] = heap[largest];
+    heap[largest] = temp;
+    index = largest;
+  }
+}
