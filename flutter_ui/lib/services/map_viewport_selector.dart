@@ -84,6 +84,17 @@ class GeoBounds {
     final east = normalizeLongitude(centerLongitude + lonSpan / 2);
     return GeoBounds(south: south, north: north, west: west, east: east);
   }
+
+  @override
+  bool operator ==(Object other) =>
+      other is GeoBounds &&
+      other.south == south &&
+      other.north == north &&
+      other.west == west &&
+      other.east == east;
+
+  @override
+  int get hashCode => Object.hash(south, north, west, east);
 }
 
 class ViewportSelectionResult<T> {
@@ -356,6 +367,72 @@ class ViewportMarkerSelector {
     return ViewportCameraTarget(
       latitude: fallbackLat,
       longitude: fallbackLon,
+      zoom: lowZoom.toDouble(),
+    );
+  }
+
+  static ViewportCameraTarget fitCameraToBounds(
+    GeoBounds bounds, {
+    required double fallbackLatitude,
+    required double fallbackLongitude,
+    required double viewportWidth,
+    required double viewportHeight,
+    double minZoom = 10.0,
+    double maxZoom = 16.0,
+  }) {
+    validateCoordinates(fallbackLatitude, fallbackLongitude);
+    validateCoordinates(bounds.south, bounds.west);
+    validateCoordinates(bounds.north, bounds.east);
+
+    final lowZoom = minZoom.ceil();
+    final highZoom = math.max(lowZoom, maxZoom.floor());
+
+    if (viewportWidth <= 0 || viewportHeight <= 0) {
+      return ViewportCameraTarget(
+        latitude: fallbackLatitude,
+        longitude: fallbackLongitude,
+        zoom: lowZoom.toDouble(),
+      );
+    }
+
+    final northY = mercatorY(bounds.north);
+    final southY = mercatorY(bounds.south);
+    final minY = math.min(northY, southY);
+    final maxY = math.max(northY, southY);
+    final spanY = maxY - minY;
+    final centerLat = inverseMercatorY((minY + maxY) / 2);
+
+    final west = normalizeLongitude(bounds.west);
+    final east = normalizeLongitude(bounds.east);
+    final double lonSpanDeg;
+    if (west <= east) {
+      lonSpanDeg = (east - west).clamp(0.0, 360.0);
+    } else {
+      lonSpanDeg = (east + 360.0 - west).clamp(0.0, 360.0);
+    }
+    final centerLon = normalizeLongitude(west + lonSpanDeg / 2);
+    final spanX = lonSpanDeg / 360.0;
+
+    final paddingX = math.min(40.0, viewportWidth * 0.15);
+    final paddingY = math.min(40.0, viewportHeight * 0.15);
+    final usableWidth = math.max(1.0, viewportWidth - 2 * paddingX);
+    final usableHeight = math.max(1.0, viewportHeight - 2 * paddingY);
+
+    for (var z = highZoom; z >= lowZoom; z--) {
+      final worldPixels = worldPixelsForZoom(z.toDouble());
+      if (spanX * worldPixels <= usableWidth &&
+          spanY * worldPixels <= usableHeight) {
+        return ViewportCameraTarget(
+          latitude: centerLat,
+          longitude: centerLon,
+          zoom: z.toDouble(),
+        );
+      }
+    }
+
+    return ViewportCameraTarget(
+      latitude: fallbackLatitude,
+      longitude: fallbackLongitude,
       zoom: lowZoom.toDouble(),
     );
   }

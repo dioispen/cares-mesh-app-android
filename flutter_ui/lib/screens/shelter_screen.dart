@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../services/mascot_service.dart';
+import '../services/offline_admin_area_service.dart';
 import '../services/offline_public_facility_service.dart';
 import '../services/offline_shelter_service.dart';
 import '../services/shelter_query_center.dart';
@@ -14,6 +15,7 @@ class ShelterScreen extends StatefulWidget {
     this.positionStream,
     this.loadShelters,
     this.loadFacilities,
+    this.loadAdminAreas,
     this.queryCenterNotifier,
   });
 
@@ -21,6 +23,7 @@ class ShelterScreen extends StatefulWidget {
   final Stream<Position> Function()? positionStream;
   final Future<List<ShelterLocation>> Function()? loadShelters;
   final Future<List<PublicFacilityLocation>> Function()? loadFacilities;
+  final Future<AdminAreaCatalog> Function()? loadAdminAreas;
   final ValueNotifier<QueryCenter>? queryCenterNotifier;
 
   @override
@@ -62,6 +65,7 @@ class _ShelterScreenState extends State<ShelterScreen> with RouteAware {
     positionStream: widget.positionStream,
     loadShelters: widget.loadShelters,
     loadFacilities: widget.loadFacilities,
+    loadAdminAreas: widget.loadAdminAreas,
     queryCenterNotifier: widget.queryCenterNotifier,
   );
 }

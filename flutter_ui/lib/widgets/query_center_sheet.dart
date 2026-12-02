@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../services/coordinate_parser.dart';
+import '../services/offline_admin_area_service.dart';
 import '../services/shelter_query_center.dart';
 
 sealed class QueryCenterSheetAction {
@@ -33,27 +36,44 @@ class QueryCenterSheetTab {
 Future<QueryCenterSheetAction?> showQueryCenterSheet(
   BuildContext context, {
   List<QueryCenterSheetTab>? tabs,
+  Future<AdminAreaCatalog> Function()? loadAdminAreas,
 }) {
   return showModalBottomSheet<QueryCenterSheetAction>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (context) => QueryCenterSheet(tabs: tabs),
+    builder: (context) =>
+        QueryCenterSheet(tabs: tabs, loadAdminAreas: loadAdminAreas),
   );
 }
 
 class QueryCenterSheet extends StatefulWidget {
-  const QueryCenterSheet({super.key, this.tabs});
+  const QueryCenterSheet({super.key, this.tabs, this.loadAdminAreas});
 
   final List<QueryCenterSheetTab>? tabs;
+  final Future<AdminAreaCatalog> Function()? loadAdminAreas;
 
-  static List<QueryCenterSheetTab> defaultTabs() => [
-    QueryCenterSheetTab(
-      label: '座標',
-      builder: (context, onConfirm) =>
-          _CoordinateInputTab(onConfirm: onConfirm),
-    ),
-  ];
+  static List<QueryCenterSheetTab> defaultTabs({
+    Future<AdminAreaCatalog> Function()? loadAdminAreas,
+  }) {
+    Future<AdminAreaCatalog>? cachedFuture;
+    Future<AdminAreaCatalog> loadCatalog() => cachedFuture ??= Future.sync(
+      loadAdminAreas ?? OfflineAdminAreaService.instance.loadCatalog,
+    );
+
+    return [
+      QueryCenterSheetTab(
+        label: '行政區',
+        builder: (context, onConfirm) =>
+            _AdminAreaInputTab(loadCatalog: loadCatalog, onConfirm: onConfirm),
+      ),
+      QueryCenterSheetTab(
+        label: '座標',
+        builder: (context, onConfirm) =>
+            _CoordinateInputTab(onConfirm: onConfirm),
+      ),
+    ];
+  }
 
   @override
   State<QueryCenterSheet> createState() => _QueryCenterSheetState();
@@ -67,7 +87,9 @@ class _QueryCenterSheetState extends State<QueryCenterSheet>
   @override
   void initState() {
     super.initState();
-    _tabs = widget.tabs ?? QueryCenterSheet.defaultTabs();
+    _tabs =
+        widget.tabs ??
+        QueryCenterSheet.defaultTabs(loadAdminAreas: widget.loadAdminAreas);
     _tabController = TabController(length: _tabs.length, vsync: this);
   }
 
@@ -127,6 +149,225 @@ class _QueryCenterSheetState extends State<QueryCenterSheet>
           ),
         ),
       ),
+    );
+  }
+}
+
+class _AdminAreaInputTab extends StatefulWidget {
+  const _AdminAreaInputTab({
+    required this.loadCatalog,
+    required this.onConfirm,
+  });
+
+  final Future<AdminAreaCatalog> Function() loadCatalog;
+  final void Function(PinnedQueryCenter center) onConfirm;
+
+  @override
+  State<_AdminAreaInputTab> createState() => _AdminAreaInputTabState();
+}
+
+class _AdminAreaInputTabState extends State<_AdminAreaInputTab> {
+  AdminAreaCatalog? _catalog;
+  Object? _loadError;
+  bool _loading = true;
+  String? _selectedCounty;
+  String? _selectedTown;
+  String? _selectedVillage;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    try {
+      final catalog = await widget.loadCatalog();
+      if (!mounted) return;
+      setState(() {
+        _catalog = catalog;
+        _loadError = null;
+        _loading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loadError = error;
+        _loading = false;
+      });
+    }
+  }
+
+  void _onCountyChanged(String? county) {
+    setState(() {
+      _selectedCounty = county;
+      _selectedTown = null;
+      _selectedVillage = null;
+    });
+  }
+
+  void _onTownChanged(String? town) {
+    setState(() {
+      _selectedTown = town;
+      _selectedVillage = null;
+    });
+  }
+
+  void _onVillageChanged(String? village) {
+    setState(() {
+      _selectedVillage = village;
+    });
+  }
+
+  void _submit() {
+    final catalog = _catalog;
+    final county = _selectedCounty;
+    final town = _selectedTown;
+    if (catalog == null || county == null || town == null) return;
+    final area = catalog.findArea(county, town, _selectedVillage);
+    if (area == null) return;
+    widget.onConfirm(
+      PinnedQueryCenter(
+        latitude: area.latitude,
+        longitude: area.longitude,
+        label: area.displayLabel,
+        source: QueryCenterSource.adminArea,
+        bounds: area.bounds,
+        representativeAreaName: area.specificName,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Padding(
+        key: ValueKey('admin-area-loading'),
+        padding: EdgeInsets.symmetric(vertical: 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(height: 10),
+            Text('正在載入行政區資料…', style: TextStyle(color: Colors.black54)),
+          ],
+        ),
+      );
+    }
+
+    if (_loadError != null) {
+      return Padding(
+        key: const ValueKey('admin-area-load-error'),
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Text(
+          '行政區資料載入失敗：$_loadError',
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.error,
+            fontSize: 13,
+          ),
+        ),
+      );
+    }
+
+    final catalog = _catalog!;
+    final counties = catalog.counties;
+    final towns = _selectedCounty == null
+        ? const <AdminArea>[]
+        : catalog.townsOf(_selectedCounty!);
+    final villages = (_selectedCounty == null || _selectedTown == null)
+        ? const <AdminArea>[]
+        : catalog.villagesOf(_selectedCounty!, _selectedTown!);
+    final canConfirm =
+        _selectedCounty != null &&
+        _selectedTown != null &&
+        catalog.findArea(_selectedCounty!, _selectedTown!, _selectedVillage) !=
+            null;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        InputDecorator(
+          decoration: const InputDecoration(
+            labelText: '縣市',
+            border: OutlineInputBorder(),
+            isDense: true,
+            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          ),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<String>(
+              key: const ValueKey('admin-area-county-dropdown'),
+              isExpanded: true,
+              value: _selectedCounty,
+              hint: const Text('請選擇縣市'),
+              items: [
+                for (final county in counties)
+                  DropdownMenuItem<String>(value: county, child: Text(county)),
+              ],
+              onChanged: _onCountyChanged,
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        InputDecorator(
+          decoration: const InputDecoration(
+            labelText: '鄉鎮市區',
+            border: OutlineInputBorder(),
+            isDense: true,
+            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          ),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<String>(
+              key: const ValueKey('admin-area-town-dropdown'),
+              isExpanded: true,
+              value: _selectedTown,
+              hint: const Text('請選擇鄉鎮市區'),
+              items: [
+                for (final town in towns)
+                  DropdownMenuItem<String>(
+                    value: town.town,
+                    child: Text(town.town),
+                  ),
+              ],
+              onChanged: _selectedCounty == null ? null : _onTownChanged,
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        InputDecorator(
+          decoration: const InputDecoration(
+            labelText: '村里',
+            border: OutlineInputBorder(),
+            isDense: true,
+            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          ),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<String?>(
+              key: const ValueKey('admin-area-village-dropdown'),
+              isExpanded: true,
+              value: _selectedTown == null ? null : _selectedVillage,
+              items: [
+                const DropdownMenuItem<String?>(
+                  value: null,
+                  child: Text('（不指定）'),
+                ),
+                for (final village in villages)
+                  DropdownMenuItem<String?>(
+                    value: village.village,
+                    child: Text(village.village!),
+                  ),
+              ],
+              onChanged: _selectedTown == null ? null : _onVillageChanged,
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        FilledButton(
+          key: const ValueKey('admin-area-confirm-button'),
+          onPressed: canConfirm ? _submit : null,
+          child: const Text('查詢'),
+        ),
+      ],
     );
   }
 }

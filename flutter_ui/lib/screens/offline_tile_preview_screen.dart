@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../services/geo_distance.dart';
 import '../services/location_service.dart';
 import '../services/map_viewport_selector.dart';
+import '../services/offline_admin_area_service.dart';
 import '../services/offline_public_facility_service.dart';
 import '../services/offline_shelter_service.dart';
 import '../services/shelter_query_center.dart';
@@ -24,6 +25,7 @@ class OfflineTilePreviewScreen extends StatefulWidget {
     this.positionStream,
     this.loadShelters,
     this.loadFacilities,
+    this.loadAdminAreas,
     this.queryCenterNotifier,
   });
 
@@ -34,6 +36,7 @@ class OfflineTilePreviewScreen extends StatefulWidget {
   final Stream<Position> Function()? positionStream;
   final Future<List<ShelterLocation>> Function()? loadShelters;
   final Future<List<PublicFacilityLocation>> Function()? loadFacilities;
+  final Future<AdminAreaCatalog> Function()? loadAdminAreas;
   final ValueNotifier<QueryCenter>? queryCenterNotifier;
 
   @override
@@ -81,6 +84,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   List<PublicFacilityLocation> _allFacilities = const [];
   bool _sheltersLoaded = false;
   bool _pendingFallbackFit = true;
+  bool _pendingAdminAreaFit = false;
   String? _shelterLoadError;
   String? _facilityLoadError;
   List<NearbyShelter> _visibleShelters = const [];
@@ -113,12 +117,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       :final latitude,
       :final longitude,
       :final source,
+      :final bounds,
     )) {
       _centerLatitude = latitude;
       _centerLongitude = longitude;
       _zoom = source == QueryCenterSource.coordinates
           ? _coordinatePinZoom
           : _defaultZoom;
+      _pendingAdminAreaFit = bounds != null;
       _pendingFallbackFit = true;
     }
     unawaited(_openSource());
@@ -167,9 +173,13 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       if (_queryCenter case PinnedQueryCenter(
         :final latitude,
         :final longitude,
+        :final bounds,
       )) {
         _centerLatitude = latitude;
         _centerLongitude = longitude;
+        _pendingAdminAreaFit = bounds != null;
+      } else {
+        _pendingAdminAreaFit = false;
       }
       _recomputeVisibleMarkers(allowFallbackAutoFit: isPinned);
     });
@@ -388,6 +398,28 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     if (_mapViewportSize.width <= 0 || _mapViewportSize.height <= 0) {
       if (allowFallbackAutoFit) _pendingFallbackFit = true;
       return;
+    }
+
+    if (_pendingAdminAreaFit) {
+      _pendingAdminAreaFit = false;
+      if (_queryCenter case PinnedQueryCenter(
+        :final latitude,
+        :final longitude,
+        :final bounds?,
+      )) {
+        final target = ViewportMarkerSelector.fitCameraToBounds(
+          bounds,
+          fallbackLatitude: latitude,
+          fallbackLongitude: longitude,
+          viewportWidth: _mapViewportSize.width,
+          viewportHeight: _mapViewportSize.height,
+          minZoom: _minZoom,
+          maxZoom: _coordinatePinZoom,
+        );
+        _centerLatitude = target.latitude;
+        _centerLongitude = target.longitude;
+        _zoom = target.zoom;
+      }
     }
 
     final (refLat, refLon) = _referencePoint;
@@ -609,6 +641,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     _setQueryCenterValue(pinned);
     setState(() {
       _pendingFallbackFit = false;
+      _pendingAdminAreaFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
       _recomputeVisibleMarkers(allowFallbackAutoFit: true);
@@ -632,6 +665,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     if (!mounted) return;
     _setQueryCenterValue(previous);
     setState(() {
+      _pendingAdminAreaFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
       _recomputeVisibleMarkers(allowFallbackAutoFit: false);
@@ -671,6 +705,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                   .clamp(_minZoom, _maxZoom);
           _pinchZoomChanged = true;
           _pendingFallbackFit = false;
+          _pendingAdminAreaFit = false;
           _scheduleMapUpdate(() {
             _zoom = nextZoom.toDouble();
           });
@@ -735,6 +770,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     final latitude = inverseMercatorY(nextY);
     setState(() {
       _pendingFallbackFit = false;
+      _pendingAdminAreaFit = false;
       _centerLongitude = normalizeLongitude(_centerLongitude + longitudeDelta);
       _centerLatitude = latitude;
       _dragOffset.value = Offset.zero;
@@ -745,6 +781,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   void _changeZoom(int delta) {
     setState(() {
       _pendingFallbackFit = false;
+      _pendingAdminAreaFit = false;
       _zoom = (_zoom.round() + delta).clamp(_minZoom, _maxZoom).toDouble();
       _recomputeVisibleMarkers();
     });
@@ -762,7 +799,10 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   }
 
   Future<void> _openQueryCenterSheet() async {
-    final action = await showQueryCenterSheet(context);
+    final action = await showQueryCenterSheet(
+      context,
+      loadAdminAreas: widget.loadAdminAreas,
+    );
     if (!mounted || action == null) return;
     switch (action) {
       case QueryCenterSheetSelected(:final center):
@@ -781,7 +821,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _selectedFacility = null;
       _centerLatitude = center.latitude;
       _centerLongitude = center.longitude;
-      _zoom = _coordinatePinZoom;
+      if (center.bounds != null) {
+        _pendingAdminAreaFit = true;
+      } else {
+        _pendingAdminAreaFit = false;
+        _zoom = _coordinatePinZoom;
+      }
       _recomputeVisibleMarkers(allowFallbackAutoFit: true);
     });
   }
@@ -789,6 +834,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   void _clearQueryCenter() {
     _setQueryCenterValue(const QueryCenter.followGps());
     setState(() {
+      _pendingAdminAreaFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
       if (_hasValidPosition) {
@@ -827,6 +873,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     setState(() {
       _pickMode = false;
       _pendingFallbackFit = false;
+      _pendingAdminAreaFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
       _recomputeVisibleMarkers(allowFallbackAutoFit: true);
@@ -870,10 +917,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     required double targetLatitude,
     required double targetLongitude,
   }) {
-    if (_queryCenter.isPinned) {
-      final lines = <Widget>[
-        Text('距離查詢點 ${formatDistanceMeters(primaryDistanceMeters)}'),
-      ];
+    if (_queryCenter case final PinnedQueryCenter pinned) {
+      final distanceText = formatDistanceMeters(primaryDistanceMeters);
+      final areaName = pinned.effectiveRepresentativeAreaName;
+      final primaryLine =
+          pinned.isAdminAreaRepresentative && areaName != null
+          ? '距離查詢點約 $distanceText（以$areaName代表點估算）'
+          : '距離查詢點 $distanceText';
+      final lines = <Widget>[Text(primaryLine)];
       if (_hasValidPosition) {
         final gpsDistanceMeters = distanceMetersBetween(
           _position!.latitude,
@@ -1031,6 +1082,23 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                       '因此地圖不顯示醫院。',
                   uri: Uri.parse('https://data.gov.tw/dataset/15393'),
                 ),
+                _dataSourceItem(
+                  title: '行政區界',
+                  details:
+                      '內政部國土測繪中心鄉鎮市區界線(TWD97經緯度)資料集 #7441'
+                      '（檔案版本 1140318，來源頁 metadata 更新日期 2025-12-24）'
+                      '與村里界圖(TWD97經緯度)資料集 #7438'
+                      '（檔案版本 1151126，來源頁 metadata 更新日期 2026-11-30），'
+                      '皆採政府資料開放授權條款第 1 版。',
+                  uri: Uri.parse('https://data.gov.tw/dataset/7441'),
+                  linkLabel: '開啟鄉鎮市區界線來源 (#7441)',
+                  extraLinks: [
+                    (
+                      '開啟村里界圖來源 (#7438)',
+                      Uri.parse('https://data.gov.tw/dataset/7438'),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -1049,6 +1117,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     required String title,
     required String details,
     required Uri uri,
+    String linkLabel = '開啟來源',
+    List<(String, Uri)> extraLinks = const [],
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -1058,10 +1128,21 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
           const SizedBox(height: 4),
           Text(details),
-          TextButton.icon(
-            onPressed: () => _openDataSource(uri),
-            icon: const Icon(Icons.open_in_new_rounded, size: 16),
-            label: const Text('開啟來源'),
+          Wrap(
+            spacing: 8,
+            children: [
+              TextButton.icon(
+                onPressed: () => _openDataSource(uri),
+                icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                label: Text(linkLabel),
+              ),
+              for (final (label, extraUri) in extraLinks)
+                TextButton.icon(
+                  onPressed: () => _openDataSource(extraUri),
+                  icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                  label: Text(label),
+                ),
+            ],
           ),
         ],
       ),
@@ -1584,6 +1665,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                           : () {
                               setState(() {
                                 _pendingFallbackFit = false;
+                                _pendingAdminAreaFit = false;
                                 _selectedShelter = shelter;
                                 _centerLatitude = shelter.location.latitude;
                                 _centerLongitude = shelter.location.longitude;
@@ -1636,6 +1718,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                           : () {
                               setState(() {
                                 _pendingFallbackFit = false;
+                                _pendingAdminAreaFit = false;
                                 _selectedFacility = facility;
                                 _centerLatitude = facility.location.latitude;
                                 _centerLongitude = facility.location.longitude;

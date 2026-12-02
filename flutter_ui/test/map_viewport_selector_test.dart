@@ -577,4 +577,142 @@ void main() {
       },
     );
   });
+
+  group('ViewportMarkerSelector.fitCameraToBounds', () {
+    test('fits an administrative district bounds inside the viewport', () {
+      // Da'an District bounds (~4.2 km x 4.5 km).
+      const daanBounds = GeoBounds(
+        south: 25.00776,
+        north: 25.04546,
+        west: 121.52169,
+        east: 121.56595,
+      );
+
+      final target = ViewportMarkerSelector.fitCameraToBounds(
+        daanBounds,
+        fallbackLatitude: 25.02676,
+        fallbackLongitude: 121.53895,
+        viewportWidth: 400,
+        viewportHeight: 600,
+        minZoom: 10,
+        maxZoom: 16,
+      );
+
+      expect(target.zoom, greaterThan(10));
+      expect(target.zoom, lessThan(16));
+
+      final viewport = GeoBounds.fromViewport(
+        centerLatitude: target.latitude,
+        centerLongitude: target.longitude,
+        zoom: target.zoom,
+        viewportWidth: 400,
+        viewportHeight: 600,
+      );
+      expect(viewport.contains(daanBounds.south, daanBounds.west), isTrue);
+      expect(viewport.contains(daanBounds.north, daanBounds.east), isTrue);
+    });
+
+    test('clamps tiny village bounds to maxZoom', () {
+      const tinyBounds = GeoBounds(
+        south: 25.0280,
+        north: 25.0286,
+        west: 121.5280,
+        east: 121.5286,
+      );
+
+      final target = ViewportMarkerSelector.fitCameraToBounds(
+        tinyBounds,
+        fallbackLatitude: 25.0283,
+        fallbackLongitude: 121.5283,
+        viewportWidth: 400,
+        viewportHeight: 600,
+        minZoom: 10,
+        maxZoom: 16,
+      );
+
+      expect(target.zoom, 16.0);
+      expect(target.latitude, closeTo(25.0283, 0.0002));
+      expect(target.longitude, closeTo(121.5283, 0.0002));
+    });
+
+    test(
+      'centers on representative point at zoom 10 when bounds exceed zoom 10',
+      () {
+        // E.g. Qijin District whose bounds span Taiping Island to Kaohsiung.
+        const hugeBounds = GeoBounds(
+          south: 10.37135,
+          north: 22.61958,
+          west: 114.35928,
+          east: 120.32034,
+        );
+
+        final target = ViewportMarkerSelector.fitCameraToBounds(
+          hugeBounds,
+          fallbackLatitude: 22.58239,
+          fallbackLongitude: 120.28886,
+          viewportWidth: 400,
+          viewportHeight: 600,
+          minZoom: 10,
+          maxZoom: 16,
+        );
+
+        expect(target.zoom, 10.0);
+        expect(target.latitude, 22.58239);
+        expect(target.longitude, 120.28886);
+      },
+    );
+
+    test('falls back to representative point at minZoom when viewport is empty', () {
+      const bounds = GeoBounds(
+        south: 25.0,
+        north: 25.05,
+        west: 121.5,
+        east: 121.55,
+      );
+
+      final target = ViewportMarkerSelector.fitCameraToBounds(
+        bounds,
+        fallbackLatitude: 25.02,
+        fallbackLongitude: 121.52,
+        viewportWidth: 0,
+        viewportHeight: 0,
+        minZoom: 10,
+        maxZoom: 16,
+      );
+
+      expect(target.zoom, 10.0);
+      expect(target.latitude, 25.02);
+      expect(target.longitude, 121.52);
+    });
+
+    test('handles antimeridian-wrapping bounds cleanly', () {
+      const wrappedBounds = GeoBounds(
+        south: -0.02,
+        north: 0.02,
+        west: 179.98,
+        east: -179.98,
+      );
+
+      final target = ViewportMarkerSelector.fitCameraToBounds(
+        wrappedBounds,
+        fallbackLatitude: 0.0,
+        fallbackLongitude: 180.0,
+        viewportWidth: 400,
+        viewportHeight: 600,
+        minZoom: 10,
+        maxZoom: 16,
+      );
+
+      expect(target.zoom, greaterThan(10));
+      final viewport = GeoBounds.fromViewport(
+        centerLatitude: target.latitude,
+        centerLongitude: target.longitude,
+        zoom: target.zoom,
+        viewportWidth: 400,
+        viewportHeight: 600,
+      );
+      expect(viewport.contains(0.0, 179.98), isTrue);
+      expect(viewport.contains(0.0, -179.98), isTrue);
+    });
+  });
 }

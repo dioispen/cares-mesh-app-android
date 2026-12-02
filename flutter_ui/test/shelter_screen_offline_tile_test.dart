@@ -7,12 +7,104 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/screens/offline_tile_preview_screen.dart';
 import 'package:flutter_ui/screens/shelter_screen.dart';
 import 'package:flutter_ui/services/location_service.dart';
+import 'package:flutter_ui/services/map_viewport_selector.dart';
 import 'package:flutter_ui/services/mascot_service.dart';
+import 'package:flutter_ui/services/offline_admin_area_service.dart';
 import 'package:flutter_ui/services/offline_public_facility_service.dart';
 import 'package:flutter_ui/services/offline_shelter_service.dart';
 import 'package:flutter_ui/services/shelter_query_center.dart';
 import 'package:flutter_ui/widgets/mascot_assistant.dart';
 import 'package:geolocator/geolocator.dart';
+
+AdminAreaCatalog _fakeAdminAreas() => AdminAreaCatalog.fromAreas(const [
+  AdminArea(
+    county: '臺北市',
+    town: '大安區',
+    latitude: 25.02676,
+    longitude: 121.53895,
+    bounds: GeoBounds(
+      south: 25.00776,
+      north: 25.04546,
+      west: 121.52169,
+      east: 121.56595,
+    ),
+  ),
+  AdminArea(
+    county: '臺北市',
+    town: '大安區',
+    village: '錦安里',
+    latitude: 25.02818,
+    longitude: 121.52834,
+    bounds: GeoBounds(
+      south: 25.02639,
+      north: 25.03018,
+      west: 121.52589,
+      east: 121.53063,
+    ),
+  ),
+  AdminArea(
+    county: '臺北市',
+    town: '大安區',
+    village: '龍安里',
+    latitude: 25.0245,
+    longitude: 121.5345,
+    bounds: GeoBounds(
+      south: 25.022,
+      north: 25.027,
+      west: 121.531,
+      east: 121.538,
+    ),
+  ),
+  AdminArea(
+    county: '臺北市',
+    town: '信義區',
+    latitude: 25.0306,
+    longitude: 121.572,
+    bounds: GeoBounds(
+      south: 25.012,
+      north: 25.05,
+      west: 121.553,
+      east: 121.592,
+    ),
+  ),
+  AdminArea(
+    county: '高雄市',
+    town: '苓雅區',
+    latitude: 22.626,
+    longitude: 120.312,
+    bounds: GeoBounds(
+      south: 22.61,
+      north: 22.64,
+      west: 120.295,
+      east: 120.335,
+    ),
+  ),
+  AdminArea(
+    county: '高雄市',
+    town: '苓雅區',
+    village: '苓洲里',
+    latitude: 22.618,
+    longitude: 120.299,
+    bounds: GeoBounds(
+      south: 22.615,
+      north: 22.621,
+      west: 120.296,
+      east: 120.303,
+    ),
+  ),
+  AdminArea(
+    county: '屏東縣',
+    town: '牡丹鄉',
+    latitude: 22.14,
+    longitude: 120.78,
+    bounds: GeoBounds(
+      south: 22.11,
+      north: 22.17,
+      west: 120.74,
+      east: 120.82,
+    ),
+  ),
+]);
 
 Position _testPosition(double latitude, double longitude) => Position(
   longitude: longitude,
@@ -627,6 +719,7 @@ void main() {
                 ),
               ],
               loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
             ),
           ),
         );
@@ -639,13 +732,18 @@ void main() {
           findsNothing,
         );
 
-        // Open query-center sheet.
+        // Open query-center sheet; 「行政區」 is the first/default tab.
         await tester.tap(find.byKey(const ValueKey('query-center-field')));
         await tester.pumpAndSettle();
 
         expect(find.text('指定查詢地點'), findsOneWidget);
+        expect(find.text('行政區'), findsOneWidget);
         expect(find.text('座標'), findsOneWidget);
         expect(find.text('改在地圖上選擇'), findsOneWidget);
+
+        // Switch to 「座標」 tab.
+        await tester.tap(find.text('座標'));
+        await tester.pumpAndSettle();
 
         // Confirm button starts disabled.
         FilledButton confirmButton() => tester.widget<FilledButton>(
@@ -787,6 +885,7 @@ void main() {
                 ),
               ],
               loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
             ),
           ),
         );
@@ -1040,6 +1139,7 @@ void main() {
                   throw const LocationServiceException('GPS 訊號不足'),
               loadShelters: () async => const [],
               loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
             ),
           ),
         );
@@ -1059,8 +1159,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('指定查詢地點'), findsOneWidget);
 
-        // Pinning a coordinate hides the warning field; location error stays subtle
-        // (no blue arrow, FAB shows retry icon).
+        // Switch to 「座標」 tab and pin a coordinate.
+        await tester.tap(find.text('座標'));
+        await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('coordinate-input-field')),
           '25.0330, 121.5654',
@@ -1217,6 +1318,7 @@ void main() {
             positionStream: () => streamController.stream,
             loadShelters: () async => const [],
             loadFacilities: () async => const [],
+            loadAdminAreas: () async => _fakeAdminAreas(),
           ),
         );
 
@@ -1225,6 +1327,8 @@ void main() {
         await tester.pump();
 
         await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('座標'));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('coordinate-input-field')),
@@ -1275,6 +1379,7 @@ void main() {
               positionStream: () => streamController.stream,
               loadShelters: () async => const [],
               loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
             ),
           ),
         );
@@ -1291,6 +1396,8 @@ void main() {
 
         // Pin a far-away point (Kaohsiung), then tap FAB.
         await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('座標'));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('coordinate-input-field')),
@@ -1335,6 +1442,7 @@ void main() {
               positionStream: () => streamController.stream,
               loadShelters: () async => const [],
               loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
             ),
           ),
         );
@@ -1352,6 +1460,9 @@ void main() {
 
         // Panel is not blocked by overlay; user can open sheet and pin Kaohsiung.
         await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.text('座標'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
         await tester.enterText(
@@ -1413,6 +1524,7 @@ void main() {
                 ),
               ],
               loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
             ),
           ),
         );
@@ -1421,6 +1533,8 @@ void main() {
 
         // Pin remote coordinates (22.0, 120.5) with no shelter within 10 km.
         await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('座標'));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('coordinate-input-field')),
@@ -1463,6 +1577,8 @@ void main() {
 
         // Pinning coordinates near a shelter (< 10 km) still centers at zoom 16.
         await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('座標'));
         await tester.pumpAndSettle();
         await tester.enterText(
           find.byKey(const ValueKey('coordinate-input-field')),
@@ -1562,6 +1678,468 @@ void main() {
         expect(pinFinder, findsNothing);
         // Camera was not moved by undo: the shelter stays at the same screen spot.
         expect(tester.getCenter(shelterMarkers), shelterPosBeforeUndo);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('Admin area selector (#172)', () {
+    testWidgets(
+      'selecting county/town (and optional village) pins area with proper label, resets lower dropdowns on parent change, and fits bounds',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '大安避難所',
+                  latitude: 25.0282,
+                  longitude: 121.5284,
+                ),
+                ShelterLocation(
+                  name: '高雄苓雅避難所',
+                  latitude: 22.626,
+                  longitude: 120.312,
+                ),
+              ],
+              loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Open sheet: 「行政區」 is the first/default tab.
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+
+        FilledButton confirmButton() => tester.widget<FilledButton>(
+          find.byKey(const ValueKey('admin-area-confirm-button')),
+        );
+        expect(confirmButton().onPressed, isNull);
+        expect(find.text('（不指定）'), findsOneWidget);
+
+        // Select 臺北市 -> button still disabled until town is selected.
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-county-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('臺北市').last);
+        await tester.pumpAndSettle();
+        expect(confirmButton().onPressed, isNull);
+
+        // Select 大安區 -> button enabled; village defaults to （不指定）.
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-town-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('大安區').last);
+        await tester.pumpAndSettle();
+        expect(confirmButton().onPressed, isNotNull);
+
+        // Select 錦安里.
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-village-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('錦安里').last);
+        await tester.pumpAndSettle();
+        expect(find.text('錦安里'), findsOneWidget);
+
+        // Changing town to 信義區 resets village back to （不指定）.
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-town-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('信義區').last);
+        await tester.pumpAndSettle();
+        expect(find.text('錦安里'), findsNothing);
+        expect(find.text('（不指定）'), findsOneWidget);
+
+        // Changing county to 高雄市 resets both town and village, disabling button.
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-county-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('高雄市').last);
+        await tester.pumpAndSettle();
+        expect(confirmButton().onPressed, isNull);
+        expect(find.text('信義區'), findsNothing);
+
+        // Select 高雄市 苓雅區 (no village) and confirm.
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-town-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('苓雅區').last);
+        await tester.pumpAndSettle();
+        expect(confirmButton().onPressed, isNotNull);
+
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('📌 高雄市 苓雅區'), findsOneWidget);
+        expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+        final pinned = shelterQueryCenterNotifier.value as PinnedQueryCenter;
+        expect(pinned.source, QueryCenterSource.adminArea);
+        expect(pinned.label, '高雄市 苓雅區');
+        expect(pinned.effectiveRepresentativeAreaName, '苓雅區');
+        expect(pinned.bounds, isNotNull);
+        // District bounds (~3.3 km x 4 km) fit at zoom < 16 (not coordinate pin L16).
+        expect(find.textContaining('L16 /'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('pinned-query-center-marker')),
+          findsOneWidget,
+        );
+
+        // Now select 臺北市 大安區 錦安里 (village specified).
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-county-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('臺北市').last);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-town-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('大安區').last);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-village-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('錦安里').last);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('📌 臺北市 大安區 錦安里'), findsOneWidget);
+        expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+        // Village bounds (~420 m x 475 m) fit tightly at L16.
+        expect(find.textContaining('L16 /'), findsOneWidget);
+        final villagePinned =
+            shelterQueryCenterNotifier.value as PinnedQueryCenter;
+        expect(villagePinned.effectiveRepresentativeAreaName, '錦安里');
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'detail sheets use representative-point distance wording for town and village pins while keeping GPS line unchanged',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+
+        // 1. Town-only admin-area pin with valid GPS.
+        shelterQueryCenterNotifier.value = const QueryCenter.pinned(
+          latitude: 25.02676,
+          longitude: 121.53895,
+          label: '臺北市 大安區',
+          source: QueryCenterSource.adminArea,
+          bounds: GeoBounds(
+            south: 25.00776,
+            north: 25.04546,
+            west: 121.52169,
+            east: 121.56595,
+          ),
+          representativeAreaName: '大安區',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '大安公園避難所',
+                  latitude: 25.0282,
+                  longitude: 121.535,
+                ),
+              ],
+              loadFacilities: () async => const [
+                PublicFacilityLocation(
+                  id: 'fire-daan',
+                  type: PublicFacilityType.fireStation,
+                  name: '大安分隊',
+                  latitude: 25.025,
+                  longitude: 121.542,
+                  address: '臺北市大安區',
+                ),
+              ],
+              loadAdminAreas: () async => _fakeAdminAreas(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Tap shelter marker -> town representative wording + GPS line.
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('距離查詢點約 '), findsOneWidget);
+        expect(find.textContaining('（以大安區代表點估算）'), findsOneWidget);
+        expect(find.textContaining('距離目前位置 '), findsOneWidget);
+        Navigator.of(tester.element(find.text('大安公園避難所'))).pop();
+        await tester.pumpAndSettle();
+
+        // 2. Village admin-area pin -> uses village name in both shelter & facility sheets.
+        shelterQueryCenterNotifier.value = const QueryCenter.pinned(
+          latitude: 25.02818,
+          longitude: 121.52834,
+          label: '臺北市 大安區 錦安里',
+          source: QueryCenterSource.adminArea,
+          bounds: GeoBounds(
+            south: 25.02639,
+            north: 25.03018,
+            west: 121.52589,
+            east: 121.53063,
+          ),
+          representativeAreaName: '錦安里',
+        );
+        await tester.pump();
+        await tester.pump();
+
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('距離查詢點約 '), findsOneWidget);
+        expect(find.textContaining('（以錦安里代表點估算）'), findsOneWidget);
+        expect(find.textContaining('距離目前位置 '), findsOneWidget);
+        Navigator.of(tester.element(find.text('大安公園避難所'))).pop();
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'admin area tab shows loading indicator then error on failure while coordinate tab and map pick still work',
+      (tester) async {
+        final completer = Completer<AdminAreaCatalog>();
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [],
+              loadFacilities: () async => const [],
+              loadAdminAreas: () => completer.future,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // While loading, shows progress indicator.
+        expect(find.byKey(const ValueKey('admin-area-loading')), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('admin-area-loading')),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsOneWidget,
+        );
+
+        // Complete with error -> shows error message in 「行政區」 tab.
+        completer.completeError(const FormatException('行政區檔案毀損'));
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          find.byKey(const ValueKey('admin-area-load-error')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('行政區資料載入失敗：'), findsOneWidget);
+        expect(find.textContaining('行政區檔案毀損'), findsOneWidget);
+
+        // 「改在地圖上選擇」 button is still available.
+        expect(
+          find.byKey(const ValueKey('pick-on-map-action')),
+          findsOneWidget,
+        );
+
+        // 「座標」 tab still works cleanly despite admin-area load failure.
+        await tester.tap(find.text('座標'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '22.6273, 120.3014',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('📌 22.6273, 120.3014'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      're-entering screen with an admin-area pin restores camera by fitting its bounds',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+
+        // Large-ish district bounds (~4.2 km x 4.5 km) that fit below L15.
+        const daanBounds = GeoBounds(
+          south: 25.00776,
+          north: 25.04546,
+          west: 121.52169,
+          east: 121.56595,
+        );
+        shelterQueryCenterNotifier.value = const QueryCenter.pinned(
+          latitude: 25.02676,
+          longitude: 121.53895,
+          label: '臺北市 大安區',
+          source: QueryCenterSource.adminArea,
+          bounds: daanBounds,
+          representativeAreaName: '大安區',
+        );
+
+        Widget buildScreen() => MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => const [
+              ShelterLocation(
+                name: '大安避難所',
+                latitude: 25.0268,
+                longitude: 121.539,
+              ),
+            ],
+            loadFacilities: () async => const [],
+            loadAdminAreas: () async => _fakeAdminAreas(),
+          ),
+        );
+
+        await tester.pumpWidget(buildScreen());
+        await tester.pump();
+        await tester.pump();
+
+        final mapSize = tester.getSize(
+          find.byKey(const ValueKey('offline-map-viewport')),
+        );
+        final expectedZoom = ViewportMarkerSelector.fitCameraToBounds(
+          daanBounds,
+          fallbackLatitude: 25.02676,
+          fallbackLongitude: 121.53895,
+          viewportWidth: mapSize.width,
+          viewportHeight: mapSize.height,
+        ).zoom.round();
+
+        expect(find.text('📌 臺北市 大安區'), findsOneWidget);
+        expect(find.textContaining('L$expectedZoom /'), findsOneWidget);
+
+        // Zoom in manually, then dispose and re-enter screen: camera refits bounds.
+        await tester.tap(find.byTooltip('放大'));
+        await tester.pump();
+        expect(find.textContaining('L${expectedZoom + 1} /'), findsOneWidget);
+
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pump();
+
+        await tester.pumpWidget(buildScreen());
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('📌 臺北市 大安區'), findsOneWidget);
+        expect(find.textContaining('L$expectedZoom /'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      '10 km no-shelter fallback applies after pinning a remote admin area',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                // ~16 km west of 牡丹鄉 (22.14, 120.78)
+                ShelterLocation(
+                  name: '恆春避難所1',
+                  latitude: 22.005,
+                  longitude: 120.745,
+                ),
+                ShelterLocation(
+                  name: '恆春避難所2',
+                  latitude: 22.01,
+                  longitude: 120.75,
+                ),
+              ],
+              loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-county-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('屏東縣').last);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-town-dropdown')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('牡丹鄉').last);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('admin-area-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('📌 屏東縣 牡丹鄉'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+          findsOneWidget,
+        );
+        expect(find.text('畫面內避難所 2 處'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('pinned-query-center-marker')),
+          findsOneWidget,
+        );
         expect(tester.takeException(), isNull);
       },
     );
