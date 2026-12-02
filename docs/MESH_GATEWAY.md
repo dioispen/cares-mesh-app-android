@@ -429,7 +429,7 @@ plaintext     = AES-256-GCM-Decrypt(key, nonce, ciphertext ‖ tag, aad)
    - 將 `unsigned[2]`（`ttl`）改為 `0x00`。
    - 將 `unsigned[11]`（`flags`）的 `HAS_SIGNATURE` 位元清除（`flags & ~0x02`）。
    - **原樣保留 `IS_COMPRESSED` 旗標與線上的 payload 位元組**（不要重新壓縮）。
-   - 依 `MessagePadding` 補齊：計算 `optimalBlockSize(n)` = `[256, 512, 1024, 2048]` 中第一個 `>= n + 16` 的區塊大小（若都小於 `n + 16` 則不補齊，取 `n`）；若 `pad = optimalSize - n` 介於 `1..255`，在尾端補 `pad` 個值為 `pad` 的 byte，得到 `preimage`。（例如有位置的 v1 HEALTH_REPORT v4 未簽章長度為 414 bytes，`414 + 16 = 430 <= 512`，補 98 個 `0x62` 至 512 bytes。）
+   - 依 `MessagePadding` 補齊：計算 `optimalBlockSize(n)` = `[256, 512, 1024, 2048]` 中第一個 `>= n + 16` 的區塊大小（若都小於 `n + 16` 則不補齊，取 `n`）；若 `pad = optimalSize - n` 介於 `1..255`，在尾端補 `pad` 個值為 `pad` 的 byte，得到 `preimage`。（例如有位置的 HEALTH_REPORT：標頭版本 1 的 14 bytes、senderID 8 bytes、content tag 1 byte 加上版本 4 的 payload 390 bytes，未簽章長度為 413 bytes，`413 + 16 = 429 <= 512`，補 99 個 `0x63` 至 512 bytes。現行 App 送出的 Health Report 不帶 `severity`；若封包帶了 `HAS_SEVERITY`，長度多 1 byte，就是 414 bytes、補 98 個 `0x62`。一律依實際長度計算，不要寫死。）
 4. **驗簽與一致性核對**：
    - 驗證 `Ed25519.verify(signingPublicKey, preimage, signature)`。
    - 取出封包內解壓縮後的 payload（若 `IS_COMPRESSED` 為 1，先跳過前 2B／v2 為 4B 的原始長度再以 raw DEFLATE 解壓），確認第 1 個 byte 是 content tag `0x01`、其後是版本 `0x04` 的 Health Report payload，且解出的 `reporterHandle`、`status`、`sos`、`lat`、`lng`、`reportTime` 與尾端 369 bytes `adminEnvelope` 與 `mesh_reports` 文件完全一致（防止惡意 Gateway 拿別人的合法 `rawPacket` 混搭竄改後的文件欄位）。任一步失敗即視為 `bad_signature`。
