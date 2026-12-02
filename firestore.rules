@@ -1,6 +1,11 @@
+// PRODUCTION CANDIDATE ONLY; NOT DEPLOYED. Requires release approval and Android compatibility.
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Server-only state; clients cannot grant authority.
+    match /admin_deployment_policies/{id} { allow read, write: if false; }
+    match /supply_pledge_receipts/{id} { allow read, write: if false; }
+
 
     // Verified Rescuer（經過額外認證的救援者，見 GLOSSARY.md）的唯一依據：
     // rescuers/{uid} 文件存在與否。一般 Rescuer 不需要認證，任何人都能接互助任務；
@@ -25,6 +30,16 @@ service cloud.firestore {
     // 另一個的任何權限——Administrator 讀不到 Sensitive Tier，Verified Rescuer 也讀不到
     // Gateway 的資料。和 isRescuer() 一樣不放在 users/{uid} 的欄位，因為使用者能寫自己的
     // users 文件，放在那裡等於讓人自我提權。
+    function productionNoticeEnabled() {
+      let p = /databases/$(database)/documents/admin_deployment_policies/production-notice;
+      return exists(p) && get(p).data.enabled == true
+          && get(p).data.schemaVersion == 1
+          && get(p).data.approvalId is string
+          && get(p).data.approvalId.matches('^prod-notice-[a-z0-9-]{8,64}$')
+          && get(p).data.expiresAt is timestamp
+          && request.time < get(p).data.expiresAt
+          && get(p).data.expiresAt <= request.time + duration.value(7, 'd');
+    }
     function isAdmin() {
       return request.auth != null
           && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
@@ -334,6 +349,115 @@ service cloud.firestore {
     //     撈到一堆永不過期的文件。有效期最長 24 小時，多的 1 小時留給簽章時間與寫入時間的差距。
     //
     // 任何登入帳號都能讀：任何登入帳號都可能是 Gateway。
+    function noticeRecordPath(id) { return /databases/$(database)/documents/admin_notice_records/$(id); }
+    function noticeWirePath(id) { return /databases/$(database)/documents/admin_notices/$(id); }
+    function noticeGuardPath(id) { return /databases/$(database)/documents/admin_notice_records/$(id)/replacements/current; }
+    function noticeIdValid(id) { return id is string && id.matches('^[0-9a-f]{16}$') && id != '0000000000000000'; }
+    function noticeHexByte(n) {
+      let h = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'];
+      return h[int(n / 16)] + h[n % 16];
+    }
+    function noticeTimeHex(t) {
+      return noticeHexByte(int(t / 72057594037927936) % 256)
+        + noticeHexByte(int(t / 281474976710656) % 256)
+        + noticeHexByte(int(t / 1099511627776) % 256)
+        + noticeHexByte(int(t / 4294967296) % 256)
+        + noticeHexByte(int(t / 16777216) % 256)
+        + noticeHexByte(int(t / 65536) % 256)
+        + noticeHexByte(int(t / 256) % 256) + noticeHexByte(t % 256);
+    }
+    function noticeHeaderPattern(d, id) {
+      return '01' + (d.kind == 'broadcast' ? '01' : '02')
+        + '01'
+        + (d.level == 'info' ? '01' : d.level == 'important' ? '02' : '03')
+        + id + noticeTimeHex(d.issuedAt.toMillis()) + noticeTimeHex(d.expiresAt.toMillis())
+        + (d.replaces == null ? '0000000000000000' : d.replaces);
+    }
+    function noticeWireMatches(w, d, id) {
+      let header = noticeHeaderPattern(d, id);
+      return w.toHexString().lower().matches('^' + header
+        + (d.kind == 'broadcast'
+           ? d.content.toUtf8().toHexString().lower() + '[0-9a-f]{128}'
+           : '[0-9a-f]{64}0' + string(d.recipientCount)
+             + '[0-9a-f]{' + string(80 * d.recipientCount) + '}[0-9a-f]{24}[0-9a-f]{34,632}[0-9a-f]{128}') + '$');
+    }
+    function noticeRecordBasic(d, id) {
+      return noticeIdValid(id)
+        && d.keys().hasAll(['kind','level','content','issuedAt','expiresAt','replaces','batchId','createdBy','createdAt'])
+        && d.keys().hasOnly(['kind','level','content','issuedAt','expiresAt','replaces','batchId','createdBy','createdAt','recipientUids','recipientHandles','recipientCount','recipientDevices'])
+        && d.kind in ['broadcast','targeted'] && d.level in ['info','important','urgent']
+        && d.content is string && d.content.toUtf8().size() <= 300
+        && d.issuedAt is timestamp && d.expiresAt is timestamp
+        && d.issuedAt.toMillis() >= 0 && d.expiresAt.toMillis() <= 9007199254740991
+        && d.issuedAt <= request.time + duration.value(1,'m')
+        && d.expiresAt > request.time && d.expiresAt > d.issuedAt
+        && d.expiresAt <= d.issuedAt + duration.value(24,'h')
+        && (d.replaces == null || (noticeIdValid(d.replaces) && d.replaces != id))
+        && (d.content != '' || (d.kind == 'broadcast' && d.replaces != null))
+        && noticeIdValid(d.batchId) && d.createdBy == request.auth.uid && d.createdAt == request.time
+        && (d.kind == 'broadcast'
+          ? !d.keys().hasAny(['recipientUids','recipientHandles','recipientCount','recipientDevices'])
+          : d.content != '' && d.recipientCount is int && d.recipientCount >= 1 && d.recipientCount <= 5
+            && d.recipientDevices is list && d.recipientDevices.size() == d.recipientCount
+            && d.recipientUids is list && d.recipientHandles is list);
+    }
+    function noticeBatchValid(d, id) {
+      let first = getAfter(noticeRecordPath(d.batchId)).data;
+      return d.batchId == id || (first.batchId == d.batchId && first.createdAt == request.time
+        && first.createdBy == request.auth.uid && first.kind == d.kind && first.level == d.level
+        && first.content == d.content && first.issuedAt == d.issuedAt
+        && first.expiresAt == d.expiresAt && first.replaces == d.replaces);
+    }
+    function noticeReplacementValid(d, id) {
+      let original = d.replaces == null ? null : get(noticeRecordPath(d.replaces));
+      let guard = d.replaces == null ? null : getAfter(noticeGuardPath(d.replaces));
+      return d.replaces == null || (
+        original != null && original.data.content != ''
+        && d.expiresAt >= original.data.expiresAt
+        && (original.data.kind != 'targeted' || d.content == '' || d.kind == 'targeted')
+        && !exists(noticeGuardPath(d.replaces)) && guard != null
+        && guard.data.createdAt == request.time && guard.data.createdBy == request.auth.uid
+        && guard.data.batchId == d.batchId && id in guard.data.replacementIds);
+    }
+    function pairedWireValid(id) {
+      let d = request.resource.data;
+      let record = getAfter(noticeRecordPath(id));
+      return !exists(noticeRecordPath(id)) && record != null
+        && d.keys().hasAll(['wire','expiresAt','createdAt','createdBy'])
+        && d.keys().hasOnly(['wire','expiresAt','createdAt','createdBy'])
+        && d.wire is bytes && d.wire.size() >= 100 && d.wire.size() <= 661
+        && d.createdBy == request.auth.uid && d.createdAt == request.time
+        && record.data.createdBy == d.createdBy && record.data.createdAt == request.time
+        && record.data.issuedAt is timestamp && record.data.expiresAt is timestamp
+        && d.expiresAt == record.data.expiresAt && noticeWireMatches(d.wire, record.data, id);
+    }
+    function pairedRecordValid(id) {
+      let d = request.resource.data;
+      let wire = getAfter(noticeWirePath(id));
+      return !exists(noticeWirePath(id)) && wire != null
+        && noticeRecordBasic(d, id) && noticeBatchValid(d, id) && noticeReplacementValid(d, id)
+        && wire.data.createdAt == request.time && wire.data.createdBy == request.auth.uid
+        && wire.data.expiresAt == d.expiresAt;
+    }
+    function guardChildValid(original, id, batchId) {
+      let child = getAfter(noticeRecordPath(id));
+      return noticeIdValid(id) && !exists(noticeRecordPath(id)) && child != null
+        && child.data.replaces == original && child.data.batchId == batchId
+        && child.data.createdAt == request.time && child.data.createdBy == request.auth.uid;
+    }
+    function replacementGuardValid(original) {
+      let d = request.resource.data;
+      return noticeIdValid(original)
+        && d.keys().hasAll(['schemaVersion','replacementIds','batchId','createdBy','createdAt'])
+        && d.keys().hasOnly(['schemaVersion','replacementIds','batchId','createdBy','createdAt'])
+        && d.schemaVersion == 1 && d.createdBy == request.auth.uid && d.createdAt == request.time
+        && noticeIdValid(d.batchId) && d.replacementIds is list
+        && d.replacementIds.size() >= 1 && d.replacementIds.size() <= 2
+        && d.replacementIds.toSet().size() == d.replacementIds.size()
+        && guardChildValid(original,d.replacementIds[0],d.batchId)
+        && (d.replacementIds.size() == 1 || guardChildValid(original,d.replacementIds[1],d.batchId));
+    }
+
     match /admin_notices/{messageId} {
       function validAdminNotice(messageId) {
         let data = request.resource.data;
@@ -352,13 +476,13 @@ service cloud.firestore {
       }
 
       allow read: if request.auth != null;
-      allow create: if isAdmin() && validAdminNotice(messageId);
+      allow create: if isAdmin() && productionNoticeEnabled() && pairedWireValid(messageId);
       // 公告一進到 mesh 就收不回來，改文件也改不到已經在傳的副本；更正與撤回只能發一則新的
       // Admin Notice（docs/ADMIN_NOTICE_V1.md「撤回與取代」）。messageId 撞號時 set() 會變成
       // update 而被擋，管理端換一個 messageId 重試。
       allow update: if false;
       // 刪除只是清理 Firestore，不算撤回：Gateway 收到刪除事件時什麼都不做。
-      allow delete: if isAdmin();
+      allow delete: if false;
 
       // receipts/{uid}：定向公告的回條（#143、docs/ADMIN_NOTICE_V1.md「回條」）。收件帳號每個一份，
       // 同一帳號的多台裝置共用，以最後寫入的為準。App 由 Kotlin 端的 Firestore SDK 分兩次 merge 寫入：
@@ -400,8 +524,14 @@ service cloud.firestore {
     // 連 Administrator 也不行，紀錄才能當稽核依據。欄位名稱見 docs/ADMIN_NOTICE_V1.md「Firestore」；
     // 規則刻意不檢查欄位：這份文件只給 Administrator 讀寫，不會流到用戶端。
     match /admin_notice_records/{messageId} {
-      allow read, create: if isAdmin();
+      allow read: if isAdmin();
+      allow create: if isAdmin() && productionNoticeEnabled() && pairedRecordValid(messageId);
       allow update, delete: if false;
+      match /replacements/{lockId} {
+        allow read: if isAdmin();
+        allow create: if lockId == 'current' && isAdmin() && productionNoticeEnabled() && replacementGuardValid(messageId);
+        allow update, delete: if false;
+      }
     }
 
     // mesh_supply_packets/{packetId}：Gateway 代傳上來的物資需求／捐贈（SUPPLY_EXCHANGE 封包，
@@ -465,25 +595,14 @@ service cloud.firestore {
       allow read: if request.auth != null;
 
       // 客戶端在型錄為空時寫入固定種子；不可藉由種子資料偽造需求或捐贈總量。
-      allow create: if request.auth != null
-                    && request.resource.data.keys().hasOnly(
-                         ['name', 'unit', 'category', 'inventoryQty',
-                          'totalRequestedQty', 'totalPledgedQty'])
-                    && request.resource.data.keys().hasAll(
-                         ['name', 'unit', 'category', 'inventoryQty',
-                          'totalRequestedQty', 'totalPledgedQty'])
-                    && request.resource.data.name is string
-                    && request.resource.data.unit is string
-                    && request.resource.data.category is string
-                    && isNonNegativeInt(request.resource.data.inventoryQty)
-                    && request.resource.data.totalRequestedQty == 0
-                    && request.resource.data.totalPledgedQty == 0;
+      allow create: if false;
 
       // 需求／捐贈登記會以 increment 更新共用計數；其餘欄位及負數計數不可寫入。
       allow update: if request.auth != null
+                           && request.resource.data.inventoryQty == resource.data.inventoryQty
                     && request.resource.data.diff(resource.data)
                          .affectedKeys().hasOnly(
-                           ['inventoryQty', 'totalRequestedQty', 'totalPledgedQty'])
+                           ['totalRequestedQty', 'totalPledgedQty'])
                     && isNonNegativeInt(request.resource.data.inventoryQty)
                     && isNonNegativeInt(request.resource.data.totalRequestedQty)
                     && isNonNegativeInt(request.resource.data.totalPledgedQty);
@@ -547,6 +666,7 @@ service cloud.firestore {
                     && request.resource.data.pledgedAt is timestamp;
 
       allow update: if isOwner(resource.data.userId)
+          && !exists(/databases/$(database)/documents/supply_pledge_receipts/$(pledgeId))
                     && request.resource.data.userId == resource.data.userId
                     && request.resource.data.itemId == resource.data.itemId
                     && request.resource.data.diff(resource.data)
@@ -559,7 +679,8 @@ service cloud.firestore {
                     && request.resource.data.status in
                          ['pledged', 'delivered', 'cancelled'];
 
-      allow delete: if isOwner(resource.data.userId);
+      allow delete: if isOwner(resource.data.userId)
+          && !exists(/databases/$(database)/documents/supply_pledge_receipts/$(pledgeId));
     }
 
     // 舊版 pledges 路徑保留既有擁有者保護，避免影響尚未遷移的資料。
