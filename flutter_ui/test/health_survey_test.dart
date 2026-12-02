@@ -149,4 +149,14 @@ void main() {
     expect(report.toDetailJson()['survey'], isNull);
     expect(HealthReport.fromJson(report.toDetailJson()).survey, isNull);
   });
+
+  test('補充說明超過 75 UTF-8 bytes 時驗證不通過，toSensitiveMap 則在字元邊界截斷', () {
+    expect(HealthSurvey.validateNotes('中' * 25), isNull);
+    expect(HealthSurvey.validateNotes('${'中' * 25}a'), isNotNull);
+    expect(HealthSurvey.validateNotes('a' * 75), isNull);
+    expect(HealthSurvey.validateNotes('a' * 76), isNotNull);
+
+    final overlong = HealthSurvey(notes: 'a${'中' * 25}'); // 76 bytes
+    expect(overlong.toSensitiveMap()['notes'], 'a${'中' * 24}'); // 73 bytes，不切半個字
+  });
 }

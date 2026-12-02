@@ -234,6 +234,42 @@ void main() {
     test('不帶 surveySensitive：merge 寫入時才不會清掉健康回報填過的調查（ADR-0007）', () {
       expect(cloudSosSensitiveFields(user).keys, isNot(contains('surveySensitive')));
     });
+
+    test('既有的超長個人檔案在 SOS 寫入時於字元邊界截斷，不擋下 SOS（ADR-0015）', () {
+      final overlongUser = AppUser(
+        id: 'alice',
+        name: 'a王小明王大明王',
+        phone: '0912-345-678-901234',
+        area: '南投縣埔里鎮超長居住區域地址一二三',
+        emergencyContactName: '一二三四五六七',
+        emergencyContactPhone: '0987-654-321-012345',
+        emergencyContactRelation: '表哥的鄰居',
+        bloodType: 'O',
+        medicalInfo: 'a${'病' * 25}',
+        registeredAt: DateTime(2024),
+      );
+      final now = DateTime.utc(2026, 10, 22, 10);
+
+      for (final mode in CloudSosWrite.values) {
+        final detail = cloudSosFields(
+          mode,
+          reporter: (id: overlongUser.id, name: overlongUser.name, area: overlongUser.area),
+          report: (status: '重傷', sos: true),
+          lat: null,
+          lng: null,
+          now: now,
+        );
+        expect(detail['name'], 'a王小明王大', reason: 'mode=$mode');
+        expect(detail['area'], '南投縣埔里鎮超長居住', reason: 'mode=$mode');
+      }
+
+      final sensitive = cloudSosSensitiveFields(overlongUser);
+      expect(sensitive['phone'], '0912-345-678-901');
+      expect(sensitive['medicalInfo'], 'a${'病' * 19}');
+      expect(sensitive['emergencyContactName'], '一二三四五六');
+      expect(sensitive['emergencyContactPhone'], '0987-654-321-012');
+      expect(sensitive['emergencyContactRelation'], '表哥的鄰');
+    });
   });
 
   group('sosDeliveryMessage 與兩條路的結果', () {
