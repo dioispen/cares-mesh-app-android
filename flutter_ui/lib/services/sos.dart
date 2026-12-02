@@ -11,7 +11,7 @@ String sosStatusFor(String? lastStatus) =>
     mutualAidInjuries.contains(lastStatus) ? lastStatus! : statusUndeclared;
 
 /// 發送端持有的 SOS：Reporter 舉起之後，每一份 Health Report 都帶著它，直到撤回或回報安全
-/// （CONTEXT.md 的 SOS）。接收端只看同一 Reporter Handle 最新的一份，所以撤回不需要另外的封包。
+/// （GLOSSARY.md 的 SOS）。接收端只看同一 Reporter Handle 最新的一份，所以撤回不需要另外的封包。
 class SosState {
   const SosState.lowered() : raisedAt = null;
   const SosState.raisedAt(DateTime this.raisedAt);

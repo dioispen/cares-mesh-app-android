@@ -63,7 +63,7 @@ The application follows a clean architecture pattern, heavily modularized by fea
 
 ### Commit messages
 - Title 與 description 一律使用**繁體中文**撰寫。
-- 例外：`CONTEXT.md` 定義的領域語彙（Health Report、Status、Reporter、Broadcast Tier、Detail Tier、Severity、Severity Inflation、Relay Decision 等）維持原文，不要翻譯或改寫，以免與 `CONTEXT.md` 的 _Avoid_ 清單衝突。
+- 例外：`GLOSSARY.md` 定義的領域語彙（Health Report、Status、Reporter、Broadcast Tier、Detail Tier、Severity、Severity Inflation、Relay Decision 等）維持原文，不要翻譯或改寫，以免與 `GLOSSARY.md` 的 _Avoid_ 清單衝突。
 - 其他技術識別字（類別名、檔名、指令、type prefix 如 `fix:` / `docs:`）同樣保留原文。
 
 ### Testing
@@ -101,7 +101,7 @@ Issues live in GitHub Issues (via the `gh` CLI). See `docs/agents/issue-tracker.
 
 ### Domain docs
 
-Single-context layout — `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Single-context layout — `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
 
 ---
 *Note: This file is intended to assist AI agents in navigating and modifying the codebase efficiently. Always verify context by reading the actual files before making changes.*

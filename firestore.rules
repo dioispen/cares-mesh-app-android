@@ -2,7 +2,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Verified Rescuer（經過額外認證的救援者，見 CONTEXT.md）的唯一依據：
+    // Verified Rescuer（經過額外認證的救援者，見 GLOSSARY.md）的唯一依據：
     // rescuers/{uid} 文件存在與否。一般 Rescuer 不需要認證，任何人都能接互助任務；
     // 只有讀取 Sensitive Tier 需要這個身分（ADR-0005）。
     //
@@ -14,7 +14,7 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/rescuers/$(request.auth.uid));
     }
 
-    // Administrator（管理後台的帳號，見 CONTEXT.md 與 docs/MESH_GATEWAY.md）的唯一依據：
+    // Administrator（管理後台的帳號，見 GLOSSARY.md 與 docs/MESH_GATEWAY.md）的唯一依據：
     // admins/{uid} 文件存在與否。只有 Administrator 讀得到 Gateway 代傳的 mesh_reports，
     // 以及 Reporter Handle 屬於哪個帳號（reporter_handles，ADR-0009）。
     //

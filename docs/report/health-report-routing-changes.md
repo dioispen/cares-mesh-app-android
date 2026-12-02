@@ -4,7 +4,7 @@
 >
 > **範圍**：`HEALTH_REPORT`（0x30）封包的格式、送出端、中繼（Relay Decision）、anti-entropy 同步、把回報帶出 mesh 的 Gateway，以及直接決定回報送不送得到的連線層修正。不含 Flutter 畫面、Firestore 的 Detail／Sensitive Tier 與 Mutual-aid Task 的介面邏輯。
 >
-> **詞彙**依 [CONTEXT.md](../../CONTEXT.md)，領域詞保留原文：Health Report、Reporter、Rescuer、SOS、Status、Severity、Relay Decision、Broadcast Tier、Gateway、Reporter Handle。**Status** 是 Reporter 自己宣告的傷勢；**Severity** 是封包標頭裡給中繼看的繞送提示（ADR-0002）。兩者不可都叫「嚴重度」。
+> **詞彙**依 [GLOSSARY.md](../../GLOSSARY.md)，領域詞保留原文：Health Report、Reporter、Rescuer、SOS、Status、Severity、Relay Decision、Broadcast Tier、Gateway、Reporter Handle。**Status** 是 Reporter 自己宣告的傷勢；**Severity** 是封包標頭裡給中繼看的繞送提示（ADR-0002）。兩者不可都叫「嚴重度」。
 
 ## 0. 資料狀態
 
@@ -47,7 +47,7 @@
 | 2026-03-30 | Flutter → Kotlin 的送出路徑；TTL 寫死為 3 | `f889464c` | — | main |
 | 2026-04-11 | 端到端可廣播，並在 Flutter 顯示 | `0a51aa5a` | — | main |
 | 2026-05-20 | 引入 `BroadcastContentTag`（`HEALTH_REPORT` = 0x01），沒有 tag 的舊格式退回舊解碼 | `4e1be0ae` | — | main |
-| 2026-07-31 | 建立 CONTEXT.md、ADR-0001～0003 與改善計畫（R3、R5、R12、R13） | `d9519dc7` | [PLAN.md](../PLAN.md) | main |
+| 2026-07-31 | 建立 GLOSSARY.md、ADR-0001～0003 與改善計畫（R3、R5、R12、R13） | `d9519dc7` | [PLAN.md](../PLAN.md) | main |
 | 2026-08-28 | Broadcast Tier v1：≤ 18 bytes，移除 PII | `86fe4ee0` | ADR-0003（R3-A1） | main |
 | 2026-09-18 | 移除從未真正上傳過的 `PacketUplinkManager` | `1949fdcb` | — | main |
 | 2026-09-20 | 接收端強制驗簽，只收已驗證 peer 的 Health Report；senderID 改用 `myPeerID` | `131a8bf4`、`832d42b2` | — | main |
@@ -343,7 +343,7 @@ flowchart TD
 
 ## 7. 離開 mesh：Gateway（ADR-0009）
 
-依 CONTEXT.md：relay 把封包送往 mesh；Gateway 把封包送出 mesh，寫進後端。
+依 GLOSSARY.md：relay 把封包送往 mesh；Gateway 把封包送出 mesh，寫進後端。
 
 - **掛載點**：`MessageHandler` 通過驗證、解碼成功、確認不是實驗 Handle 之後，經 `VerifiedHealthReportBridge` 交出三樣東西：原始封包、解碼後的 payload、發送者 peerID。
   - 即時 flood 與同步補送都走這條路。

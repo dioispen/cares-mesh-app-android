@@ -5,7 +5,7 @@
 「附近與我的」分頁（不需要網路）；已登入、有網路、開著「代傳附近的求救與回報」開關的手機
 （Gateway，ADR-0009）把它寫進 Firestore 的 `mesh_supply_packets`，給管理後台調度物資。
 
-領域語彙見 [CONTEXT.md](../CONTEXT.md)。Gateway 的整體設計見 [MESH_GATEWAY.md](MESH_GATEWAY.md)。
+領域語彙見 [GLOSSARY.md](../GLOSSARY.md)。Gateway 的整體設計見 [MESH_GATEWAY.md](MESH_GATEWAY.md)。
 
 ## 線路格式
 

@@ -37,7 +37,7 @@ data class HealthReportPayload(
     val location: ReportLocation?,
     /** 回報時間（epoch millis）。線路上只保留到秒，解碼後的毫秒位固定為 0。 */
     val reportTimeMillis: Long,
-    /** Reporter 是否正舉著 SOS（見 CONTEXT.md 的 SOS）。 */
+    /** Reporter 是否正舉著 SOS（見 GLOSSARY.md 的 SOS）。 */
     val sos: Boolean = false
 ) {
 
