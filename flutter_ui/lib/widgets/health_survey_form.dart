@@ -284,7 +284,7 @@ class _HealthSurveyFormState extends State<HealthSurveyForm> {
         ),
         const SizedBox(height: 8),
         const Text(
-          '狀況會向附近的人廣播。傷勢、行動能力、所在地點、人數、住家與需要的協助，登入的使用者都看得到，方便附近的人前來幫忙；需要特別照顧的情況（本人與同行的人）與補充說明，只有接下任務的認證救援者看得到。',
+          '狀況會向附近的人廣播。傷勢、行動能力、所在地點、人數、住家與需要的協助，登入的使用者都看得到，方便附近的人前來幫忙；需要特別照顧的情況（本人與同行的人）與補充說明，只有接下任務的認證救援者看得到。你的聯絡與醫療資訊會加密附在藍牙回報裡，只有管理員能讀。',
           textAlign: TextAlign.center,
           style: TextStyle(fontSize: 11, color: _textSecondary, height: 1.5),
         ),

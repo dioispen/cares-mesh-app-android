@@ -400,6 +400,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ]),
             ],
             _Section(title: '個人資料', children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 16, 16, 0),
+                child: _Notice(
+                  text: '你的聯絡與醫療資訊會加密附在藍牙回報裡，只有管理員能讀。',
+                  color: _brown,
+                  icon: Icons.lock_outline_rounded,
+                ),
+              ),
               if (_editing)
                 _ProfileEditor(
                   user: _user,

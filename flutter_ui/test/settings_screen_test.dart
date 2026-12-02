@@ -330,6 +330,18 @@ void main() {
       expect(find.text('a@example.com'), findsOneWidget);
     });
 
+    testWidgets('說明聯絡與醫療資訊會加密附在藍牙回報裡且只有管理員能讀（ADR-0015）', (tester) async {
+      await pumpSettings(tester);
+      const notice = '你的聯絡與醫療資訊會加密附在藍牙回報裡，只有管理員能讀';
+
+      await scrollTo(tester, find.textContaining(notice));
+      expect(find.textContaining(notice), findsOneWidget);
+
+      await startEditing(tester);
+      await scrollTo(tester, find.textContaining(notice));
+      expect(find.textContaining(notice), findsOneWidget);
+    });
+
     testWidgets('an edit is saved on this device and in Firestore, and says when it is not synced yet',
         (tester) async {
       await pumpSettings(tester);
