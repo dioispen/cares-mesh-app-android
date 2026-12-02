@@ -8,6 +8,7 @@ import 'package:flutter_ui/protocol/ble_packet_decoder.dart';
 import 'package:flutter_ui/screens/health_screen.dart';
 import 'package:flutter_ui/services/health_report_publisher.dart';
 import 'package:flutter_ui/services/mutual_aid_task_board.dart';
+import 'package:flutter_ui/services/mutual_aid_tasks.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'support/in_memory_health_report_store.dart';
@@ -109,7 +110,7 @@ void main() {
     expect(find.textContaining('天前'), findsNWidgets(2));
   });
 
-  testWidgets('接下 BLE 任務後切到進行中', (tester) async {
+  testWidgets('接下 BLE 任務後切到進行中，並寫入 mesh 任務進度', (tester) async {
     await openMutualAidTab(tester);
     tasks.pushReports([]);
     events.add({
@@ -126,7 +127,64 @@ void main() {
     await settle(tester);
 
     expect(find.text('協助中'), findsOneWidget);
-    expect(tasks.updates, isEmpty, reason: 'BLE 任務沒有 Firestore 文件');
+    expect(tasks.updates, isEmpty, reason: 'BLE 任務不寫 health_reports');
+    expect(tasks.meshUpdates, [
+      (
+        reporterHandle: 'bbbbbbbbbbbb',
+        status: TaskStatus.accepted,
+        helperId: 'me',
+        reportTime: DateTime.fromMillisecondsSinceEpoch(0x6553F100 * 1000, isUtc: true),
+      ),
+    ]);
+  });
+
+  testWidgets('離線接下 BLE 任務立刻切到進行中；稍後寫入被規則擋下時提示 Rescuer', (tester) async {
+    final pending = Completer<void>();
+    tasks.pendingMeshUpdate = pending;
+    await openMutualAidTab(tester);
+    tasks.pushReports([]);
+    events.add({
+      'type': 'packet',
+      'packetType': BlePacketType.healthReport,
+      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02, 0x00, 0x65, 0x53, 0xF1, 0x00],
+    });
+    await settle(tester);
+
+    await tester.tap(find.text('匿名回報 bbbb'));
+    await animate(tester);
+    await tester.ensureVisible(find.text('前往協助'));
+    await tester.tap(find.text('前往協助'));
+    await settle(tester);
+
+    // 寫入還在佇列裡，畫面已不阻塞地切到進行中。
+    expect(find.text('協助中'), findsOneWidget);
+
+    // 連上網後被規則擋下（例如別人先接走了）。
+    pending.completeError(const TaskAccessDenied());
+    await settle(tester);
+
+    expect(find.textContaining('匿名回報 bbbb'), findsWidgets);
+    expect(find.textContaining('可能已被其他夥伴先接走'), findsOneWidget);
+  });
+
+  testWidgets('BLE 任務進度寫入發生一般錯誤時提示同步失敗', (tester) async {
+    tasks.meshUpdateError = StateError('unavailable');
+    await openMutualAidTab(tester);
+    tasks.pushReports([]);
+    events.add({
+      'type': 'packet',
+      'packetType': BlePacketType.healthReport,
+      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02, 0x00, 0x65, 0x53, 0xF1, 0x00],
+    });
+    await settle(tester);
+
+    await tester.tap(find.text('匿名回報 bbbb'));
+    await animate(tester);
+    await tester.ensureVisible(find.text('前往協助'));
+    await tester.tap(find.text('前往協助'));
+    await settle(tester);
+
+    expect(find.textContaining('任務進度同步失敗'), findsOneWidget);
   });
 
   testWidgets('頁面關著時收到的回報，打開時看得到；先前收到的也還在', (tester) async {

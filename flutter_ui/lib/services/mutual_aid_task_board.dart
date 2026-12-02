@@ -18,6 +18,23 @@ class TaskAccessDenied implements Exception {
   String toString() => 'TaskAccessDenied';
 }
 
+/// BLE 任務進度寫入 `mesh_reports/{handle}/task/current` 失敗。
+class BleTaskSyncFailure {
+  const BleTaskSyncFailure({
+    required this.taskName,
+    required this.reporterHandle,
+    required this.status,
+    required this.denied,
+  });
+
+  final String taskName;
+  final String reporterHandle;
+  final TaskStatus status;
+
+  /// 被 firestore.rules 擋下（例如已被其他夥伴先接走）。
+  final bool denied;
+}
+
 /// [MutualAidTaskBoard] 與 Firestore 之間的 seam。被規則擋下時以 [TaskAccessDenied] 表示。
 abstract interface class MutualAidTaskStore {
   /// 監聽可能成為任務的 `health_reports`（[mutualAidQueryStatuses]）。
@@ -28,6 +45,17 @@ abstract interface class MutualAidTaskStore {
 
   /// 寫回 `health_reports/{reportId}` 的任務進度。
   Future<void> updateTask(String reportId, {required TaskStatus status, required String? helperId});
+
+  /// 寫入 `mesh_reports/{reporterHandle}/task/current` 的任務進度（ADMIN_ENVELOPE_V1.md 第 11 節）。
+  ///
+  /// 呼叫當下寫入就進了 Firestore 的離線佇列；回傳的 Future 等伺服器確認才完成，被規則擋下時以
+  /// [TaskAccessDenied] 表示。
+  Future<void> updateMeshTask(
+    String reporterHandle, {
+    required TaskStatus status,
+    required String? helperId,
+    required DateTime reportTime,
+  });
 
   /// Reporter 的 `health_report_sensitive` 文件；不存在時回傳 null。
   Future<Map<String, dynamic>?> readSensitive(String reporterUid);
@@ -63,6 +91,25 @@ class _FirestoreMutualAidTaskStore implements MutualAidTaskStore {
   @override
   Future<void> updateTask(String reportId, {required TaskStatus status, required String? helperId}) =>
       _db.collection('health_reports').doc(reportId).update({'taskStatus': status.name, 'helperId': helperId});
+
+  @override
+  Future<void> updateMeshTask(
+    String reporterHandle, {
+    required TaskStatus status,
+    required String? helperId,
+    required DateTime reportTime,
+  }) async {
+    try {
+      await _db.collection('mesh_reports').doc(reporterHandle).collection('task').doc('current').set({
+        'taskStatus': status.name,
+        'helperId': helperId,
+        'reportTime': Timestamp.fromDate(reportTime),
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      throw _classify(e);
+    }
+  }
 
   @override
   Future<Map<String, dynamic>?> readSensitive(String reporterUid) async {
@@ -160,11 +207,22 @@ class MutualAidTaskBoard {
   /// 的長期紀錄（ADR-0006 同樣的考量）。
   List<BroadcastHealthReport> _bleReports = const [];
 
-  /// BLE 任務的進度只記在本機：它沒有 Firestore 文件，別人看不到你接了它。
+  /// BLE 任務的本機進度；已登入時同時寫進 `mesh_reports/{handle}/task/current` 給 Administrator，
+  /// 其他 Rescuer 仍看不到這份進度。
   final Map<String, TaskStatus> _bleProgress = {};
+
+  /// 接下 BLE 任務當下對應的 `reportTime`：之後完成或放棄時沿用同一份，避免同 Status 的較新回報
+  /// 進來後，因 `reportTime` 變動而被 `task/current` 的規則擋下。
+  final Map<String, DateTime> _bleTaskReportTime = {};
 
   /// 開著的清單，BLE 那一路有變化時通知它們。
   final Set<void Function()> _watchers = {};
+
+  /// 開著的畫面，BLE 任務寫入 Firestore 失敗時通知它們。
+  final Set<void Function(BleTaskSyncFailure)> _failureWatchers = {};
+
+  /// 沒有畫面監聽時先暫存的寫入失敗（例如離線接下後在背景連上網被規則擋下），下次監聽時補送。
+  final List<BleTaskSyncFailure> _pendingFailures = [];
 
   /// 開始收 BLE 廣播的 Health Report。app 啟動時呼叫一次，之後不必開著清單也照樣收：只在頁面
   /// 開著時收，會漏掉 Rescuer 沒在看清單時經過的回報。可重複呼叫，只有第一次有效。
@@ -183,6 +241,8 @@ class MutualAidTaskBoard {
     _generation++;
     _bleReports = const [];
     _bleProgress.clear();
+    _bleTaskReportTime.clear();
+    _pendingFailures.clear();
     _notifyWatchers();
   }
 
@@ -209,6 +269,7 @@ class MutualAidTaskBoard {
     // 被擠掉的 Reporter，本機進度也一起忘掉。
     final kept = {for (final report in merged) bleTaskFrom(report, myLat: null, myLng: null).id};
     _bleProgress.removeWhere((id, _) => !kept.contains(id));
+    _bleTaskReportTime.removeWhere((id, _) => !kept.contains(id));
     _notifyWatchers();
   }
 
@@ -229,6 +290,7 @@ class MutualAidTaskBoard {
       taskStatus: progress.name,
     )) {
       _bleProgress.remove(id);
+      _bleTaskReportTime.remove(id);
     }
   }
 
@@ -287,16 +349,74 @@ class MutualAidTaskBoard {
     return controller.stream;
   }
 
+  /// 監聽 BLE 任務進度寫入 Firestore 失敗的事件（例如兩位 Rescuer 離線接下同一筆，後到者在連回網路
+  /// 時被規則擋下）。失敗發生時若沒有監聽者，先暫存起來，下次監聽時補送，直到 [clear]。
+  Stream<BleTaskSyncFailure> watchBleSyncFailures() {
+    late final StreamController<BleTaskSyncFailure> controller;
+    void deliver(BleTaskSyncFailure failure) {
+      if (!controller.isClosed) controller.add(failure);
+    }
+
+    controller = StreamController<BleTaskSyncFailure>(
+      onListen: () {
+        _failureWatchers.add(deliver);
+        if (_pendingFailures.isNotEmpty) {
+          final pending = [..._pendingFailures];
+          _pendingFailures.clear();
+          for (final failure in pending) {
+            deliver(failure);
+          }
+        }
+      },
+      onCancel: () async {
+        _failureWatchers.remove(deliver);
+        await controller.close();
+      },
+    );
+    return controller.stream;
+  }
+
+  void _emitBleSyncFailure(BleTaskSyncFailure failure) {
+    if (_failureWatchers.isEmpty) {
+      _pendingFailures.add(failure);
+      return;
+    }
+    for (final watcher in [..._failureWatchers]) {
+      watcher(failure);
+    }
+  }
+
   /// [uid] 是不是 Verified Rescuer，只用來決定詳情畫面怎麼說明，真正的把關在 firestore.rules。
   /// 讀不到時當作不是。
   Future<bool> isVerifiedRescuer(String uid) => _store.isVerifiedRescuer(uid);
 
-  /// 把 [task] 的進度改成 [next]。Firestore 任務寫回文件，讓 Reporter 與其他協助者看到同一份
-  /// 進度；BLE 任務沒有文件，只改本機。
+  /// 把 [task] 的進度改成 [next]。Firestore 任務寫回 `health_reports`，讓 Reporter 與其他協助者看到
+  /// 同一份進度；BLE 任務立即更新本機進度，已登入時同時寫入 `mesh_reports/{handle}/task/current`
+  /// 給 Administrator（沒網路時交給離線佇列，不阻塞畫面；寫入失敗經 [watchBleSyncFailures] 回報）。
   Future<TaskUpdate> updateStatus(MutualAidTask task, TaskStatus next, {required String? currentUserId}) async {
     if (task.isBle) {
+      final reportTime = next == TaskStatus.accepted
+          ? task.reportTime
+          : (_bleTaskReportTime[task.id] ?? task.reportTime);
       _bleProgress[task.id] = next;
+      if (next == TaskStatus.accepted && reportTime != null) {
+        _bleTaskReportTime[task.id] = reportTime;
+      } else {
+        _bleTaskReportTime.remove(task.id);
+      }
       _notifyWatchers();
+      if (currentUserId != null && reportTime != null) {
+        final generation = _generation;
+        unawaited(
+          _syncMeshTask(
+            task: task,
+            status: next,
+            helperId: next == TaskStatus.waiting ? null : currentUserId,
+            reportTime: reportTime,
+            generation: generation,
+          ),
+        );
+      }
       return TaskUpdate.updated;
     }
     if (currentUserId == null) return TaskUpdate.signInRequired;
@@ -306,6 +426,29 @@ class MutualAidTaskBoard {
     } catch (e) {
       debugPrint('updateTaskStatus failed: $e');
       return TaskUpdate.failed;
+    }
+  }
+
+  Future<void> _syncMeshTask({
+    required MutualAidTask task,
+    required TaskStatus status,
+    required String? helperId,
+    required DateTime reportTime,
+    required int generation,
+  }) async {
+    try {
+      await _store.updateMeshTask(task.userId, status: status, helperId: helperId, reportTime: reportTime);
+    } catch (e) {
+      debugPrint('updateMeshTask failed: $e');
+      if (generation != _generation) return;
+      _emitBleSyncFailure(
+        BleTaskSyncFailure(
+          taskName: task.name,
+          reporterHandle: task.userId,
+          status: status,
+          denied: e is TaskAccessDenied,
+        ),
+      );
     }
   }
 
