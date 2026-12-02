@@ -82,7 +82,8 @@ class HealthReportChatTimelineTest {
             status = HealthStatus.SEVERE,
             lat = 23.97,
             lng = 120.97,
-            reportTimeMillis = 1_700_000_000_000L
+            reportTimeMillis = 1_700_000_000_000L,
+            adminEnvelope = HealthReportPayload.noKeyAdminEnvelope()
         ).encode()
         return BitchatPacket(
             type = MessageType.HEALTH_REPORT.value,

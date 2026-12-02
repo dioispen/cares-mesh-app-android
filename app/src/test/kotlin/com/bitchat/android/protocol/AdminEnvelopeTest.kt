@@ -1,5 +1,6 @@
 package com.bitchat.android.protocol
 
+import com.bitchat.android.testsupport.TestAdminEnvelopeOpener
 import com.bitchat.android.testsupport.hex
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
@@ -8,10 +9,12 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import javax.crypto.AEADBadTagException
 
 /**
  * [AdminEnvelope] 明文編碼、選項代碼順序與 X25519 + HKDF-SHA256 + AES-256-GCM 加密測試。
@@ -121,6 +124,53 @@ class AdminEnvelopeTest {
             )
             assertEquals("$id: 密文長度必須是 369 bytes", AdminEnvelope.ENVELOPE_SIZE, actualEnvelope.size)
             assertArrayEquals("$id: 369 bytes 密文必須與 Python 向量逐位元組一致", expectedEnvelope, actualEnvelope)
+
+            val openedPlaintext = TestAdminEnvelopeOpener.decryptPlaintext(actualEnvelope, handle)
+            assertArrayEquals("$id: 測試私鑰解開的明文必須與向量一致", expectedPlaintext, openedPlaintext)
+            val decoded = TestAdminEnvelopeOpener.open(actualEnvelope, handle)
+            assertEquals("$id: formatVersion", AdminEnvelope.FORMAT_VERSION, decoded.formatVersion)
+            assertTrue("$id: 尾端保留位元組必須全為 0", decoded.trailingAllZero)
+        }
+    }
+
+    @Test
+    fun `test decrypt helper keys match test_vectors json and relay key cannot open sealed envelope`() {
+        val keysObj = vectorsRoot.getAsJsonObject("keys")
+        assertEquals(
+            keysObj.getAsJsonObject("0x01").get("privateHex").asString,
+            TestAdminEnvelopeOpener.TEST_KEY_1_PRIVATE_HEX
+        )
+        assertEquals(
+            keysObj.getAsJsonObject("0x01").get("publicHex").asString,
+            TestAdminEnvelopeOpener.TEST_KEY_1_PUBLIC_HEX
+        )
+        assertEquals(
+            keysObj.getAsJsonObject("0x02").get("privateHex").asString,
+            TestAdminEnvelopeOpener.TEST_KEY_2_PRIVATE_HEX
+        )
+        assertEquals(
+            keysObj.getAsJsonObject("0x02").get("publicHex").asString,
+            TestAdminEnvelopeOpener.TEST_KEY_2_PUBLIC_HEX
+        )
+
+        val handle = hex("a1b2c3d4e5f6")
+        val envelope = AdminEnvelope.seal(
+            fields = AdminEnvelopeFields(uid = "uid-1", name = "王小明", phone = "0912345678"),
+            reporterHandle = handle,
+            keyTable = TestAdminEnvelopeOpener.TEST_KEY_TABLE_1
+        )
+        val relayKeys = mapOf(0x01 to hex(TestAdminEnvelopeOpener.RELAY_PRIVATE_HEX))
+        try {
+            TestAdminEnvelopeOpener.open(envelope, handle, relayKeys)
+            fail("轉送手機不該解得開 Admin Envelope")
+        } catch (_: AEADBadTagException) {
+            // expected
+        }
+        try {
+            TestAdminEnvelopeOpener.open(envelope, hex("001122334455"))
+            fail("換成別的 Reporter Handle 不該解得開同一份 Admin Envelope")
+        } catch (_: AEADBadTagException) {
+            // expected
         }
     }
 

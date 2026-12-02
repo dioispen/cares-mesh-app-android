@@ -17,6 +17,9 @@ class InMemoryHealthReportStore implements HealthReportStore {
   /// 每次寫入給的錯誤，例如規則擋下；null 表示寫入成功。
   Object? writeError;
 
+  /// 開著時 [readCachedOwnReport] 拋出這個錯誤，用來驗證本機快取失敗時不擋 SOS。
+  Object? cacheReadError;
+
   /// 依發出順序記下每一份寫進 `health_reports` 的欄位。
   final List<Map<String, Object?>> detailWrites = [];
 
@@ -77,6 +80,17 @@ class InMemoryHealthReportStore implements HealthReportStore {
     final response = unreadable ? null : Map.of(sensitive);
     if (holdSensitiveRead) await _sensitiveRead.future;
     return response;
+  }
+
+  @override
+  Future<({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive})> readCachedOwnReport(String uid) async {
+    final error = cacheReadError;
+    if (error != null) throw error;
+    if (unreadable) return (detail: null, sensitive: null);
+    return (
+      detail: detail.isEmpty ? null : Map.of(detail),
+      sensitive: sensitive.isEmpty ? null : Map.of(sensitive),
+    );
   }
 
   @override

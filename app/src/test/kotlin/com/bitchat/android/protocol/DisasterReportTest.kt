@@ -189,12 +189,12 @@ class DisasterReportTest {
 
     @Test(expected = IllegalArgumentException::class)
     fun encodeRejectsUndeclaredWithoutSos() {
-        HealthReportPayload("abcdef012345", HealthStatus.UNDECLARED, null, 1L).encode()
+        HealthReportPayload("abcdef012345", HealthStatus.UNDECLARED, null, 1L, adminEnvelope = envelopeKey0).encode()
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun encodeRejectsSafeWithSos() {
-        HealthReportPayload("abcdef012345", HealthStatus.SAFE, null, 1L, sos = true).encode()
+        HealthReportPayload("abcdef012345", HealthStatus.SAFE, null, 1L, sos = true, adminEnvelope = envelopeKey0).encode()
     }
 
     @Test
@@ -204,7 +204,8 @@ class DisasterReportTest {
             status = HealthStatus.MINOR,
             lat = 25.0330,
             lng = 121.5654,
-            reportTimeMillis = 1_700_000_123_456L
+            reportTimeMillis = 1_700_000_123_456L,
+            adminEnvelope = envelopeKey1
         )
         val decoded = HealthReportPayload.decode(original.encode())
         assertNotNull(decoded)
@@ -221,7 +222,7 @@ class DisasterReportTest {
         val lat = 25.03312345
         val lng = 121.56543219
         val decoded = HealthReportPayload.decode(
-            HealthReportPayload.fromLocation("abcdef012345", HealthStatus.SAFE, lat, lng, 1L).encode()
+            HealthReportPayload.fromLocation("abcdef012345", HealthStatus.SAFE, lat, lng, 1L, adminEnvelope = envelopeKey0).encode()
         )!!
         assertEquals(lat, decoded.location!!.lat, 0.5e-7)
         assertEquals(lng, decoded.location!!.lng, 0.5e-7)
@@ -241,7 +242,7 @@ class DisasterReportTest {
         val corner = ReportLocation.of(-90.0, 180.0)!!
         assertEquals(ReportLocation(-900_000_000, 1_800_000_000), corner)
         val decoded = HealthReportPayload.decode(
-            HealthReportPayload("abcdef012345", HealthStatus.SAFE, corner, 1L).encode()
+            HealthReportPayload("abcdef012345", HealthStatus.SAFE, corner, 1L, adminEnvelope = envelopeKey0).encode()
         )
         assertEquals(corner, decoded?.location)
     }
@@ -260,7 +261,7 @@ class DisasterReportTest {
 
     @Test(expected = IllegalArgumentException::class)
     fun fromLocationRejectsAnInvalidCoordinate() {
-        HealthReportPayload.fromLocation("abcdef012345", HealthStatus.SAFE, 91.0, 121.0, 1L)
+        HealthReportPayload.fromLocation("abcdef012345", HealthStatus.SAFE, 91.0, 121.0, 1L, adminEnvelope = envelopeKey0)
     }
 
     @Test
@@ -351,10 +352,10 @@ class DisasterReportTest {
     @Test
     fun encodedSizeMatchesVersion4Spec() {
         val withLocation = HealthReportPayload.fromLocation(
-            "abcdef012345", HealthStatus.SEVERE, 25.0330, 121.5654, 1_700_000_000_000L
+            "abcdef012345", HealthStatus.SEVERE, 25.0330, 121.5654, 1_700_000_000_000L, adminEnvelope = envelopeKey1
         ).encode()
         val withoutLocation = HealthReportPayload.fromLocation(
-            "abcdef012345", HealthStatus.SEVERE, null, null, 1_700_000_000_000L
+            "abcdef012345", HealthStatus.SEVERE, null, null, 1_700_000_000_000L, adminEnvelope = envelopeKey0
         ).encode()
         // ADMIN_ENVELOPE_V1.md 第 3 節：有位置 390 bytes、沒有位置 382 bytes
         assertEquals(369, HealthReportPayload.ADMIN_ENVELOPE_BYTES)
@@ -380,7 +381,7 @@ class DisasterReportTest {
     @Test(expected = IllegalArgumentException::class)
     fun fromLocationRejectsMalformedHandle() {
         HealthReportPayload.fromLocation(
-            "not-a-hex-handle", HealthStatus.SAFE, 25.0, 121.0, 1_700_000_000_000L
+            "not-a-hex-handle", HealthStatus.SAFE, 25.0, 121.0, 1_700_000_000_000L, adminEnvelope = envelopeKey0
         )
     }
 

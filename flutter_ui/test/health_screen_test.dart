@@ -60,7 +60,15 @@ void main() {
     );
     publisher = HealthReportPublisher(
       store: InMemoryHealthReportStore(),
-      broadcast: ({required reporterHandle, required status, required lat, required lng, required sos, required reportTime}) async {},
+      broadcast: ({
+        required reporterHandle,
+        required status,
+        required lat,
+        required lng,
+        required sos,
+        required reportTime,
+        required adminEnvelope,
+      }) async {},
     );
     // 正式環境由 main.dart 在 app 啟動時開始收。
     board.startCollecting();

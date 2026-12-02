@@ -192,4 +192,10 @@ void main() {
       expect(submitted.single.$2.notes, '中' * 25);
     });
   });
+
+  testWidgets('說明聯絡與醫療資訊會加密附在藍牙回報裡且只有管理員能讀（ADR-0015）', (tester) async {
+    await pumpForm(tester, const HealthSurvey());
+
+    expect(find.textContaining('你的聯絡與醫療資訊會加密附在藍牙回報裡，只有管理員能讀'), findsOneWidget);
+  });
 }

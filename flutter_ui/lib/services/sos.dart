@@ -3,6 +3,7 @@ import 'package:uuid/uuid.dart';
 
 import '../models/field_caps.dart';
 import '../models/health_report.dart';
+import '../models/health_survey.dart';
 import '../models/user.dart';
 import 'mutual_aid_tasks.dart' show mutualAidInjuries;
 
@@ -151,6 +152,20 @@ Map<String, Object?> cloudSosFields(
         'helperId': null,
       },
     };
+
+/// 舉起或撤回 SOS 時，放進 Admin Envelope 的狀況調查（docs/ADMIN_ENVELOPE_V1.md 第 5 節）。
+///
+/// SOS 本身不帶狀況調查，沿用上一次的調查（[lastSurvey]）；從未填過調查時回傳 null（`presence`
+/// bit1 為 0）。若這次 SOS 讓 Status 變成「安全」或「未宣告」，後端會清掉舊的傷勢細項
+/// （[CloudSosWrite.replace] 的 `description: null`），這裡同步清掉 `injuries`，讓 Admin Envelope
+/// 與後端持有的內容一致。
+HealthSurvey? sosAdminEnvelopeSurvey(HealthSurvey? lastSurvey, String status) {
+  if (lastSurvey == null) return null;
+  if (status == '安全' || status == statusUndeclared) {
+    return lastSurvey.copyWith(injuries: const []);
+  }
+  return lastSurvey.forStatus(status);
+}
 
 /// 寫進 `health_report_sensitive/{uid}` 的欄位（Sensitive Tier，ADR-0005）：個人檔案裡的電話、血型、
 /// 病史與緊急聯絡人，協助你的 Verified Rescuer 才有這些資料。
