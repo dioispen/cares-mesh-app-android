@@ -4,6 +4,7 @@
 > 決策紀錄：[ADR-0008](adr/0008-broadcast-tier-carries-precise-location.md)（Broadcast Tier 帶精確座標，取代 geohash-6）、[ADR-0009](adr/0009-gateway-uploads-broadcast-tier-from-kotlin.md)（Gateway 只代傳 Broadcast Tier、由 Kotlin 寫 Firestore）。
 > 前提：ADR-0003（分層揭露）、ADR-0004（SOS 是 Health Report 上的標記，實作見 #105，須先合併）、ADR-0005（Detail／Sensitive Tier）、ADR-0006（驗簽 key 快取）。
 > 領域語彙見 [GLOSSARY.md](../GLOSSARY.md)；本文新增 **Gateway** 與 **Administrator**。
+> 規劃中的變更：[ADR-0015](adr/0015-health-report-carries-admin-envelope.md) 與 [ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md)（Admin Envelope、`schemaVersion` 3、上傳收據、管理後台回填）會改動第 1、2、3、5、6、7.5、8、9、10 節。本文描述的是目前已實作的行為，對應的 PR 合併時再改寫。
 
 ## 1. 目標與範圍
 

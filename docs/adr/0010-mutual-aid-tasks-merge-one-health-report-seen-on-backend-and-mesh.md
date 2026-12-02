@@ -1,5 +1,7 @@
 # 互助任務合併後端與 mesh 上的同一份 Health Report
 
+> **[ADR-0015](0015-health-report-carries-admin-envelope.md) 之後**，管理後台會替整段期間沒有網路的 Reporter 把 Gateway 代傳的回報寫回 `health_reports`，座標、`reportTime`（到秒）、Status 與 SOS 都與 mesh 上的相同，所以回填之後兩邊會合併成一筆；Rescuer 在 mesh 上接下的進度也會一併帶進後端。下文「Gateway 只寫 `mesh_reports`，不寫 `health_reports`」造成的兩筆，只剩回填之前那段時間。
+
 有網路的 Reporter 回報時，同一份 Health Report 會寫進 `health_reports/{uid}`，也會經 mesh 廣播 Broadcast Tier。Rescuer 如果同時有網路、又在 mesh 範圍內，互助任務清單上就會出現兩筆：一筆有名字，另一筆是「匿名回報」。過去兩邊沒有共同的鍵：後端以 uid 識別，mesh 以 Reporter Handle 識別，兩者的對照（`reporter_handles`）只有 Administrator 與本人讀得到（ADR-0009）。App 要合併就得查得到 Handle 屬於誰，所以當時決定兩筆都列出。
 
 Broadcast Tier 改帶精確座標之後（ADR-0008），兩邊帶的是同一組精確座標與 `reportTime`。任何同時看得到兩邊的人都對得起來，App 不合併已經保護不了什麼，只剩下兩位 Rescuer 分別接下同一個人、多跑一趟的代價。我們改為**合併同一份 Health Report**：

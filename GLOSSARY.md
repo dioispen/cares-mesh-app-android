@@ -35,7 +35,7 @@ A Rescuer whom the project has verified out of band and listed on the backend. T
 _Avoid_: rescue team, admin, 救援人員
 
 **Administrator**:
-An account the project has listed on the backend to run the management dashboard, granted only out of band, never by the app. The only role that can read Gateway uploads and the record of which account each Reporter Handle belongs to. Independent of Verified Rescuer: holding one grants nothing of the other.
+An account the project has listed on the backend to run the management dashboard, granted only out of band, never by the app. The only role that can read Gateway uploads, open Admin Envelopes, and see which account each Reporter Handle belongs to; it puts the Health Reports of Reporters who never got online onto the backend for them. Independent of Verified Rescuer: holding one grants nothing of the other.
 _Avoid_: admin user, 管理中心 (the organisation, not the account), Verified Rescuer
 
 **Mutual-aid Task**:
@@ -53,12 +53,16 @@ The part of a Health Report every device in range may read — the Reporter Hand
 _Avoid_: public payload, tier 1, summary
 
 **Detail Tier**:
-The part of a Health Report kept off the mesh but open to every signed-in account on the backend — real name, residential area, and the injury detail chosen with the Status, alongside the precise location it shares with the Broadcast Tier. What a Rescuer needs to decide whether to go and who they are going to.
+The part of a Health Report open to every signed-in account on the backend — real name, residential area, and the injury detail chosen with the Status, alongside the precise location it shares with the Broadcast Tier. What a Rescuer needs to decide whether to go and who they are going to. Over the mesh it travels only inside the Admin Envelope.
 _Avoid_: private payload, tier 2, public profile
 
 **Sensitive Tier**:
-The part of a Health Report that tells someone how to reach and treat the Reporter — phone number, blood type, medical history, emergency contacts. Released only to the Reporter and to a Verified Rescuer while they are the Helper on that Reporter's Mutual-aid Task.
+The part of a Health Report that tells someone how to reach and treat the Reporter — phone number, blood type, medical history, emergency contacts. Released only to the Reporter, to a Verified Rescuer while they are the Helper on that Reporter's Mutual-aid Task, and to Administrators through the Admin Envelope.
 _Avoid_: PII blob, private payload, 個資
+
+**Admin Envelope**:
+The sealed copy of a Reporter's account, Detail Tier and Sensitive Tier that every Health Report carries over the mesh, which only Administrators can open. Relays and Gateways pass it on without being able to read it; it is how Administrators tie a mesh report to its Reporter and put it on the backend for them.
+_Avoid_: sealed block, encrypted payload, identity packet, 加密區塊
 
 ### Relaying
 
@@ -79,7 +83,7 @@ Any way of making Relay Decisions that reads Severity — weighting the chance o
 _Avoid_: severity routing, priority relay, 嚴重度傳播策略
 
 **Gateway**:
-A signed-in device with internet access that carries packets across the edge of the mesh, both ways: out, writing the Broadcast Tier of other Reporters' Health Reports to the backend; in, injecting the Admin Notices it reads from the backend into the mesh. A relay passes a packet on within the mesh; a Gateway passes it out of or into the mesh. Outbound it never carries the Detail or Sensitive Tier and the backend does not verify what it writes; inbound, no device trusts an Admin Notice because a Gateway injected it.
+A signed-in device with internet access that carries packets across the edge of the mesh, both ways: out, writing the Broadcast Tier of other Reporters' Health Reports to the backend; in, injecting the Admin Notices it reads from the backend into the mesh. A relay passes a packet on within the mesh; a Gateway passes it out of or into the mesh. Outbound it carries the Detail and Sensitive Tier only sealed in the Admin Envelope, which it cannot open, and the backend does not verify what it writes; inbound, no device trusts an Admin Notice because a Gateway injected it.
 _Avoid_: uplink, bridge, 代理上網, 閘道, relay (when the packet leaves or enters the mesh)
 
 ### Notices
