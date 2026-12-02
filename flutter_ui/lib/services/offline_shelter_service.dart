@@ -3,8 +3,6 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import 'geo_distance.dart';
-
 class ShelterLocation {
   const ShelterLocation({
     required this.name,
@@ -28,7 +26,6 @@ class OfflineShelterService {
   OfflineShelterService._();
 
   static final OfflineShelterService instance = OfflineShelterService._();
-  static const double searchRadiusMeters = 10000;
   static const String assetPath = 'assets/data/shelters_tw.json';
 
   Future<List<ShelterLocation>>? _shelters;
@@ -38,41 +35,6 @@ class OfflineShelterService {
       _shelters = null;
       throw error;
     });
-  }
-
-  Future<List<NearbyShelter>> findNearby({
-    required double latitude,
-    required double longitude,
-  }) async {
-    validateCoordinates(latitude, longitude);
-    final shelters = await loadAll();
-    return rankNearby(shelters, latitude: latitude, longitude: longitude);
-  }
-
-  static List<NearbyShelter> rankNearby(
-    Iterable<ShelterLocation> shelters, {
-    required double latitude,
-    required double longitude,
-  }) {
-    validateCoordinates(latitude, longitude);
-    final nearby = <NearbyShelter>[];
-
-    for (final shelter in shelters) {
-      final distanceMeters = distanceMetersBetween(
-        latitude,
-        longitude,
-        shelter.latitude,
-        shelter.longitude,
-      );
-      if (distanceMeters <= searchRadiusMeters) {
-        nearby.add(
-          NearbyShelter(location: shelter, distanceMeters: distanceMeters),
-        );
-      }
-    }
-
-    nearby.sort((a, b) => a.distanceMeters.compareTo(b.distanceMeters));
-    return nearby;
   }
 
   Future<List<ShelterLocation>> _loadShelters() async {

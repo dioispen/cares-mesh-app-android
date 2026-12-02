@@ -46,12 +46,6 @@ class OfflinePublicFacilityService {
 
   static final OfflinePublicFacilityService instance =
       OfflinePublicFacilityService._();
-  static const double searchRadiusMeters = 10000;
-  static const Set<PublicFacilityType> emergencySearchTypes = {
-    PublicFacilityType.hospital,
-    PublicFacilityType.fireStation,
-    PublicFacilityType.policeStation,
-  };
   static const String assetPath = 'assets/data/public_facilities_tw.json';
   static const String busStopAssetPath = 'assets/data/bus_stops_tw.json';
 
@@ -64,82 +58,9 @@ class OfflinePublicFacilityService {
     });
   }
 
-  Future<List<NearbyPublicFacility>> findNearby({
-    required double latitude,
-    required double longitude,
-  }) async {
-    validateCoordinates(latitude, longitude);
-    final facilities = await loadAll();
-    return rankNearby(facilities, latitude: latitude, longitude: longitude);
-  }
-
   Future<Set<PublicFacilityType>> get availableTypes async {
     final facilities = await loadAll();
     return facilities.map((facility) => facility.type).toSet();
-  }
-
-  static List<NearbyPublicFacility> rankNearby(
-    Iterable<PublicFacilityLocation> facilities, {
-    required double latitude,
-    required double longitude,
-  }) {
-    validateCoordinates(latitude, longitude);
-    final nearby = <NearbyPublicFacility>[];
-
-    for (final facility in facilities) {
-      final distanceMeters = distanceMetersBetween(
-        latitude,
-        longitude,
-        facility.latitude,
-        facility.longitude,
-      );
-      if (distanceMeters <= searchRadiusMeters) {
-        nearby.add(
-          NearbyPublicFacility(
-            location: facility,
-            distanceMeters: distanceMeters,
-          ),
-        );
-      }
-    }
-
-    nearby.sort((a, b) => a.distanceMeters.compareTo(b.distanceMeters));
-    return nearby;
-  }
-
-  static List<NearbyPublicFacility> searchEmergencyFacilities(
-    Iterable<NearbyPublicFacility> facilities, {
-    required String query,
-  }) {
-    final eligible = facilities
-        .where(
-          (facility) => emergencySearchTypes.contains(facility.location.type),
-        )
-        .toList(growable: false);
-    final normalizedQuery = query.trim().toLowerCase();
-    if (normalizedQuery.isEmpty) return eligible;
-
-    final nameMatches = eligible
-        .where((facility) {
-          final location = facility.location;
-          return location.name.toLowerCase().contains(normalizedQuery) ||
-              location.address.toLowerCase().contains(normalizedQuery);
-        })
-        .toList(growable: false);
-    if (nameMatches.isNotEmpty) return nameMatches;
-
-    final matchingTypes = <PublicFacilityType>{};
-    for (final type in emergencySearchTypes) {
-      if (_searchAliases[type]!.any(
-        (alias) =>
-            alias.contains(normalizedQuery) || normalizedQuery.contains(alias),
-      )) {
-        matchingTypes.add(type);
-      }
-    }
-    return eligible
-        .where((facility) => matchingTypes.contains(facility.location.type))
-        .toList(growable: false);
   }
 
   Future<List<PublicFacilityLocation>> _loadFacilities() async {
@@ -150,12 +71,6 @@ class OfflinePublicFacilityService {
     return compute(decodePublicFacilityJsonAssets, jsonAssets);
   }
 }
-
-const Map<PublicFacilityType, List<String>> _searchAliases = {
-  PublicFacilityType.hospital: ['醫院', '醫療', 'hospital'],
-  PublicFacilityType.fireStation: ['消防', '消防局', '消防隊', 'fire'],
-  PublicFacilityType.policeStation: ['警察', '警察局', '派出所', 'police'],
-};
 
 List<PublicFacilityLocation> decodePublicFacilityJsonAssets(
   List<String> jsonAssets,
