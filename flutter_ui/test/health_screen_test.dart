@@ -156,7 +156,7 @@ void main() {
     events.add({
       'type': 'packet',
       'packetType': BlePacketType.healthReport,
-      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02, 0x00, 0x65, 0x53, 0xF1, 0x00],
+      'payload': _v4Payload(0xBB, 0x02),
     });
     await settle(tester);
 
@@ -184,7 +184,7 @@ void main() {
     events.add({
       'type': 'packet',
       'packetType': BlePacketType.healthReport,
-      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02, 0x00, 0x65, 0x53, 0xF1, 0x00],
+      'payload': _v4Payload(0xBB, 0x02),
     });
     await settle(tester);
 
