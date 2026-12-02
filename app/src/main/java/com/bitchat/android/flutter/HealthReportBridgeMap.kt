@@ -38,7 +38,8 @@ object HealthReportBridgeMap {
             lat = lat,
             lng = lng,
             reportTimeMillis = reportTimeMillis,
-            sos = sos
+            sos = sos,
+            adminEnvelope = HealthReportPayload.noKeyAdminEnvelope()
         )
     }
 }

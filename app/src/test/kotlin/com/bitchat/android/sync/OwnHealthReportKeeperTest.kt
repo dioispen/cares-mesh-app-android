@@ -3,6 +3,8 @@ package com.bitchat.android.sync
 import android.os.Build
 import com.bitchat.android.model.RequestSyncPacket
 import com.bitchat.android.protocol.BitchatPacket
+import com.bitchat.android.protocol.HealthReportPayload
+import com.bitchat.android.protocol.HealthStatus
 import com.bitchat.android.protocol.MessageType
 import com.bitchat.android.protocol.SpecialRecipients
 import com.bitchat.android.service.HealthReportBroadcast
@@ -183,6 +185,28 @@ class OwnHealthReportKeeperTest {
     }
 
     @Test
+    fun `a version-3 report left on disk after an upgrade is dropped and erased`() = runBlocking {
+        val v3Payload = byteArrayOf(
+            0x03,
+            0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(), 0x01, 0x23, 0x45,
+            0x02,
+            0x01,
+            0x65, 0x53, 0xF1.toByte(), 0x00
+        )
+        val v3Packet = signed(HealthReportBroadcast.packet(myPeerID, v3Payload, timestamp = now))
+        store.slot = v3Packet.toBinaryData(padding = false)!!
+
+        assertNull(keeper().latest())
+        assertNull(store.slot)
+
+        // Holding past expiry (StandingReportRebroadcaster path) also drops v3 without crashing
+        store.slot = v3Packet.toBinaryData(padding = false)!!
+        val holding = OwnHealthReportKeeper(myPeerID, store, nowMs = { now }, keepPastExpiry = { true })
+        assertNull(holding.latestOwn())
+        assertNull(store.slot)
+    }
+
+    @Test
     fun `clear erases the kept report`() = runBlocking {
         val keeper = keeper()
         keeper.keep(signed(healthReport(myPeerID, now)))
@@ -260,7 +284,16 @@ class OwnHealthReportKeeperTest {
         status: Int = 1,
         recipient: ByteArray? = null
     ): BitchatPacket = HealthReportBroadcast
-        .packet(sender, byteArrayOf(2, status.toByte()) + ByteArray(18) { it.toByte() }, timestamp = timestamp)
+        .packet(
+            sender,
+            HealthReportPayload(
+                reporterHandle = "abcdef012345",
+                status = HealthStatus.fromWire(status.toByte())!!,
+                location = null,
+                reportTimeMillis = timestamp
+            ).encode(),
+            timestamp = timestamp
+        )
         .copy(recipientID = recipient)
 
     private fun signed(packet: BitchatPacket): BitchatPacket {

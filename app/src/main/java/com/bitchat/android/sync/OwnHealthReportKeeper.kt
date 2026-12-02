@@ -2,6 +2,8 @@ package com.bitchat.android.sync
 
 import android.util.Log
 import com.bitchat.android.protocol.BitchatPacket
+import com.bitchat.android.protocol.BroadcastContentTag
+import com.bitchat.android.protocol.HealthReportPayload
 import com.bitchat.android.protocol.MessageType
 import com.bitchat.android.protocol.SpecialRecipients
 import com.bitchat.android.util.AppConstants
@@ -32,14 +34,23 @@ interface OwnHealthReportStore {
  */
 object OwnHealthReportPolicy {
 
-    /** A signed, broadcast Health Report sent under [myPeerID]. */
+    /**
+     * A signed, broadcast Health Report sent under [myPeerID] carrying a current-version payload.
+     * Older payload versions left on disk after an upgrade (e.g. v3 -> v4) return false so the
+     * keeper drops and erases them instead of restoring them to sync.
+     */
     fun isOwnSignedHealthReport(packet: BitchatPacket, myPeerID: String): Boolean {
         val isBroadcast = packet.recipientID == null ||
             packet.recipientID.contentEquals(SpecialRecipients.BROADCAST)
+        val tagged = packet.payload
+        val hasCurrentPayload = tagged.size > 1 &&
+            tagged[0] == BroadcastContentTag.HEALTH_REPORT.value &&
+            HealthReportPayload.decode(tagged.copyOfRange(1, tagged.size)) != null
         return packet.type == MessageType.HEALTH_REPORT.value &&
             isBroadcast &&
             packet.signature != null &&
-            packet.senderID.toHexString().equals(myPeerID, ignoreCase = true)
+            packet.senderID.toHexString().equals(myPeerID, ignoreCase = true) &&
+            hasCurrentPayload
     }
 
     /** Not older than the retention period, by the packet's own timestamp. */

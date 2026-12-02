@@ -47,36 +47,39 @@ const int coordinateScale = 10000000;
 /// 同一規則。互助任務以它把後端的 `lat`／`lng` 換算成與 mesh 相同的單位來比對（ADR-0010）。
 int coordinateToE7(double degrees) => (degrees * coordinateScale + 0.5).floor();
 
-/// Broadcast Tier（見 ADR-0003、ADR-0008）—— Health Report 中每台裝置都能讀的部分。
+/// Health Report 線路 payload：Broadcast Tier（ADR-0003、ADR-0008）加上尾端固定 369 bytes 的
+/// Admin Envelope（ADR-0015、ADMIN_ENVELOPE_V1.md 第 3 節）。
 ///
-/// **不含姓名與聯絡方式**：沒有真實姓名、電話、血型、自由文字。位置是精確座標，與 Detail Tier
-/// 是同一份。對應 `app/.../protocol/DisasterReportPacket.kt` 的 `HealthReportPayload` 線路格式
-/// （big-endian）：
+/// Broadcast Tier **不含姓名與聯絡方式**：沒有真實姓名、電話、血型、自由文字。位置是精確座標，
+/// 與 Detail Tier 是同一份。Admin Envelope 原樣帶出，解碼端不解密。對應
+/// `app/.../protocol/DisasterReportPacket.kt` 的 `HealthReportPayload` 線路格式（big-endian）：
 /// ```
-///   [0]      version(1) = 3       其他版本（含 geohash 的 1、2）一律拒收
+///   [0]      version(1) = 4       其他版本（含版本 3 與 geohash 的 1、2）一律拒收
 ///   [1..6]   reporterHandle(6)    隨機的固定長度識別碼
 ///   [7]      status(1)            0=安全 / 1=輕傷 / 2=重傷 / 3=未宣告
 ///   [8]      flags(1)             bit0 = SOS，bit1 = 有位置；其餘位元忽略
 ///   [9..16]  lat, lng(2 × 4)      int32 big-endian，單位 1e-7 度；只在 bit1 = 1 時出現
-///   [末 4]   reportTime(4)        Unix 秒，uint32 big-endian
+///   [..+4]   reportTime(4)        Unix 秒，uint32 big-endian
+///   [末 369] adminEnvelope(369)   原樣保留，不解密
 /// ```
 ///
 /// SOS 是 Health Report 上的標記（ADR-0004）：「未宣告」只能和 SOS 一起出現，「安全」不能帶
 /// SOS，不合法的組合一律拒收。
 class HealthReportPayload {
-  static const int version = 3;
+  static const int version = 4;
   static const int handleBytes = 6;
+  static const int adminEnvelopeBytes = 369;
   static const int _flagSos = 0x01;
   static const int _flagLocation = 0x02;
   static const int _locationBytes = 8;
   static const int _maxLatE7 = 90 * coordinateScale;
   static const int _maxLngE7 = 180 * coordinateScale;
 
-  /// 沒有位置的 payload：1 + handle + status + flags + time。
-  static const int _minEncodedSize = 1 + handleBytes + 1 + 1 + 4;
+  /// 沒有位置的 payload：1 + handle + status + flags + time + adminEnvelope（382 bytes）。
+  static const int minEncodedSize = 1 + handleBytes + 1 + 1 + 4 + adminEnvelopeBytes;
 
-  /// 帶位置的 payload，也是 Broadcast Tier 的上界（與 Kotlin `MAX_ENCODED_SIZE` 相同）。
-  static const int maxEncodedSize = _minEncodedSize + _locationBytes;
+  /// 帶位置的 payload（390 bytes，與 Kotlin `MAX_ENCODED_SIZE` 相同）。
+  static const int maxEncodedSize = minEncodedSize + _locationBytes;
 
   /// 12 個十六進位字元（6 bytes）。
   final String reporterHandle;
@@ -94,6 +97,9 @@ class HealthReportPayload {
   /// 回報時間（線路上只保留到秒）。
   final DateTime reportTime;
 
+  /// 尾端固定 369 bytes 的 Admin Envelope，原樣保留、不解密。
+  final Uint8List adminEnvelope;
+
   const HealthReportPayload({
     required this.reporterHandle,
     required this.status,
@@ -101,6 +107,7 @@ class HealthReportPayload {
     this.latE7,
     this.lngE7,
     required this.reportTime,
+    required this.adminEnvelope,
   });
 
   double? get lat => latE7 == null ? null : latE7! / coordinateScale;
@@ -111,7 +118,7 @@ class HealthReportPayload {
 
   static HealthReportPayload? decode(List<int> bytes) {
     try {
-      if (bytes.length < _minEncodedSize) return null;
+      if (bytes.length < minEncodedSize) return null;
       final b = Uint8List.fromList(bytes);
       var o = 0;
 
@@ -131,7 +138,7 @@ class HealthReportPayload {
       if (!_isLegal(status, sos: sos)) return null;
 
       final hasLocation = (flags & _flagLocation) != 0;
-      if (bytes.length != _minEncodedSize + (hasLocation ? _locationBytes : 0)) return null;
+      if (bytes.length != minEncodedSize + (hasLocation ? _locationBytes : 0)) return null;
       final view = ByteData.sublistView(b);
       int? latE7;
       int? lngE7;
@@ -143,6 +150,8 @@ class HealthReportPayload {
       }
 
       final secs = view.getUint32(o, Endian.big);
+      o += 4;
+      final adminEnvelope = b.sublist(o, o + adminEnvelopeBytes);
 
       return HealthReportPayload(
         reporterHandle: handle,
@@ -152,6 +161,7 @@ class HealthReportPayload {
         lngE7: lngE7,
         reportTime:
             DateTime.fromMillisecondsSinceEpoch(secs * 1000, isUtc: true),
+        adminEnvelope: adminEnvelope,
       );
     } catch (_) {
       return null;

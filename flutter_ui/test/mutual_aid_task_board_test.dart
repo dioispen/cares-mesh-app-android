@@ -9,7 +9,7 @@ import 'support/in_memory_mutual_aid_task_store.dart';
 
 const _myHandle = 'aaaaaaaaaaaa';
 
-/// Health Report 的 Broadcast Tier（版本 3），格式見 `health_report_payload_test.dart` 的權威向量。
+/// Health Report payload（版本 4），格式見 `health_report_payload_test.dart` 的權威向量。
 /// [location] 是線路上的座標（1e-7 度）；預設是台北 101 附近。
 List<int> _payload({
   required String handle,
@@ -18,12 +18,13 @@ List<int> _payload({
   (int, int)? location = (250330000, 1215654000),
   int secs = 1700000000,
 }) => [
-  0x03,
+  0x04,
   for (var i = 0; i < 12; i += 2) int.parse(handle.substring(i, i + 2), radix: 16),
   status,
   (sos ? 0x01 : 0x00) | (location != null ? 0x02 : 0x00),
   if (location != null) ...[..._int32(location.$1), ..._int32(location.$2)],
   ..._int32(secs),
+  ...List<int>.filled(HealthReportPayload.adminEnvelopeBytes, 0),
 ];
 
 List<int> _int32(int value) => [for (final shift in const [24, 16, 8, 0]) (value >> shift) & 0xFF];

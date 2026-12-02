@@ -30,6 +30,16 @@ Future<void> animate(WidgetTester tester) async {
   await tester.pump(const Duration(milliseconds: 500));
 }
 
+/// 版本 4 無位置 Health Report payload（帶 keyId 0 的 369 bytes Admin Envelope）。
+List<int> _v4Payload(int handleByte, int statusByte) => [
+  0x04,
+  handleByte, handleByte, handleByte, handleByte, handleByte, handleByte,
+  statusByte,
+  0x00,
+  0x65, 0x53, 0xF1, 0x00,
+  ...List<int>.filled(HealthReportPayload.adminEnvelopeBytes, 0),
+];
+
 /// 互救任務分頁：Firestore 與 BLE 兩路任務怎麼出現在畫面上。送出與任務規則各自有 module 的測試。
 void main() {
   late InMemoryMutualAidTaskStore tasks;
@@ -99,7 +109,7 @@ void main() {
     events.add({
       'type': 'packet',
       'packetType': BlePacketType.healthReport,
-      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x01, 0x00, 0x65, 0x53, 0xF1, 0x00],
+      'payload': _v4Payload(0xBB, 0x01),
     });
     await settle(tester);
 
@@ -115,7 +125,7 @@ void main() {
     events.add({
       'type': 'packet',
       'packetType': BlePacketType.healthReport,
-      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02, 0x00, 0x65, 0x53, 0xF1, 0x00],
+      'payload': _v4Payload(0xBB, 0x02),
     });
     await settle(tester);
 
@@ -134,7 +144,7 @@ void main() {
     events.add({
       'type': 'packet',
       'packetType': BlePacketType.healthReport,
-      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02, 0x00, 0x65, 0x53, 0xF1, 0x00],
+      'payload': _v4Payload(0xBB, 0x02),
     });
     await settle(tester);
 
@@ -142,7 +152,7 @@ void main() {
     events.add({
       'type': 'packet',
       'packetType': BlePacketType.healthReport,
-      'payload': [0x03, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x02, 0x00, 0x65, 0x53, 0xF1, 0x00],
+      'payload': _v4Payload(0xCC, 0x02),
     });
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await openMutualAidTab(tester);
