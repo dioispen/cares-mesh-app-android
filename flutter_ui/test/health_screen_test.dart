@@ -31,15 +31,25 @@ Future<void> animate(WidgetTester tester) async {
   await tester.pump(const Duration(milliseconds: 500));
 }
 
-/// 版本 4 無位置 Health Report payload（帶 keyId 0 的 369 bytes Admin Envelope）。
-List<int> _v4Payload(int handleByte, int statusByte) => [
-  0x04,
-  handleByte, handleByte, handleByte, handleByte, handleByte, handleByte,
-  statusByte,
-  0x00,
-  0x65, 0x53, 0xF1, 0x00,
-  ...List<int>.filled(HealthReportPayload.adminEnvelopeBytes, 0),
-];
+/// 版本 4 Health Report payload（帶 keyId 0 的 369 bytes Admin Envelope）。
+List<int> _v4Payload(
+  int handleByte,
+  int statusByte, {
+  bool sos = false,
+  (int, int)? location,
+  int secs = 0x6553F100,
+}) {
+  List<int> int32(int v) => [(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF];
+  return [
+    0x04,
+    handleByte, handleByte, handleByte, handleByte, handleByte, handleByte,
+    statusByte,
+    (sos ? 0x01 : 0x00) | (location != null ? 0x02 : 0x00),
+    if (location != null) ...[...int32(location.$1), ...int32(location.$2)],
+    ...int32(secs),
+    ...List<int>.filled(HealthReportPayload.adminEnvelopeBytes, 0),
+  ];
+}
 
 /// 互救任務分頁：Firestore 與 BLE 兩路任務怎麼出現在畫面上。送出與任務規則各自有 module 的測試。
 void main() {
@@ -126,6 +136,57 @@ void main() {
     expect(find.text('匿名回報 bbbb'), findsOneWidget);
     // 兩筆都看得出回報有多舊。
     expect(find.textContaining('天前'), findsNWidgets(2));
+  });
+
+  // #166 / MESH_GATEWAY.md 第 8.5 節：回填後的 health_reports 與同筆 BLE 回報在畫面上只列一筆，
+  // 並顯示帶入的 task/current 進度。
+  testWidgets('依契約格式回填的 health_reports 與對應的 BLE 回報在清單上合併成一筆，並顯示帶入的進度', (tester) async {
+    await openMutualAidTab(tester);
+
+    const uid = 'u1a2b3c4d5e6f7g8h9i0j1k2l3m4';
+    tasks.pushReports([
+      (
+        id: uid,
+        data: {
+          'id': '550e8400-e29b-41d4-a716-446655440000',
+          'reporterId': uid,
+          'name': '陳小明',
+          'area': '台北市大安區仁愛里',
+          'status': '重傷',
+          'sos': true,
+          'lat': 25.033,
+          'lng': 121.5654,
+          'reportTime': '2023-11-14T22:13:20Z',
+          'description': '大量出血、擦傷',
+          'survey': {
+            'mobility': '需要協助才能移動',
+            'location': '家中',
+            'companions': 3,
+            'housing': '輕微損壞，仍可居住',
+            'needs': ['飲用水', '醫療協助'],
+          },
+          'taskStatus': 'accepted',
+          'helperId': 'me',
+        },
+      ),
+    ]);
+    events.add({
+      'type': 'packet',
+      'packetType': BlePacketType.healthReport,
+      'payload': _v4Payload(0xBB, 0x02, sos: true, location: (250330000, 1215654000), secs: 1700000000),
+    });
+    await settle(tester);
+
+    // 合併後不再出現待救援的匿名 BLE 任務，而是歸在「進行中」。
+    expect(find.text('匿名回報 bbbb'), findsNothing);
+    expect(find.text('目前沒有待救援的求助'), findsOneWidget);
+
+    await tester.tap(find.text('進行中'));
+    await animate(tester);
+
+    expect(find.text('陳小明'), findsOneWidget);
+    expect(find.text('匿名回報 bbbb'), findsNothing);
+    expect(find.text('協助中'), findsOneWidget);
   });
 
   testWidgets('接下 BLE 任務後切到進行中，並寫入 mesh 任務進度', (tester) async {

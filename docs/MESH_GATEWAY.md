@@ -1,10 +1,10 @@
 # Mesh Gateway 規格
 
-> 狀態：已實作（#108–#113），待實機驗收（第 10 節）。實作與草案不同之處已併入本文。
-> 決策紀錄：[ADR-0008](adr/0008-broadcast-tier-carries-precise-location.md)（Broadcast Tier 帶精確座標，取代 geohash-6）、[ADR-0009](adr/0009-gateway-uploads-broadcast-tier-from-kotlin.md)（Gateway 由 Kotlin 寫 Firestore）、[ADR-0015](adr/0015-health-report-carries-admin-envelope.md)（Health Report 帶 Admin Envelope、`schemaVersion` 3 與上傳收據）。
-> 前提：ADR-0003（分層揭露）、ADR-0004（SOS 是 Health Report 上的標記，實作見 #105，須先合併）、ADR-0005（Detail／Sensitive Tier）、ADR-0006（驗簽 key 快取）。
-> 領域語彙見 [GLOSSARY.md](../GLOSSARY.md)；本文新增 **Gateway** 與 **Administrator**。
-> 規劃中的變更：[ADR-0015](adr/0015-health-report-carries-admin-envelope.md) 與 [ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md)（管理後台回填與本人不補送）後續還會改動第 8、9、10 節。本文描述的是目前已實作的行為，對應的 PR 合併時再改寫。
+> 狀態：已實作（#108–#113、#160–#163、#165–#166），待實機驗收（第 10 節）與管理後台實作回填。實作與草案不同之處已併入本文。
+> 決策紀錄：[ADR-0008](adr/0008-broadcast-tier-carries-precise-location.md)（Broadcast Tier 帶精確座標，取代 geohash-6）、[ADR-0009](adr/0009-gateway-uploads-broadcast-tier-from-kotlin.md)（Gateway 由 Kotlin 寫 Firestore）、[ADR-0015](adr/0015-health-report-carries-admin-envelope.md)（Health Report 帶 Admin Envelope、`schemaVersion` 3、上傳收據、mesh 任務進度與管理後台回填）。
+> 前提：ADR-0003（分層揭露）、ADR-0004（SOS 是 Health Report 上的標記）、ADR-0005（Detail／Sensitive Tier）、ADR-0006（驗簽 key 快取）、ADR-0007（狀況調查分層）、ADR-0010（互助任務合併）、ADR-0011（管理後台金鑰處理）、ADR-0012（成立中的回報重發）。
+> 領域語彙見 [GLOSSARY.md](../GLOSSARY.md)；本文用到 **Gateway**、**Administrator** 與 **Admin Envelope**。
+> 規劃中的變更：[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 7.3、7.4 節（Gateway 已代傳時，Reporter 連回網路不補送）須等管理後台依第 8 節完成回填上線後才合併。其餘回填規則與介面契約已併入本文。
 
 ## 1. 目標與範圍
 
@@ -41,8 +41,13 @@ Gateway G（已登入、gateway 開啟）
 Reporter（曾經有網路、已登入）
   └─ App 啟動 ──► set reporter_handles/{uid}/installations/{reporterHandle}
 
+Rescuer（只在 mesh 上看到 A，已登入）
+  └─ 接下／放棄／完成任務 ──► set mesh_reports/{reporterHandle}/task/current
+
 管理後台（Administrator）
-  └─ 讀 mesh_reports、reporter_handles、health_reports，統計與去重
+  └─ 監聽 mesh_reports（schemaVersion 3）→ 解開 Admin Envelope → 核對 reporter_handles 與驗簽
+       → transaction：回填 health_reports/{uid}（帶入 task/current）與 health_report_sensitive/{uid}
+       → set mesh_backfills/{reporterHandle}；統計與去重
 ```
 
 ## 3. 線路格式（ADR-0008、ADR-0015）
@@ -63,7 +68,7 @@ Gateway 最初上線時，Broadcast Tier 帶的是 geohash-6（payload 版本 2�
 ## 4. 名詞
 
 - **Gateway**：已登入、有網路且開啟代傳的裝置，把經 mesh 收到的別人的 Health Report（Broadcast Tier）寫進 Firestore。與 Relay 不同：Relay 把封包送往 mesh，Gateway 把它送往後端。這是 Gateway 送出 mesh 的方向，也是本文唯一談的方向；Gateway 另外會把 Admin Notice 從 Firestore 注入 mesh，見 [ADMIN_NOTICE_V1.md](ADMIN_NOTICE_V1.md)，那個方向不受代傳開關控制。
-- **Administrator**：`admins/{uid}` 文件存在的帳號，只能由 Firebase console 或 Admin SDK 授予。讀得到 `mesh_reports` 與 `reporter_handles`。與 Verified Rescuer 是兩個獨立的角色。
+- **Administrator**：`admins/{uid}` 文件存在的帳號，只能由 Firebase console 或 Admin SDK 授予。讀得到 `mesh_reports`、`reporter_handles`、`task/current` 與 `mesh_backfills`，可解開 Admin Envelope 並於回填時寫入 `health_reports` 與 `health_report_sensitive`（但規則仍不開放讀取 `health_report_sensitive`）。與 Verified Rescuer 是兩個獨立的角色。
 
 ## 5. Firestore 資料模型
 
@@ -91,7 +96,7 @@ Gateway 最初上線時，Broadcast Tier 帶的是 geohash-6（payload 版本 2�
 | `announcement` | bytes 或 null | 發送者經過驗證的已簽章 ANNOUNCE；取不到時為 null |
 | `adminEnvelope` | bytes | payload 尾端的 369 bytes，原樣，Gateway 不解密（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 4、9.1 節） |
 
-- `rawPacket` 與 `announcement` 是日後驗簽的材料（ADR-0009），現在沒有人驗。`rawPacket` 必須是**收到時的編碼**，而不是 `MessageHandler` 剝掉 content tag 之後的版本。重新編碼時要保留收到時的壓縮狀態（見 `BinaryProtocol` 對 preimage 的說明）。
+- `rawPacket` 是管理後台回填時的驗簽材料（ADR-0009、ADR-0015，詳見[第 8 節](#8-給管理後台的介面契約)）；`announcement` 留作日後查驗發送者 ANNOUNCE 的稽核材料。`rawPacket` 必須是**收到時的編碼**，而不是 `MessageHandler` 剝掉 content tag 之後的版本。重新編碼時要保留收到時的壓縮狀態（見 `BinaryProtocol` 對 preimage 的說明）。
 - `announcement` 取自 `HealthReportSigningKeyCache.announcementFor`：每份通過驗證的 ANNOUNCE 都會記進這份快取，保留 2 小時（ADR-0006），與 gateway 的暫存期限相同。Gateway 在**收到回報的當下**取這份 ANNOUNCE，連同回報一起暫存。
 - 13 個欄位每次都要寫：`lat`、`lng` 與 `announcement` 沒有值時寫 null，不能省略（規則以 `hasAll` 檢查）。
 - 一份文件約 1.1 KB（`rawPacket` 補齊後是 512 bytes，仍在 1 KB 上限內）。
@@ -120,6 +125,29 @@ Gateway 寫入 `mesh_reports/{handle}` 時在同一個 batch 留下的收據，�
 | `reporterHandle` | string | 與文件 ID 相同 |
 | `reportTime` | timestamp | 與同一個 batch 寫入的 `mesh_reports/{handle}.reportTime` 相同 |
 
+### 5.5 `mesh_reports/{reporterHandle}/task/current`
+
+Rescuer 接下、完成或放棄只在 mesh 上看到的 Mutual-aid Task 時寫入的進度，讓 Administrator 知道已有人前往並在回填 `health_reports` 時一併帶入（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 11 節）。只有 Administrator 讀得到。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| `taskStatus` | string | `waiting`／`accepted`／`done` |
+| `helperId` | string 或 null | 接下任務的 Rescuer uid；放棄時為 null |
+| `reportTime` | timestamp | 這份進度對應的 Health Report 回報時間 |
+| `updatedAt` | timestamp | 伺服器時間 |
+
+### 5.6 `mesh_backfills/{reporterHandle}`
+
+管理後台處理過哪些 `mesh_reports` 以及結果，避免重複處理並留存稽核紀錄（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 9.4 節）。只有 Administrator 能讀寫與刪除。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| `reportTime` | timestamp | 處理的是哪一份回報 |
+| `outcome` | string | `backfilled`／`backend_newer`／`no_key`／`no_account`／`unregistered`／`bad_signature`／`bad_envelope` |
+| `uid` | string 或 null | 解出的 Reporter uid；未解出或無帳號時為 null |
+| `processedAt` | timestamp | 伺服器時間（`request.time`） |
+| `processedBy` | string | 處理的 Administrator uid（`request.auth.uid`） |
+
 ## 6. Firestore 規則
 
 以下是規則要達成的條件，實作時寫進 `firestore.rules`，並在 `firestore-tests/rules.test.mjs` 補上對應測試。
@@ -140,6 +168,12 @@ match /mesh_reports/{handle} {
   allow create: if validMeshReport(handle);
   allow update: if validMeshReport(handle)
                 && request.resource.data.reportTime > resource.data.reportTime;
+
+  match /task/{docId} {
+    allow read, delete: if isAdmin();
+    allow create: if validMeshTask() && newStatus() == 'accepted' && newHelper() == request.auth.uid;
+    allow update: if validMeshTask() && /* 同 reportTime 狀態機，或較新 reportTime 接下 */;
+  }
 }
 
 match /mesh_report_receipts/{handle} {
@@ -155,6 +189,16 @@ match /mesh_report_receipts/{handle} {
                    == getAfter(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime;
   allow delete: if isAdmin();
 }
+
+match /mesh_backfills/{handle} {
+  allow read, delete: if isAdmin();
+  allow create, update: if isAdmin() && validMeshBackfill(handle);
+}
+
+// health_reports/{docId} 與 health_report_sensitive/{uid} 另開放 Administrator 回填寫入：
+//   - 條件：reporterId == 文件 ID，欄位、survey／surveySensitive 與整份文件的 UTF-8 長度上限
+//     檢查同本人建立；
+//   - Administrator 仍然不能讀 health_report_sensitive，也不能刪這兩份文件。
 
 match /reporter_handles/{uid}/installations/{handle} {
   allow read: if isAdmin() || isOwner(uid);
@@ -189,6 +233,16 @@ match /{path=**}/installations/{handle} {
 - 讀：Administrator，或已於 `reporter_handles/{自己的 uid}/installations/{handle}` 登記該 Handle 的本人。
 - 寫（create／update）：任何登入帳號，鍵恰好是 `reporterHandle` 與 `reportTime`（不含 `gatewayUid`），`handle` 符合 `^[0-9a-f]{12}$` 且等於 `reporterHandle`，且 `reportTime` 等於同一個 batch 寫入後的 `mesh_reports/{handle}.reportTime`（以 `getAfter` 檢查）。因為 `mesh_reports` 只能往新的方向更新，收據也就只會往前走。
 - 刪：只有 Administrator。
+
+`mesh_backfills/{handle}`：
+
+- 讀、寫（create／update）、刪：只有 Administrator。
+- `validMeshBackfill(handle)`：`handle` 符合 `^[0-9a-f]{12}$`；鍵恰好是 5.6 列出的 5 個；`reportTime` 是 timestamp；`outcome` 屬於 7 個合法值之一；`uid` 為 string 或 null；`processedAt == request.time`；`processedBy == request.auth.uid`。
+
+`health_reports/{docId}` 與 `health_report_sensitive/{uid}` 的 Administrator 回填權限：
+
+- `allow create, update`：需為 Administrator、`request.resource.data.reporterId == 文件 ID`，且通過與本人建立相同的欄位白名單、`sos` 布林（`health_reports`）、`survey`／`surveySensitive` 鍵白名單，以及**整份文件**的 UTF-8 位元組上限檢查（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 6、9.5 節）。
+- 不開放 Administrator 讀取 `health_report_sensitive`（回填用不到，相同內容已在 Admin Envelope 內），也不開放刪除這兩份文件。
 
 `validInstallation(handle)`：鍵恰好是 5.3 列出的那些（`hasAll` 與 `hasOnly`）；`handle` 符合 `^[0-9a-f]{12}$` 且等於 `reporterHandle`；`signingPublicKey` 與 `noticePublicKey` 都是 32 bytes；`registeredAt == request.time`。
 
@@ -268,39 +322,214 @@ match /{path=**}/installations/{handle} {
 
 ## 8. 給管理後台的介面契約
 
-這一節給負責管理後台的組別，可以單獨閱讀。
+這一節給負責管理後台的組別，**可以單獨閱讀**。完整背景與設計決策見 [ADR-0015](adr/0015-health-report-carries-admin-envelope.md) 與 [ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md)；領域語彙見 [GLOSSARY.md](../GLOSSARY.md)。
 
-**登入**：使用 Administrator 帳號。由專案管理者在 Firebase console 建立 `admins/{你的 uid}` 文件（內容不限）。一般帳號、Verified Rescuer 都讀不到以下資料。
+### 8.1 身分與權限
 
-**`mesh_reports`**：經由 mesh 代傳上來的回報，每個 Reporter Handle 一份，欄位見 [5.2](#52-mesh_reportsreporterhandle)。
+- **登入**：使用 Administrator 帳號。由專案管理者在 Firebase console（或 Admin SDK）建立 `admins/{你的 uid}` 文件（內容不限）。一般帳號與 Verified Rescuer 都讀不到下列 Gateway 資料。
+- **讀寫範圍**：
+  - 可讀、可刪：`mesh_reports/{handle}`、`mesh_reports/{handle}/task/current`、`mesh_report_receipts/{handle}`、`reporter_handles/{uid}/installations/{handle}`（含 collection group `installations`）。
+  - 可讀、可寫、可刪：`mesh_backfills/{handle}`。
+  - 可讀：`health_reports/{uid}`（所有登入帳號皆可讀）。
+  - **回填寫入**：可 create／update `health_reports/{uid}` 與 `health_report_sensitive/{uid}`，條件是 `reporterId == 文件 ID`、鍵名符合白名單、文字欄位不超過 UTF-8 位元組上限（見 8.3）。**規則仍不開放 Administrator 讀取 `health_report_sensitive`**——回填用不到，Administrator 要看的 Detail Tier 與 Sensitive Tier 內容都在 `adminEnvelope` 裡（ADR-0005、ADR-0015）。Administrator 也不能刪除這兩份文件。
 
-- 這些 Reporter **在上傳當時沒有自己連上網路**，所以沒有姓名、電話。
-- `lat`／`lng` 是 Reporter 的精確座標，與 `health_reports` 的 `lat`／`lng` 同一種形式，可以直接派人前往（ADR-0008）。null 代表 Reporter 沒有提供位置。
-- 「需要協助」的判斷與 App 的互助任務一致：`sos == true`，或 `status` 為 `輕傷`、`重傷`。`sos == true` 的優先。
-- `reportTime` 來自 Reporter 手機的時鐘，可能不準；`uploadedAt` 是伺服器時間。判斷「回報還有效」的時間窗由後台決定，建議同時參考兩者。
-- 同一份文件被更新時，代表同一個 Reporter 發了新回報。SOS 撤回或改報「安全」也是一次更新（`sos` 變 false）。
-- `gatewayUid`、`senderPeerId`、`rawPacket`、`announcement` 是稽核與日後驗簽用的，統計時可以忽略。
+### 8.2 讀取 `mesh_reports`
 
-**與 `health_reports` 去重**：同一個人可能同時在 `health_reports/{uid}`（本人上傳，Detail Tier）與 `mesh_reports/{handle}`（他人代傳）出現。
+經由 mesh 代傳上來的 Health Report，每個 Reporter Handle 一份文件（文件 ID 為小寫 12 碼十六進位），欄位見 [5.2](#52-mesh_reportsreporterhandle)：
 
-1. 以 collection group 查詢 `installations` 中 `reporterHandle == handle` 的文件，路徑上層就是 uid。這需要在 console 為 `installations.reporterHandle` 建立 collection group 範圍的單一欄位索引。
-2. 若有多個 uid 宣稱同一個 Handle，以 `registeredAt` 最新的為準；若其中一份的 `signingPublicKey` 與 `mesh_reports` 原始封包的簽章 key 不符，那一份是冒領（見第 9 節）。
-3. 找到 uid 後，兩份回報取時間較新的那一份。`health_reports.reportTime` 是 ISO-8601 字串，`mesh_reports.reportTime` 是 timestamp，比較前先轉換。
-   - 兩邊的 `lat`／`lng`（四捨五入到 1e-7 度）、`reportTime`（比到秒）、`status` 與 `sos` 都相同時，是同一份 Health Report，App 的互助任務也這樣合併（ADR-0010）。
-4. 找不到 uid 的 Handle，代表 Reporter 從未在有網路時登入過，只能當作一個匿名的人計算。
+- **`schemaVersion`**：目前為 `3`（帶 369 bytes 的 `adminEnvelope`）。舊版 `schemaVersion` 2 沒有 `adminEnvelope`，無法回填，只用於統計與去重。
+- **`lat`／`lng`**：Reporter 的精確座標（1e-7 度精度），與 `health_reports` 的 `lat`／`lng` 同一種形式，可直接派人前往（ADR-0008）。`null` 代表 Reporter 未提供位置。
+- **需要協助的判斷**：與 App 的 Mutual-aid Task 一致——`sos == true`，或 `status` 為 `輕傷`、`重傷`；`sos == true` 的排最前。
+- **時間**：`reportTime` 來自 Reporter 手機的時鐘（精度到秒），可能不準；`uploadedAt` 是伺服器時間。判斷「回報還有效」的時間窗由後台決定，建議同時參考兩者。
+- **更新**：同一份文件被更新時，代表同一個 Reporter 發了較新的回報。SOS 撤回或改報「安全」也是一次更新（`sos` 變 `false`）。
+- **`gatewayUid`、`senderPeerId`、`rawPacket`、`announcement`**：`rawPacket` 用於回填驗簽（8.5 步驟 4）；其餘供稽核與異常追查，統計時可忽略。
 
-**信任程度**：這些資料**沒有經過伺服器驗證**。任何登入帳號都能直接寫 `mesh_reports`，包括偽造 SOS，或用真實 Handle 寫一份「安全」蓋掉真的 SOS。異常時可以用 `gatewayUid` 追查寫入者。
+### 8.3 私鑰保管與 Admin Envelope 解密
 
-**刪除**：App 不會刪除任何 `mesh_reports`。災害結束後由 Administrator 清空，規則只允許 Administrator 刪除。
+**私鑰的保管與載入**（比照 Admin Notice，見 [ADMIN_NOTICE_V1.md](ADMIN_NOTICE_V1.md)「金鑰」與 [工具手冊](../tools/admin-envelope/README.md)）：
 
-**計數的限制**：一個 Handle 代表一次 App 安裝，不是一個人。共用手機的人會算成一人，沒有手機的人不會出現，重裝 App 的人會算成兩人。座標是精確位置，可以直接對應到村里與收容所。
+- 管理端另有一組 **X25519** 解密金鑰，與 Admin Notice 的 Ed25519 簽章金鑰分開。
+- 私鑰由 `tools/admin-envelope/admin_envelope_tool.py keygen --key-id <id>` 產生；私鑰檔內容是**一行 64 個小寫十六進位字元**（32 bytes 原始 X25519 私鑰）。
+- 私鑰檔由操作者本機保管。每次開啟管理後台時由操作者選檔載入，**只放在該瀏覽器分頁的記憶體裡**，關閉分頁即消失；後台**不得**將私鑰寫進 `localStorage`、`IndexedDB`、Firestore 或任何雲端儲存。
+- 換金鑰過渡期需支援同時載入多把私鑰（依 `keyId` 索引，例如 `0x01`、`0x02`），舊私鑰保留到用它加密的 `mesh_reports` 清空為止。
+- 加解密請以純 Dart 實作（例如 `package:cryptography`），不要依賴瀏覽器 WebCrypto 對 X25519 的支援程度。
+
+**參考實作與跨語言測試向量**：
+
+- 參考實作（Python）：[`tools/admin-envelope/envelope_format.py`](../tools/admin-envelope/envelope_format.py)
+- 跨語言測試向量：[`tools/admin-envelope/test_vectors.json`](../tools/admin-envelope/test_vectors.json)
+  - 內含測試金鑰 `keys`（`0x01`、`0x02`）、完整選項代碼表 `options`、8 組正向向量 `vectors`（附每一步中間值 `sharedHex`、`keyHex`、`nonceHex`、`aadHex`、`plaintextHex`、`envelopeHex`，涵蓋完整調查、無調查 SOS、未登入、全空、上限邊界、UTF-8 多位元組截斷、超長 uid、換 `keyId`），以及 8 組反向向量 `negativeVectors`（`no_key`、密文／tag／公鑰竄改、換 Handle、未知 `keyId`、長度錯誤、未知 `formatVersion`，皆附 `expectedOutcome`）。
+  - 實作管理後台解密器時，應直接以這份 JSON 跑單元測試驗證完全一致。
+
+**Admin Envelope 線路格式（固定 369 bytes）**：
+
+| offset | 長度 | 欄位 | 說明 |
+|---|---|---|---|
+| 0 | 1 | `keyId` | `0x00` 表示無金鑰／實驗填充，不解密；`0x01..0xFF` 對應管理端金鑰 |
+| 1 | 32 | `ephemeralPublicKey` | 一次性 X25519 公鑰 |
+| 33 | 320 | `ciphertext` | AES-256-GCM 密文（明文固定 320 bytes） |
+| 353 | 16 | `tag` | AES-256-GCM 驗證標籤 |
+
+**解密步驟**（`reporterHandleBytes` 為 `mesh_reports` 文件 ID 解回的 6 bytes）：
+
+```text
+adminPrivate  = 私鑰對照表[keyId]
+adminPublic   = X25519 公鑰(adminPrivate)                        # 32 bytes
+shared        = X25519(adminPrivate, ephemeralPublicKey)         # 全為 0 或錯誤時視為無效
+okm           = HKDF-SHA256(ikm    = shared,
+                            salt   = reporterHandleBytes,        # 6 bytes
+                            info   = "CARES-ADMIN-ENVELOPE-v1" || keyId || ephemeralPublicKey || adminPublic,
+                            length = 44)
+key           = okm[0:32]
+nonce         = okm[32:44]
+aad           = "CARES-ADMIN-ENVELOPE-v1" || keyId || reporterHandleBytes
+plaintext     = AES-256-GCM-Decrypt(key, nonce, ciphertext ‖ tag, aad)
+```
+
+**明文格式（固定 320 bytes，多位元組整數皆採 big-endian）**：
+
+| 欄位 | bytes | 說明與 UTF-8 上限 |
+|---|---|---|
+| `formatVersion` | 1 | 必須為 `1`；其他值拒收 |
+| `presence` | 1 | bit0：有帳號（`uid` 非空）；bit1：有狀況調查；bit2：有欄位因超長被截斷；bit3–7 必須為 0 |
+| `uid` | 1 + ≤ 36 | 1B 長度 + ASCII Firebase uid；須與 `presence` bit0 一致 |
+| `name` | 1 + ≤ 18 | 1B 長度 + UTF-8 姓名（上限 18B） |
+| `area` | 1 + ≤ 30 | 1B 長度 + UTF-8 居住區域（上限 30B） |
+| `injuries` | 2 | uint16 位元圖：bit 0–7 = `minorInjuryOptions`、bit 8–14 = `severeInjuryOptions`、bit 15 必須為 0 |
+| `mobility` | 1 | 0 = 未填；1 起依 `mobilityOptions` |
+| `location` | 1 | 0 = 未填；1 起依 `locationOptions` |
+| `companions` | 1 | uint8（0–255），同住或同行人數 |
+| `housing` | 1 | 0 = 未填；1 起依 `housingOptions` |
+| `needs` | 2 | uint16 位元圖：bit *i* = `needOptions[i]`；高位未定義位元須為 0 |
+| `vulnerable` | 1 | uint8 位元圖：bit *i* = `vulnerableOptions[i]`；高位未定義位元須為 0 |
+| `selfVulnerable` | 1 | uint8 位元圖：bit *i* = `selfVulnerableOptions[i]`；高位未定義位元須為 0 |
+| `phone` | 1 + ≤ 16 | 1B 長度 + UTF-8 電話（上限 16B） |
+| `bloodType` | 1 | 0 = 未填；1 起依 `bloodTypes`（`A 型`、`B 型`、`O 型`、`AB 型`、`不清楚`） |
+| `medicalInfo` | 1 + ≤ 60 | 1B 長度 + UTF-8 病史（上限 60B） |
+| `emergencyContactName` | 1 + ≤ 18 | 1B 長度 + UTF-8 緊急聯絡人姓名（上限 18B） |
+| `emergencyContactPhone` | 1 + ≤ 16 | 1B 長度 + UTF-8 緊急聯絡人電話（上限 16B） |
+| `emergencyContactRelation` | 1 + ≤ 12 | 1B 長度 + UTF-8 與緊急聯絡人關係（上限 12B） |
+| `notes` | 1 + ≤ 75 | 1B 長度 + UTF-8 狀況調查補充說明（上限 75B） |
+| 尾端補 0 | 剩餘 bytes | 補齊至 320 bytes |
+
+各選項清單的精確順序見 [`tools/admin-envelope/test_vectors.json`](../tools/admin-envelope/test_vectors.json) 的 `options`（與 App 的 `HealthSurvey`、`ProfileValidation.bloodTypes` 及 `envelope_format.py` 一致）。**順序是線路格式的一部分**，不得依字面排序或重新編號。`presence` bit1 為 0 時代表這份回報沒有狀況調查（例如純 SOS），調查欄位視為 `null`。
+
+### 8.4 `rawPacket` 簽章驗證方式（`BinaryProtocol`）
+
+回填前必須用 `reporter_handles/{uid}/installations/{handle}.signingPublicKey`（32 bytes Ed25519 公鑰）驗證 `mesh_reports.rawPacket` 的簽章，確認封包確實出自該帳號登記的裝置（`BitchatPacket.toBinaryDataForSigning()`，對應 `BinaryProtocol.kt` 與 `MessagePadding.kt`）：
+
+1. **移除 PKCS#7 padding**：檢查 `rawPacket` 最後 1 byte 的值 `pad`；若 `1 <= pad <= rawPacket.length` 且最後 `pad` 個 bytes 皆等於 `pad`，移除尾端 `pad` bytes 得到未補齊的封包 `frame`（若不符或未補齊則直接使用原位元組）。
+2. **解析標頭**（big-endian）：
+   - `version`（offset 0，1B：1 或 2）、`type`（offset 1，1B：必須為 `0x30` `HEALTH_REPORT`）、`ttl`（offset 2，1B）、`timestamp`（offset 3..10，8B）、`flags`（offset 11，1B）、`payloadLength`（v1 為 offset 12..13 共 2B；v2 為 offset 12..15 共 4B）。
+   - `flags` 位元：`0x01` `HAS_RECIPIENT`、`0x02` `HAS_SIGNATURE`（必須為 1）、`0x04` `IS_COMPRESSED`、`0x08` `HAS_ROUTE`（僅 v2+）、`0x10` `HAS_SEVERITY`。
+   - 依序確認長度：標頭（14B 或 16B）+ `senderID`（8B）+ 選用 `recipientID`（8B）+ 選用 `route`（1B 數量 + N×8B）+ 選用 `severity`（1B）+ `payload`（`payloadLength` bytes）+ `signature`（64B）= `frame.length`。
+   - 取出尾端 64 bytes 為 `signature`。
+3. **重組簽章 preimage**：
+   - 取 `unsigned = frame[0 .. frame.length - 64]`（去掉簽章）。
+   - 將 `unsigned[2]`（`ttl`）改為 `0x00`。
+   - 將 `unsigned[11]`（`flags`）的 `HAS_SIGNATURE` 位元清除（`flags & ~0x02`）。
+   - **原樣保留 `IS_COMPRESSED` 旗標與線上的 payload 位元組**（不要重新壓縮）。
+   - 依 `MessagePadding` 補齊：計算 `optimalBlockSize(n)` = `[256, 512, 1024, 2048]` 中第一個 `>= n + 16` 的區塊大小（若都小於 `n + 16` 則不補齊，取 `n`）；若 `pad = optimalSize - n` 介於 `1..255`，在尾端補 `pad` 個值為 `pad` 的 byte，得到 `preimage`。（例如有位置的 HEALTH_REPORT：標頭版本 1 的 14 bytes、senderID 8 bytes、content tag 1 byte 加上版本 4 的 payload 390 bytes，未簽章長度為 413 bytes，`413 + 16 = 429 <= 512`，補 99 個 `0x63` 至 512 bytes。現行 App 送出的 Health Report 不帶 `severity`；若封包帶了 `HAS_SEVERITY`，長度多 1 byte，就是 414 bytes、補 98 個 `0x62`。一律依實際長度計算，不要寫死。）
+4. **驗簽與一致性核對**：
+   - 驗證 `Ed25519.verify(signingPublicKey, preimage, signature)`。
+   - 取出封包內解壓縮後的 payload（若 `IS_COMPRESSED` 為 1，先跳過前 2B／v2 為 4B 的原始長度再以 raw DEFLATE 解壓），確認第 1 個 byte 是 content tag `0x01`、其後是版本 `0x04` 的 Health Report payload，且解出的 `reporterHandle`、`status`、`sos`、`lat`、`lng`、`reportTime` 與尾端 369 bytes `adminEnvelope` 與 `mesh_reports` 文件完全一致（防止惡意 Gateway 拿別人的合法 `rawPacket` 混搭竄改後的文件欄位）。任一步失敗即視為 `bad_signature`。
+
+### 8.5 回填流程
+
+Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `schemaVersion == 3` 的文件。對每一份文件**依序執行以下 6 步**（步驟 2–4 任一步失敗都只寫步驟 6 的 `mesh_backfills`，不寫 `health_reports`／`health_report_sensitive`）：
+
+1. **已處理過就跳過**：讀 `mesh_backfills/{handle}`。若存在且其 `reportTime >= mesh_reports.reportTime`，直接跳過。
+2. **解密 Admin Envelope**：
+   - `adminEnvelope[0] == 0x00` → 記 `outcome: 'no_key'`、`uid: null`（跳至步驟 6）。
+   - 找不到對應 `keyId` 的私鑰、長度非 369、X25519／GCM 驗證失敗，或明文解析失敗（`formatVersion != 1`、未定義位元、非法選項代碼或 UTF-8）→ 記 `outcome: 'bad_envelope'`、`uid: null`（跳至步驟 6）。
+   - 解密成功但 `uid` 為空（`presence` bit0 == 0）→ 記 `outcome: 'no_account'`、`uid: null`（跳至步驟 6）。
+3. **核對 Handle 登記**：讀 `reporter_handles/{uid}/installations/{handle}`。文件不存在 → 記 `outcome: 'unregistered'`、`uid`（跳至步驟 6）。
+   - 步驟 3 與步驟 4 缺一不可：Reporter 可以在自己的 Admin Envelope 裡填任何人的 `uid`，只有那個 `uid` 自己曾登記這個 Handle、且由同一把 `signingPublicKey` 簽章的封包，才能寫進他的文件。
+4. **驗證 `rawPacket` 簽章**：依 8.4 以該登記文件的 `signingPublicKey` 驗簽並核對 payload 一致性。不通過 → 記 `outcome: 'bad_signature'`、`uid`（跳至步驟 6）。
+5. **以 Firestore transaction 回填**：
+   - 先在 transaction 內讀 `health_reports/{uid}` 與 `mesh_reports/{handle}/task/current`（Firestore 規定所有 read 必須在 write 之前）。
+   - **比較時間**：若 `health_reports/{uid}` 已存在，將其 `reportTime` 字串解析為時間點；若 `health_reports.reportTime >= mesh_reports.reportTime`（含同一秒但後端有毫秒尾數的情況，代表本人已直接上傳），**不寫入** `health_reports` 與 `health_report_sensitive`，記 `outcome: 'backend_newer'`、`uid`（跳至步驟 6）。
+   - **決定任務進度（`taskStatus`、`helperId`）**：依 App 的 `reportResetsTask` 規則（`flutter_ui/lib/services/sos.dart`）判斷是否重置任務：
+     ```text
+     existingStatus      = existing?.status
+     existingDescription = existing?.description
+     existingTaskStatus  = existing?.taskStatus ?? 'waiting'
+     reset = (existing == null)
+          || (existingStatus != status)
+          || (existingDescription != description)
+          || (sos && existingTaskStatus == 'done')
+     ```
+     - 若 `reset == true`：若 `mesh_reports/{handle}/task/current` 存在且其 `reportTime` 與這份 `mesh_reports.reportTime` 相同（比到秒），帶入它的 `taskStatus` 與 `helperId`；否則設為 `taskStatus: 'waiting'`、`helperId: null`。
+     - 若 `reset == false`：保留 `existing.taskStatus`（缺席時 `'waiting'`）與 `existing.helperId`（缺席時 `null`）。
+   - **整份覆寫 `health_reports/{uid}`**（不要 merge，規則檢查整份文件）：
+     | 欄位 | 值與格式 |
+     |---|---|
+     | `id` | 新產生的 UUID v4 字串 |
+     | `reporterId` | `uid`（必須與文件 ID 相同） |
+     | `name` | 解出的 `name`（UTF-8 ≤ 18B） |
+     | `area` | 解出的 `area`（空字串寫 `null`；UTF-8 ≤ 30B） |
+     | `status` | 經步驟 4 驗證的 `status`（`安全`／`輕傷`／`重傷`／`未宣告`） |
+     | `sos` | 經步驟 4 驗證的 `sos`（`bool`） |
+     | `lat`、`lng` | 經步驟 4 驗證的精確座標（`number` 或 `null`，1e-7 度精度） |
+     | `reportTime` | **精度到秒的 ISO-8601 UTC 字串**，例：`2026-11-23T08:00:00Z`（App 依此與 BLE 回報在 ADR-0010 合併成一筆） |
+     | `description` | 勾選的傷勢依表單順序（**`severeInjuryOptions` bit 8–14 在前、`minorInjuryOptions` bit 0–7 在後**，各自依代碼表順序）以 `「、」`（U+3001）連接；無狀況調查或未勾選傷勢時為 `null`。（注意：`envelope_format.py` 的 `decode_plaintext` 先列輕傷再列重傷，組 `description` 時須把重傷排前面。） |
+     | `survey` | 有狀況調查（`presence` bit1 == 1）時為 `{ mobility, location, companions, housing, needs }`（5 個 Detail Tier 鍵）；無狀況調查時為 `null` |
+     | `taskStatus` | 依上述規則決定（`'waiting'`／`'accepted'`／`'done'`） |
+     | `helperId` | 依上述規則決定（`string` 或 `null`） |
+   - **同一 transaction 整份覆寫 `health_report_sensitive/{uid}`**（不要 merge；規則不允許 Administrator 讀這份文件，直接寫即可）：
+     | 欄位 | 值與格式 |
+     |---|---|
+     | `reporterId` | `uid`（必須與文件 ID 相同） |
+     | `phone` | 解出的 `phone`（空字串寫 `null`；UTF-8 ≤ 16B） |
+     | `bloodType` | 解出的血型選項文字（`A 型`、`B 型`、`O 型`、`AB 型`、`不清楚`）或 `null` |
+     | `medicalInfo` | 解出的 `medicalInfo`（空字串寫 `null`；UTF-8 ≤ 60B） |
+     | `emergencyContactName` | 解出的 `emergencyContactName`（空字串寫 `null`；UTF-8 ≤ 18B） |
+     | `emergencyContactPhone` | 解出的 `emergencyContactPhone`（空字串寫 `null`；UTF-8 ≤ 16B） |
+     | `emergencyContactRelation` | 解出的 `emergencyContactRelation`（空字串寫 `null`；UTF-8 ≤ 12B） |
+     | `surveySensitive` | 有狀況調查（`presence` bit1 == 1）時為 `{ vulnerable, selfVulnerable, notes }`（`notes` 空白寫 `null`、UTF-8 ≤ 75B）；無狀況調查時為 `null` |
+6. **寫入 `mesh_backfills/{handle}`**（步驟 5 成功時可放進同一個 transaction，其餘結果直接 `set`）：
+   - 固定 5 個欄位：`reportTime`（`mesh_reports.reportTime` 的 Timestamp）、`outcome`、`uid`（`string` 或 `null`）、`processedAt`（`FieldValue.serverTimestamp()`）、`processedBy`（目前 Administrator 的 `uid`）。
+
+**`mesh_backfills.outcome` 的各種值**：
+
+| `outcome` | 意義 | `uid` |
+|---|---|---|
+| `backfilled` | 驗證通過並已寫回 `health_reports` 與 `health_report_sensitive` | 解出的 uid |
+| `backend_newer` | 驗證通過，但後端既有 `health_reports/{uid}` 的 `reportTime` 較新或相同，未覆寫 | 解出的 uid |
+| `no_key` | `adminEnvelope` 的 `keyId` 為 `0x00`（開發版或實驗發送器），未解密 | `null` |
+| `no_account` | 解密成功，但 Reporter 未登入或 uid 超過 36 bytes（`presence` bit0 == 0） | `null` |
+| `unregistered` | 解密成功且有 uid，但 `reporter_handles/{uid}/installations/{handle}` 不存在 | 解出的 uid |
+| `bad_signature` | `rawPacket` 簽章不符登記的 `signingPublicKey`、格式非法或 payload 與文件不符 | 解出的 uid |
+| `bad_envelope` | `adminEnvelope` 長度錯誤、找不到對應 `keyId` 私鑰、GCM 驗證失敗或明文格式不合法 | `null` |
+
+### 8.6 與 `health_reports` 去重
+
+同一個人可能同時出現在 `health_reports/{uid}` 與 `mesh_reports/{handle}`：
+
+- **`schemaVersion` 3（有 Admin Envelope）**：**改以解出的 `uid` 為準**。已回填（`backfilled` 或 `backend_newer`）的回報直接以 `health_reports/{uid}` 為單一來源；未回填（如 `unregistered`）時仍以 `uid` 與 `health_reports` 對應，取時間較新的一份。
+- **`schemaVersion` 2 舊文件（或 `no_key`／`no_account`／`bad_envelope` 等未解出 `uid` 的文件）**：沿用 `installations` collection group 查詢（`where reporterHandle == handle`，需於 console 建立 `installations.reporterHandle` 的 collection group 單一欄位索引），從路徑上層取出 `uid`。多個 `uid` 宣稱同一個 Handle 時以 `registeredAt` 最新且 `signingPublicKey` 與 `rawPacket` 相符者為準；都找不到時當作匿名回報計算。
+- 比較兩份回報時間時，`health_reports.reportTime` 是 ISO-8601 字串、`mesh_reports.reportTime` 是 Timestamp，先轉成 UTC 時間點再比。兩邊的 `lat`／`lng`（四捨五入到 1e-7 度）、`reportTime`（比到秒）、`status` 與 `sos` 都相同時，是同一份 Health Report，App 的 Mutual-aid Task 也這樣合併（ADR-0010）。
+
+### 8.7 信任程度、刪除與計數限制
+
+- **信任程度**：`mesh_reports` 本身仍**未經伺服器驗簽**，任何登入帳號都能寫入假資料或用「安全」蓋掉真的 SOS，異常時可用 `gatewayUid` 追查寫入者。回填流程透過步驟 3–4 的登記核對與 Ed25519 驗簽，確保未簽章或冒充他人 `uid` 的資料寫不進 `health_reports` 與 `health_report_sensitive`。
+- **刪除**：App 不會刪除任何 `mesh_reports`、`task/current`、`mesh_report_receipts` 或 `mesh_backfills`。災害結束後由 Administrator 一併清空（規則只允許 Administrator 刪除）。
+- **計數限制**：一個 Handle 代表一次 App 安裝，不是一個人。共用手機的人會算成一人，沒有手機的人不會出現，重裝 App 的人會算成兩人。座標是精確位置，可直接對應到村里與收容所。沒有 Administrator 開著後台時不會回填，網路上的 Rescuer 要等到有人處理（ADR-0015）。
 
 ## 9. 已知限制
 
 | 限制 | 影響 | 日後處理方式 |
 |---|---|---|
-| 伺服器端不驗簽 | 偽造回報、用「安全」蓋掉真的 SOS | 用 `rawPacket`、`announcement` 在後台或 Functions 驗簽 |
-| Handle 冒領 | 攻擊者把聽到的 Handle 登記在自己 uid 底下 | 比對 `signingPublicKey`；長期改用自我認證的 Reporter Handle（ADR-0006） |
+| 伺服器端不驗簽 | 任何人可寫假的 `mesh_reports` 或用「安全」蓋掉真的 SOS；回填會在後台驗簽擋下冒充寫入 `health_reports`，但擋不住假的 `mesh_reports` 與收據 | 伺服器端驗簽（需 Blaze 方案／Cloud Functions，ADR-0009） |
+| 回填要有 Administrator 開著後台 | Gateway 代傳、本人不補送時，網路上的 Rescuer 要等管理後台回填才看得到 | 伺服器端處理（需 Blaze 方案，ADR-0015） |
+| 偽造的收據 | 有人用真實 Handle 與 `reportTime` 寫假的 `mesh_reports` 與收據，本人就不補送，假的 Admin Envelope 又過不了後台驗證，回報到不了後端直到 Reporter 再送一份 | 伺服器端驗簽（ADR-0009、ADR-0015） |
+| 私鑰外洩 | 所有仍在手機暫存或 `mesh_reports` 裡、用該私鑰加密的 Admin Envelope 都解得開，沒有前向保密 | 換 `keyId` 發新版 App、災後清空 `mesh_reports`（ADR-0015） |
+| Administrator 能寫任何人的 `health_reports`／`health_report_sensitive` | 規則無法確認寫入內容確實來自 Admin Envelope；`mesh_backfills` 的稽核紀錄靠後台自律 | 伺服器端回填（ADR-0015） |
+| 未登記 Handle 的 Reporter 無法回填 | 後台記為 `unregistered`；本人連回網路時會自己上傳（ADMIN_ENVELOPE_V1.md 7.4 第 2 步） | — |
+| 頻寬約加倍 | 每份 Health Report 補齊後從 256 變 512 bytes | 由實驗量測（ADR-0015） |
+| 既有的長資料被截斷 | 超過 UTF-8 上限的個人檔案／補充說明在字元邊界截斷後寫進 mesh 與後端 | 使用者編輯個人檔案時縮短（ADR-0015） |
+| 離線時接下同一筆 mesh 任務 | 兩位 Rescuer 都在離線時寫 `task/current`，後到者被規則擋下 | — |
+| Handle 冒領 | 攻擊者把聽到的 Handle 登記在自己 uid 底下（回填驗簽會擋下冒領者拿假資料寫進他人文件，但冒領者可讀到 `mesh_report_receipts`） | 比對 `signingPublicKey`；長期改用自我認證的 Reporter Handle（ADR-0006） |
 | 管理員可推得 gateway 的大略位置 | 即時 flood 收到的回報，`gatewayUid` 代表該帳號當時在附近 | 預設開啟、可關閉、隱私政策揭露 |
 | 寫到一半斷線的那一筆會落在磁碟佇列 | 短暫違反「只放記憶體」。逾時的那一筆之後再補傳，SDK 佇列裡就有同一份文件的兩次寫入；先到的生效，後到的被規則拒絕 | 若不可接受，改用 REST 寫入（ADR-0009 Considered Options） |
 | Gateway 跟著前景服務 | 使用者關閉「背景執行」時前景服務不會啟動，mesh 只在 App 畫面裡跑，這時沒有 Gateway；設定頁的開關仍顯示開啟 | 若要在畫面裡也代傳，改由 mesh 啟動處建立 Gateway |
@@ -313,7 +542,7 @@ match /{path=**}/installations/{handle} {
 
 **Kotlin 單元測試**
 
-- 版本 3 的編解碼向量（含負座標）；版本 1、2 的 geohash 回報、長度與 flags 不符、座標超出範圍都被拒收。
+- 版本 4 的編解碼向量（含負座標、有／無位置與 369 bytes `adminEnvelope`）；版本 1、2、3、長度與 flags 不符、座標超出範圍都被拒收。
 - 掛載點：交給 hook 的是含 content tag 的原始封包；未驗證 peer、解碼失敗、實驗 Handle 都不會交出。
 - `MeshGateway`（以假的上傳介面測試）：
   - 7.3 的每一個條件各自擋得住。
@@ -321,11 +550,18 @@ match /{path=**}/installations/{handle} {
   - 網路恢復時補傳。
   - 成功與 `PERMISSION_DENIED` 都會記下 `reportTime` 並移出暫存；暫時性錯誤保留在暫存。
   - 關閉設定或登出時不上傳、不暫存。
+  - `FirestoreMeshReportUploader` 以單一 `WriteBatch` 同時寫入 `mesh_reports`（`schemaVersion` 3、含原樣 `adminEnvelope`）與 `mesh_report_receipts`。
+
+**Python 工具與向量測試**（`tools/admin-envelope/`）
+
+- `envelope_format` 編解碼、UTF-8 字元邊界截斷、X25519／HKDF／AES-256-GCM 加解密、`test_vectors.json` 全數正向與反向向量，以及 `admin_envelope_tool.py keygen`。
 
 **Dart 測試**
 
-- `ble_packet_decoder` 的版本 3 向量，與 Kotlin 共用。
+- `ble_packet_decoder` 的版本 4 向量，與 Kotlin 共用。
 - `reporter_handles` 登記：只在已登入時寫入，欄位正確。
+- 互助任務合併：依第 8.5 節契約格式回填寫入的 `health_reports`（含 `reportTime` 到秒與帶入的 `task/current` 進度），與對應的 BLE 回報在互助任務清單上合併成一筆，並顯示帶入的 `taskStatus`／`helperId`。
+- BLE 任務進度寫入 `mesh_reports/{handle}/task/current`。
 
 **規則測試**（`firestore-tests/rules.test.mjs`）
 
@@ -333,19 +569,25 @@ match /{path=**}/installations/{handle} {
 - `mesh_reports`：
   - 只有 Administrator 能讀、能刪。
   - 登入者可建立格式正確的文件；`gatewayUid` 不是自己時被擋。
-  - 多餘欄位、`status` 非法、`安全` 帶 SOS、`未宣告` 不帶 SOS、只有一個座標或座標超出範圍、`schemaVersion` 不是 2、`reportTime` 太新或太舊，都被擋。
+  - 多餘欄位、`status` 非法、`安全` 帶 SOS、`未宣告` 不帶 SOS、只有一個座標或座標超出範圍、`schemaVersion` 不是 3、`adminEnvelope` 長度不是 369、`reportTime` 太新或太舊，都被擋。
   - update 時 `reportTime` 沒有嚴格遞增被擋。
-- `reporter_handles`：只有本人能寫自己 uid 底下的文件；Administrator 與本人可讀，其他人不可讀；`signingPublicKey` 長度不對被擋；Administrator 能以 collection group 查詢 `installations`，其他人不能。
+- `mesh_reports/{handle}/task/current`：只有 Administrator 能讀能刪；狀態機、冒名、搶別人進行中的任務都被擋。
+- `mesh_report_receipts`：與同一個 batch 的 `mesh_reports` 不一致被擋；單獨寫入舊的或不一致的 `reportTime` 被擋；登記了 Handle 的本人與 Administrator 讀得到，其他人讀不到。
+- `health_reports`／`health_report_sensitive`（回填與上限）：
+  - Administrator 以合法欄位 create／update 兩份文件允許；`reporterId` 與文件 ID 不符、夾帶非法欄位或超過 UTF-8 長度上限皆被擋。
+  - 非 Administrator 寫別人的文件被擋；Administrator 仍讀不到 `health_report_sensitive`，也不能刪除兩份文件。
+- `mesh_backfills`：只有 Administrator 能讀寫與刪除；欄位、Handle 格式、`outcome` 合法值、`uid` 型別、`processedAt` 與 `processedBy` 皆受規則驗證。
+- `reporter_handles`：只有本人能寫自己 uid 底下的文件；Administrator 與本人可讀，其他人不可讀；`signingPublicKey` 與 `noticePublicKey` 長度不對被擋；Administrator 能以 collection group 查詢 `installations`，其他人不能。
 
-**實機驗收**（三支手機：A 無網路的 Reporter、B 無網路的 relay、C 有網路的 gateway）
+**實機驗收**（A 無網路的 Reporter、B 無網路的 relay／Rescuer、C 有網路的 Gateway、D 有網路但不在 mesh 範圍內的 Rescuer、管理後台）
 
-1. A 舉起 SOS → 一分鐘內出現 `mesh_reports/{A 的 Handle}`，`sos == true`，`gatewayUid` 是 C。
-2. A 撤回 SOS → 同一份文件更新為 `sos == false`。
-3. C 開飛航模式時收到 A 的回報 → C 關閉飛航模式後補傳。
-4. C 關閉 gateway 設定 → 不再上傳。
-5. C 滑掉 App 畫面（service 仍在）→ 仍會上傳。
-6. 用非 Administrator 帳號讀 `mesh_reports` → 被拒。
-7. A 曾在有網路時登入 → `reporter_handles/{A 的 uid}/installations/{A 的 Handle}` 存在。
+1. A 填表送出或舉起 SOS → 一分鐘內出現 `mesh_reports/{A 的 Handle}`（`schemaVersion` 3、含 `adminEnvelope`）與 `mesh_report_receipts/{A 的 Handle}`，`gatewayUid` 是 C。
+2. A 撤回 SOS → 同一份 `mesh_reports` 更新為 `sos == false`，收據同步更新。
+3. C 開飛航模式時收到 A 的回報 → C 關閉飛航模式後補傳；C 關閉 gateway 設定 → 不再上傳；C 滑掉 App 畫面（service 仍在）→ 仍會上傳。
+4. 用非 Administrator 帳號讀 `mesh_reports`、`task/current`、`mesh_backfills` → 皆被拒。
+5. A 曾在有網路時登入 → `reporter_handles/{A 的 uid}/installations/{A 的 Handle}` 存在。
+6. B 在 mesh 上接下 A 的任務 → `mesh_reports/{A 的 Handle}/task/current` 出現。
+7. 管理後台處理後 → `health_reports/{A 的 uid}`（含帶入的 `taskStatus`／`helperId`）、`health_report_sensitive/{A 的 uid}` 與 `mesh_backfills/{A 的 Handle}`（`outcome: 'backfilled'`）出現；D 的互助任務清單看得到 A，B 的清單上後端與 BLE 合併成一筆。
 
 ## 11. 實作順序
 

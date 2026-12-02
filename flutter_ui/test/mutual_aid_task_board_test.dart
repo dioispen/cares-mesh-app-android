@@ -183,6 +183,67 @@ void main() {
       expect([for (final t in list().tasksNear(currentUserId: 'me')) t.isBle], unorderedEquals([false, true]));
     });
 
+    // #166 / MESH_GATEWAY.md 第 8.5 節：管理後台回填寫入的 health_reports 與先前收到的 BLE v4 封包合併。
+    test('依契約格式回填的 health_reports 與對應的 v4 BLE 回報合併成一筆，並顯示帶入的 task/current 進度', () async {
+      board.startCollecting();
+      final list = await watch();
+
+      // 1700000000 秒對應 2023-11-14T22:13:20Z（契約規定的精度到秒 ISO-8601 UTC 字串）。
+      await receive(
+        _packet(_payload(handle: 'a1b2c3d4e5f6', status: 2, sos: true, location: (250330000, 1215654000), secs: 1700000000)),
+      );
+      expect(list().tasksNear(currentUserId: 'rescuer-bob').single.isBle, isTrue);
+
+      const uid = 'u1a2b3c4d5e6f7g8h9i0j1k2l3m4';
+      store.pushReports([
+        (
+          id: uid,
+          data: {
+            'id': '550e8400-e29b-41d4-a716-446655440000',
+            'reporterId': uid,
+            'name': '陳小明',
+            'area': '台北市大安區仁愛里',
+            'status': '重傷',
+            'sos': true,
+            'lat': 25.033,
+            'lng': 121.5654,
+            'reportTime': '2023-11-14T22:13:20Z',
+            'description': '大量出血、擦傷',
+            'survey': {
+              'mobility': '需要協助才能移動',
+              'location': '家中',
+              'companions': 3,
+              'housing': '輕微損壞，仍可居住',
+              'needs': ['飲用水', '醫療協助'],
+            },
+            'taskStatus': 'accepted',
+            'helperId': 'rescuer-bob',
+          },
+        ),
+      ]);
+      await pumpEventQueue();
+
+      final tasks = list().tasksNear(currentUserId: 'rescuer-bob');
+      expect(tasks, hasLength(1));
+      final merged = tasks.single;
+      expect(merged.isBle, isFalse);
+      expect(merged.userId, uid);
+      expect(merged.name, '陳小明');
+      expect(merged.area, '台北市大安區仁愛里');
+      expect(merged.note, '大量出血、擦傷');
+      expect(merged.status, TaskStatus.accepted);
+      expect(merged.helperId, 'rescuer-bob');
+      expect(merged.reportTime, DateTime.utc(2023, 11, 14, 22, 13, 20));
+
+      // 合併後 Helper 標記完成時改寫 health_reports，不再寫 mesh_reports/{handle}/task/current。
+      expect(
+        await board.updateStatus(merged, TaskStatus.done, currentUserId: 'rescuer-bob'),
+        TaskUpdate.updated,
+      );
+      expect(store.updates, [(reportId: uid, status: TaskStatus.done, helperId: 'rescuer-bob')]);
+      expect(store.meshUpdates, isEmpty);
+    });
+
     test('自己的廣播、不是 Health Report 的封包、解不開的內容都不列', () async {
       board.startCollecting();
       final list = await watch();
