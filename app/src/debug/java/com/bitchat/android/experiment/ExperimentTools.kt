@@ -68,7 +68,7 @@ object ExperimentTools {
         val tools = installed ?: return
         sender?.stop()
         sender = ExperimentSender(scope, keepAwake = WakeLockKeepAwake(tools.context)) { plan, pts ->
-            val payload = HealthReportPayload(plan.handle, plan.status, location = null, reportTimeMillis = pts).encode()
+            val payload = experimentHealthReportPayload(plan, pts)
             HealthReportBroadcast.send(MeshServiceHolder.meshService, payload, plan.ttl.toUByte(), pts)
         }
     }
@@ -85,6 +85,19 @@ object ExperimentTools {
         return listOf(ExperimentBridge(tools.probe, tools.rxCounter) { sender })
     }
 }
+
+/**
+ * 實驗發送器送出的版本 4 Health Report payload：帶 keyId 0 的隨機 Admin Envelope，讓 BLE 封包大小
+ * （補齊後 512 bytes）與真實回報相同（ADR-0015、ADMIN_ENVELOPE_V1.md 第 7.1 節）。
+ */
+internal fun experimentHealthReportPayload(plan: ExperimentPlan, pts: Long): ByteArray =
+    HealthReportPayload(
+        reporterHandle = plan.handle,
+        status = plan.status,
+        location = null,
+        reportTimeMillis = pts,
+        adminEnvelope = HealthReportPayload.noKeyAdminEnvelope()
+    ).encode()
 
 /** 發送器 run 期間持有的 partial wake lock：螢幕關閉後 CPU 仍照排程醒來送出。 */
 private class WakeLockKeepAwake(context: Context) : KeepAwake {

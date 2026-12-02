@@ -1,5 +1,6 @@
 package com.bitchat.android.flutter
 
+import com.bitchat.android.protocol.HealthReportPayload
 import com.bitchat.android.protocol.HealthStatus
 import com.bitchat.android.protocol.ReportLocation
 import org.junit.Assert.assertEquals
@@ -27,6 +28,12 @@ class HealthReportBridgeMapTest {
         assertEquals(ReportLocation(250_330_000, 1_215_654_000), payload?.location)
         // 後端寫的是同一個時間，互助任務才對得起來（ADR-0010）
         assertEquals(1_700_000_000_123L, payload?.reportTimeMillis)
+        // 版本 4，暫以 keyId 0 填入 369 bytes Admin Envelope（ADR-0015）
+        val encoded = payload!!.encode()
+        assertEquals(HealthReportPayload.VERSION.toByte(), encoded[0])
+        assertEquals(HealthReportPayload.MAX_ENCODED_SIZE, encoded.size)
+        assertEquals(HealthReportPayload.ADMIN_ENVELOPE_BYTES, payload.adminEnvelope.size)
+        assertEquals(HealthReportPayload.ADMIN_ENVELOPE_NO_KEY_ID, payload.adminEnvelope[0])
     }
 
     @Test

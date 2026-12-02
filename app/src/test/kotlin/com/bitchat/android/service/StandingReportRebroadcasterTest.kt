@@ -62,6 +62,21 @@ class StandingReportRebroadcasterTest {
     }
 
     @Test
+    fun `a version-3 report is not standing and is never re-sent`() {
+        val v3Payload = byteArrayOf(
+            0x03,
+            0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(), 0x01, 0x23, 0x45,
+            0x02,
+            0x01,
+            0x65, 0x53, 0xF1.toByte(), 0x00
+        )
+        val v3Packet = HealthReportBroadcast.packet(myPeerID, v3Payload, timestamp = base).copy(signature = SIGNATURE)
+
+        assertTrue(!StandingHealthReport.isStanding(v3Packet))
+        assertTrue(StandingHealthReport.next(v3Packet, base) is StandingHealthReport.Idle)
+    }
+
+    @Test
     fun `the re-send is due one interval after the last send, with the payload unchanged`() {
         val kept = report(HealthStatus.SEVERE, sos = true, at = base)
 
@@ -121,7 +136,7 @@ class StandingReportRebroadcasterTest {
     }
 
     @Test
-    fun `every re-send carries the same Broadcast Tier bytes`() = runTest {
+    fun `every re-send carries the same version-4 payload including Admin Envelope`() = runTest {
         val original = report(HealthStatus.UNDECLARED, sos = true, at = base - interval)
         val mesh = FakeMesh(this, original)
         mesh.start()
@@ -129,7 +144,12 @@ class StandingReportRebroadcasterTest {
         advanceTimeBy(2 * interval + 1)
 
         assertEquals(3, mesh.payloads.size)
-        mesh.payloads.forEach { assertArrayEquals(original.payload.copyOfRange(1, original.payload.size), it) }
+        val expected = original.payload.copyOfRange(1, original.payload.size)
+        mesh.payloads.forEach { resent ->
+            assertEquals(HealthReportPayload.VERSION.toByte(), resent[0])
+            assertEquals(HealthReportPayload.MAX_ENCODED_SIZE, resent.size)
+            assertArrayEquals(expected, resent)
+        }
     }
 
     @Test

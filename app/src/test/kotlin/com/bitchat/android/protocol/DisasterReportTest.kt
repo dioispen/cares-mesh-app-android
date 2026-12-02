@@ -1,52 +1,71 @@
 package com.bitchat.android.protocol
 
+import com.bitchat.android.mesh.FragmentManager
+import com.bitchat.android.service.HealthReportBroadcast
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.Random
 
 /**
- * Broadcast Tier（ADR-0003、ADR-0008）的編解碼測試。
+ * Health Report 版本 4 payload（Broadcast Tier ＋ 369 bytes Admin Envelope，ADR-0015）的編解碼測試。
  *
- * 受測對象是 payload 的 byte 陣列：編碼結果不帶姓名與聯絡方式，位置是精確座標。
+ * 受測對象是 payload 的 byte 陣列：Broadcast Tier 不帶姓名與聯絡方式、位置是精確座標，
+ * 尾端固定 369 bytes 的 Admin Envelope 原樣編解碼、不解密。
  */
 class DisasterReportTest {
 
+    /** 跨端共用的固定測試 Admin Envelope（keyId = 1）：與 Dart `health_report_payload_test.dart` 相同。 */
+    private val envelopeKey1: ByteArray = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES) { i ->
+        if (i == 0) 0x01 else ((i * 37 + 11) and 0xFF).toByte()
+    }
+
+    /** 跨端共用的固定測試 Admin Envelope（keyId = 0）：與 Dart `health_report_payload_test.dart` 相同。 */
+    private val envelopeKey0: ByteArray = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES) { i ->
+        if (i == 0) 0x00 else ((i * 53 + 7) and 0xFF).toByte()
+    }
+
     /**
      * 跨端權威向量 —— Dart 端 `health_report_payload_test.dart` 使用相同的 bytes 與欄位值。
-     * version=3, handle=abcdef012345, status=重傷(2), flags=SOS|有位置,
-     * lat=25.0330000（250330000）, lng=121.5654000（1215654000）, reportTime=1_700_000_000 秒。
+     * version=4, handle=abcdef012345, status=重傷(2), flags=SOS|有位置,
+     * lat=25.0330000（250330000）, lng=121.5654000（1215654000）, reportTime=1_700_000_000 秒,
+     * adminEnvelope=envelopeKey1（369 bytes），總長 390 bytes。
      */
     private val vectorBytes: ByteArray = byteArrayOf(
-        0x03,
+        0x04,
         0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(), 0x01, 0x23, 0x45,
         0x02,
         0x03,
         0x0E, 0xEB.toByte(), 0xBB.toByte(), 0x90.toByte(),
         0x48, 0x75, 0x68, 0x70,
         0x65, 0x53, 0xF1.toByte(), 0x00
-    )
+    ) + envelopeKey1
 
     /** 同上但沒有 SOS：flags 只剩「有位置」。 */
     private val vectorNoSosBytes: ByteArray = vectorBytes.copyOf().also { it[8] = 0x02 }
 
-    /** version=3, status=未宣告(3), flags=SOS, 沒有位置。 */
+    /** 同上有位置但使用 keyId 0 的 Admin Envelope（390 bytes）。 */
+    private val vectorKey0WithLocationBytes: ByteArray =
+        vectorBytes.copyOfRange(0, 21) + envelopeKey0
+
+    /** version=4, status=未宣告(3), flags=SOS, 沒有位置, adminEnvelope=envelopeKey0（總長 382 bytes）。 */
     private val vectorUndeclaredSosBytes: ByteArray = byteArrayOf(
-        0x03,
+        0x04,
         0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(), 0x01, 0x23, 0x45,
         0x03,
         0x01,
         0x65, 0x53, 0xF1.toByte(), 0x00
-    )
+    ) + envelopeKey0
 
     /** 負的經緯度（南半球、西半球），鎖住 int32 的正負號：status=輕傷(1), lat=-33.8688, lng=-151.2093。 */
     private val vectorNegativeBytes: ByteArray = byteArrayOf(
-        0x03,
+        0x04,
         0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(), 0x01, 0x23, 0x45,
         0x01,
         0x02,
         0xEB.toByte(), 0xD0.toByte(), 0x08, 0x00,
         0xA5.toByte(), 0xDF.toByte(), 0x4A, 0xB8.toByte(),
         0x65, 0x53, 0xF1.toByte(), 0x00
-    )
+    ) + envelopeKey1
 
     private val taipei = ReportLocation(250_330_000, 1_215_654_000)
 
@@ -57,7 +76,8 @@ class DisasterReportTest {
             status = HealthStatus.SEVERE,
             location = taipei,
             reportTimeMillis = 1_700_000_000_000L,
-            sos = true
+            sos = true,
+            adminEnvelope = envelopeKey1
         )
         assertArrayEquals(vectorBytes, payload.encode())
     }
@@ -73,31 +93,57 @@ class DisasterReportTest {
         assertEquals(25.0330, decoded!!.location!!.lat, 0.0)
         assertEquals(121.5654, decoded.location!!.lng, 0.0)
         assertEquals(1_700_000_000_000L, decoded.reportTimeMillis)
+        assertArrayEquals(envelopeKey1, decoded.adminEnvelope)
+    }
+
+    @Test
+    fun encodesAndDecodesKeyIdZeroWithLocation() {
+        val payload = HealthReportPayload(
+            reporterHandle = "abcdef012345",
+            status = HealthStatus.SEVERE,
+            location = taipei,
+            reportTimeMillis = 1_700_000_000_000L,
+            sos = true,
+            adminEnvelope = envelopeKey0
+        )
+        assertArrayEquals(vectorKey0WithLocationBytes, payload.encode())
+
+        val decoded = HealthReportPayload.decode(vectorKey0WithLocationBytes)!!
+        assertEquals(taipei, decoded.location)
+        assertEquals(0x00.toByte(), decoded.adminEnvelope[0])
+        assertArrayEquals(envelopeKey0, decoded.adminEnvelope)
     }
 
     @Test
     fun negativeCoordinatesKeepTheirSign() {
         val location = ReportLocation(-338_688_000, -1_512_093_000)
-        val payload = HealthReportPayload("abcdef012345", HealthStatus.MINOR, location, 1_700_000_000_000L)
+        val payload = HealthReportPayload(
+            "abcdef012345", HealthStatus.MINOR, location, 1_700_000_000_000L, adminEnvelope = envelopeKey1
+        )
         assertArrayEquals(vectorNegativeBytes, payload.encode())
 
         val decoded = HealthReportPayload.decode(vectorNegativeBytes)!!
         assertEquals(location, decoded.location)
         assertEquals(-33.8688, decoded.location!!.lat, 0.0)
         assertEquals(-151.2093, decoded.location!!.lng, 0.0)
+        assertArrayEquals(envelopeKey1, decoded.adminEnvelope)
     }
 
     @Test
     fun withoutSosOnlyTheLocationFlagIsSet() {
-        val payload = HealthReportPayload("abcdef012345", HealthStatus.SEVERE, taipei, 1_700_000_000_000L)
+        val payload = HealthReportPayload(
+            "abcdef012345", HealthStatus.SEVERE, taipei, 1_700_000_000_000L, adminEnvelope = envelopeKey1
+        )
         assertArrayEquals(vectorNoSosBytes, payload.encode())
-        assertEquals(false, HealthReportPayload.decode(vectorNoSosBytes)?.sos)
+        val decoded = HealthReportPayload.decode(vectorNoSosBytes)
+        assertEquals(false, decoded?.sos)
+        assertArrayEquals(envelopeKey1, decoded?.adminEnvelope)
     }
 
     @Test
     fun undeclaredStatusWithSosAndNoLocation() {
         val payload = HealthReportPayload(
-            "abcdef012345", HealthStatus.UNDECLARED, null, 1_700_000_000_000L, sos = true
+            "abcdef012345", HealthStatus.UNDECLARED, null, 1_700_000_000_000L, sos = true, adminEnvelope = envelopeKey0
         )
         assertArrayEquals(vectorUndeclaredSosBytes, payload.encode())
 
@@ -105,6 +151,18 @@ class DisasterReportTest {
         assertEquals(HealthStatus.UNDECLARED, decoded?.status)
         assertEquals(true, decoded?.sos)
         assertNull(decoded?.location)
+        assertArrayEquals(envelopeKey0, decoded?.adminEnvelope)
+    }
+
+    @Test
+    fun noKeyAdminEnvelopeStartsWithZeroAndIsRandomized() {
+        val first = HealthReportPayload.noKeyAdminEnvelope()
+        val second = HealthReportPayload.noKeyAdminEnvelope()
+
+        assertEquals(HealthReportPayload.ADMIN_ENVELOPE_BYTES, first.size)
+        assertEquals(HealthReportPayload.ADMIN_ENVELOPE_NO_KEY_ID, first[0])
+        assertEquals(HealthReportPayload.ADMIN_ENVELOPE_NO_KEY_ID, second[0])
+        assertFalse("keyId 0 的尾端應為亂數，而非固定常數", first.contentEquals(second))
     }
 
     /** flags 其餘位元保留給以後：接收端忽略，只看 bit0 與 bit1。 */
@@ -219,7 +277,7 @@ class DisasterReportTest {
         assertNull(HealthReportPayload.decode(lngTooFar))
     }
 
-    /** 長度必須與 flags 相符：有位置就是 21 bytes，沒有就是 13 bytes，多一個 byte 也不收。 */
+    /** 長度必須與 flags 相符：有位置就是 390 bytes，沒有就是 382 bytes，Admin Envelope 多或少 1 byte 都不收。 */
     @Test
     fun rejectsALengthThatDisagreesWithTheFlags() {
         assertNull(HealthReportPayload.decode(vectorUndeclaredSosBytes.copyOf().also { it[8] = 0x03 }))
@@ -227,17 +285,49 @@ class DisasterReportTest {
         assertNull(HealthReportPayload.decode(vectorBytes + byteArrayOf(0x00)))
         assertNull(HealthReportPayload.decode(vectorUndeclaredSosBytes + byteArrayOf(0x00)))
         assertNull(HealthReportPayload.decode(vectorBytes.copyOf(vectorBytes.size - 1)))
+        assertNull(HealthReportPayload.decode(vectorUndeclaredSosBytes.copyOf(vectorUndeclaredSosBytes.size - 1)))
+        // 版本 4 但缺了 Admin Envelope（只有 Broadcast Tier 的 21 / 13 bytes）
+        assertNull(HealthReportPayload.decode(vectorBytes.copyOf(21)))
+        assertNull(HealthReportPayload.decode(vectorUndeclaredSosBytes.copyOf(13)))
     }
 
-    /** 舊版裝置的 geohash 回報（版本 1、2）一律拒收：所有裝置一起更新，不混用（ADR-0008）。 */
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsTooShortAdminEnvelope() {
+        HealthReportPayload(
+            "abcdef012345",
+            HealthStatus.SAFE,
+            null,
+            1L,
+            adminEnvelope = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES - 1)
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsTooLongAdminEnvelope() {
+        HealthReportPayload(
+            "abcdef012345",
+            HealthStatus.SAFE,
+            null,
+            1L,
+            adminEnvelope = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES + 1)
+        )
+    }
+
+    /** 舊版裝置的回報（版本 3 與 geohash 的版本 1、2）一律拒收：所有裝置一起更新，不混用（ADR-0008、ADR-0015）。 */
     @Test
-    fun rejectsTheGeohashVersions() {
+    fun rejectsOlderVersions() {
         val geohash = "wsqqqm".toByteArray(Charsets.US_ASCII)
         val handle = byteArrayOf(0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(), 0x01, 0x23, 0x45)
         val time = byteArrayOf(0x65, 0x53, 0xF1.toByte(), 0x00)
+        val v3WithLocation = vectorBytes.copyOfRange(0, 21).also { it[0] = 0x03 }
+        val v3WithoutLocation = vectorUndeclaredSosBytes.copyOfRange(0, 13).also { it[0] = 0x03 }
+        val v3WithEnvelope = vectorBytes.copyOf().also { it[0] = 0x03 }
         val v2 = byteArrayOf(0x02) + handle + byteArrayOf(0x02, 0x01, 0x06) + geohash + time
         val v2NoLocation = byteArrayOf(0x02) + handle + byteArrayOf(0x03, 0x01, 0x00) + time
         val v1 = byteArrayOf(0x01) + handle + byteArrayOf(0x02, 0x06) + geohash + time
+        assertNull(HealthReportPayload.decode(v3WithLocation))
+        assertNull(HealthReportPayload.decode(v3WithoutLocation))
+        assertNull(HealthReportPayload.decode(v3WithEnvelope))
         assertNull(HealthReportPayload.decode(v2))
         assertNull(HealthReportPayload.decode(v2NoLocation))
         assertNull(HealthReportPayload.decode(v1))
@@ -248,33 +338,37 @@ class DisasterReportTest {
         for ((lat, lng) in listOf(null to null, 25.0 to null, null to 121.0)) {
             val decoded = HealthReportPayload.decode(
                 HealthReportPayload
-                    .fromLocation("abcdef012345", HealthStatus.SEVERE, lat, lng, 1_700_000_000_000L)
+                    .fromLocation("abcdef012345", HealthStatus.SEVERE, lat, lng, 1_700_000_000_000L, adminEnvelope = envelopeKey0)
                     .encode()
             )
             assertNotNull(decoded)
             assertNull("$lat, $lng", decoded?.location)
             assertEquals(HealthStatus.SEVERE, decoded?.status)
+            assertArrayEquals(envelopeKey0, decoded?.adminEnvelope)
         }
     }
 
     @Test
-    fun encodedSizeWithinBroadcastTierBound() {
+    fun encodedSizeMatchesVersion4Spec() {
         val withLocation = HealthReportPayload.fromLocation(
             "abcdef012345", HealthStatus.SEVERE, 25.0330, 121.5654, 1_700_000_000_000L
         ).encode()
         val withoutLocation = HealthReportPayload.fromLocation(
             "abcdef012345", HealthStatus.SEVERE, null, null, 1_700_000_000_000L
         ).encode()
-        // 1 + 6 + 1 + 1 + 8 + 4：上界由 20 增為 21；沒有位置時由 14 減為 13（ADR-0008）
-        assertEquals(21, HealthReportPayload.MAX_ENCODED_SIZE)
-        assertEquals(21, withLocation.size)
-        assertEquals(21, vectorBytes.size)
-        assertEquals(13, withoutLocation.size)
+        // ADMIN_ENVELOPE_V1.md 第 3 節：有位置 390 bytes、沒有位置 382 bytes
+        assertEquals(369, HealthReportPayload.ADMIN_ENVELOPE_BYTES)
+        assertEquals(382, HealthReportPayload.MIN_ENCODED_SIZE)
+        assertEquals(390, HealthReportPayload.MAX_ENCODED_SIZE)
+        assertEquals(390, withLocation.size)
+        assertEquals(390, vectorBytes.size)
+        assertEquals(382, withoutLocation.size)
+        assertEquals(382, vectorUndeclaredSosBytes.size)
     }
 
     @Test
     fun rejectsUnknownVersion() {
-        for (version in listOf(0x00, 0x02, 0x04, 0xFF)) {
+        for (version in listOf(0x00, 0x01, 0x02, 0x03, 0x05, 0xFF)) {
             assertNull(HealthReportPayload.decode(vectorBytes.copyOf().also { it[0] = version.toByte() }))
         }
 
@@ -292,11 +386,11 @@ class DisasterReportTest {
 
     @Test
     fun decodesJunkToNull() {
-        assertNull(HealthReportPayload.decode(byteArrayOf(0x03, 0x02, 0x03)))
+        assertNull(HealthReportPayload.decode(byteArrayOf(0x04, 0x02, 0x03)))
         assertNull(HealthReportPayload.decode(ByteArray(0)))
     }
 
-    /** 姓名、電話、血型與自由文字屬於 Detail／Sensitive Tier，不進廣播（ADR-0003）。 */
+    /** 姓名、電話、血型與自由文字屬於 Detail／Sensitive Tier，不進 Broadcast Tier（ADR-0003）。 */
     @Test
     fun broadcastEncodingCarriesNoNameOrContactDetails() {
         val encoded = HealthReportPayload.fromLocation(
@@ -304,7 +398,8 @@ class DisasterReportTest {
             status = HealthStatus.SEVERE,
             lat = 25.0330,
             lng = 121.5654,
-            reportTimeMillis = 1_700_000_000_000L
+            reportTimeMillis = 1_700_000_000_000L,
+            adminEnvelope = envelopeKey0
         ).encode()
 
         for (pii in listOf("王小明", "0912345678", "AB", "受困三樓需要擔架")) {
@@ -318,7 +413,7 @@ class DisasterReportTest {
     @Test
     fun bitchatPacketIntegration() {
         val payload = HealthReportPayload.fromLocation(
-            "abcdef012345", HealthStatus.SAFE, 25.0, 121.0, 1_700_000_000_000L
+            "abcdef012345", HealthStatus.SAFE, 25.0, 121.0, 1_700_000_000_000L, adminEnvelope = envelopeKey1
         )
         val packet = BitchatPacket(
             type = MessageType.HEALTH_REPORT.value,
@@ -333,6 +428,53 @@ class DisasterReportTest {
         val decoded = HealthReportPayload.decode(dataPayload)
         assertEquals(HealthStatus.SAFE, decoded?.status)
         assertEquals(ReportLocation(250_000_000, 1_210_000_000), decoded?.location)
+        assertArrayEquals(envelopeKey1, decoded?.adminEnvelope)
+    }
+
+    /**
+     * ADMIN_ENVELOPE_V1.md 第 3 節：最長的 Health Report 封包（有位置、簽章、預留 Severity）
+     * 未補齊前不超過 496 bytes，補齊後是 512 bytes，而且 FragmentManager 不切段。
+     */
+    @Test
+    fun longestHealthReportPacketFitsSingle512ByteBlockWithoutFragmentation() {
+        val randomEnvelope = HealthReportPayload.noKeyAdminEnvelope(Random(42))
+        val payload = HealthReportPayload(
+            reporterHandle = "abcdef012345",
+            status = HealthStatus.SEVERE,
+            location = taipei,
+            reportTimeMillis = 1_700_000_000_000L,
+            sos = true,
+            adminEnvelope = randomEnvelope
+        ).encode()
+        assertEquals(HealthReportPayload.MAX_ENCODED_SIZE, payload.size)
+
+        val packet = HealthReportBroadcast.packet(
+            senderID = "0102030405060708",
+            payload = payload,
+            timestamp = 1_700_000_000_000L
+        ).copy(
+            signature = ByteArray(64) { (it * 13 + 5).toByte() },
+            severity = 0xFFu.toUByte()
+        )
+
+        val unpadded = BinaryProtocol.encode(packet, padding = false)!!
+        val padded = BinaryProtocol.encode(packet, padding = true)!!
+        assertTrue("未補齊前應 <= 496 bytes，實際 ${unpadded.size}", unpadded.size <= 496)
+        assertEquals(512, padded.size)
+
+        val fragmentManager = FragmentManager()
+        try {
+            val fragments = fragmentManager.createFragments(packet)
+            assertEquals("Health Report 封包不得切段", 1, fragments.size)
+            assertEquals(packet, fragments.single())
+        } finally {
+            fragmentManager.shutdown()
+        }
+
+        val decodedPacket = BinaryProtocol.decode(padded)!!
+        val decodedPayload = HealthReportPayload.decode(decodedPacket.payload.copyOfRange(1, decodedPacket.payload.size))!!
+        assertEquals(taipei, decodedPayload.location)
+        assertArrayEquals(randomEnvelope, decodedPayload.adminEnvelope)
     }
 
     private fun indexOfSub(haystack: ByteArray, needle: ByteArray): Int {
