@@ -24,7 +24,7 @@
 
 ## 地圖設施資料來源、授權與更新日期
 
-地圖使用的三份 JSON（`flutter_ui/assets/data/` 的 `shelters_tw.json`、`public_facilities_tw.json`、`bus_stops_tw.json`）隨 APK 打包，由 `OfflineShelterService`／`OfflinePublicFacilityService` 在背景 isolate 解析，APK 內經 deflate 壓縮後合計約 3.7 MB。資料由下列來源整理。資料更新日期、下載日期與目錄頁面的 metadata 更新日期是不同概念，請勿互相替代：
+地圖使用的四份 JSON（`flutter_ui/assets/data/` 的 `shelters_tw.json`、`public_facilities_tw.json`、`bus_stops_tw.json`、`admin_areas_tw.json`）隨 APK 打包，由 `OfflineShelterService`／`OfflinePublicFacilityService`／`OfflineAdminAreaService` 在背景 isolate 解析，APK 內經 deflate 壓縮後合計約 3.9 MB（其中 `admin_areas_tw.json` 原始約 747 KiB、壓縮後約 203 KiB）。資料由下列來源整理。資料更新日期、下載日期與目錄頁面的 metadata 更新日期是不同概念，請勿互相替代：
 
 | 資料 | 來源與資料日期 | 授權／署名 |
 |---|---|---|
@@ -33,10 +33,11 @@
 | 消防局 | [消防署資料集 #5969](https://data.gov.tw/dataset/5969)；來源頁 metadata 更新日期 2025-12-16；提供的 CSV 於 2026-11-17 下載。下載日不代表資料更新日。 | 政府資料開放授權條款第 1 版。 |
 | 公車站 | [交通部 TDX](https://tdx.transportdata.tw/) GIS-T；提供的快照日期為 2026-10-01，但 CSV `Updatetime` 值分布於 2026-10-28 至 2026-10-30，兩者不一致，實際資料日期仍待確認。本機提供檔案於 2026-11-17 下載。 | TDX GIS-T 使用條款要求標示原資料提供機關；發布前應再次確認其現行條款。 |
 | 醫療機構 | [衛福部資料集 #15393](https://data.gov.tw/dataset/15393)；提供的 ODS 檔名版本日期為 2025-12-31，來源頁 metadata 更新日期為 2025-08-29。 | 政府資料開放授權條款第 1 版。該 ODS 沒有經緯度，無法可靠產生地圖標記；目前不輸出醫院標記，亦不以地址自行推算座標。 |
+| 行政區界 | 內政部國土測繪中心[鄉鎮市區界線(TWD97經緯度)資料集 #7441](https://data.gov.tw/dataset/7441)（檔案版本 `1140318`，來源頁 metadata 更新日期 2025-12-24 13:40:01）與[村里界圖(TWD97經緯度)資料集 #7438](https://data.gov.tw/dataset/7438)（檔案版本 `1151126`，來源頁 metadata 更新日期 2026-11-30 10:03:07）。 | 政府資料開放授權條款第 1 版。 |
 
 ### 重建設施 JSON
 
-產生器位於 `tools/offline_maps/build_offline_map_data.py`，輸出到 `flutter_ui/assets/data/`。需先取得 kiang 專案 `docs/json` 內的縣市 GeoJSON，以及前述警察、消防、TDX 公車站與臺鐵車站來源檔。Python 3.10 以上可安裝唯一的第三方依賴：
+產生器位於 `tools/offline_maps/build_offline_map_data.py`，輸出到 `flutter_ui/assets/data/`。需先取得 kiang 專案 `docs/json` 內的縣市 GeoJSON，以及前述警察、消防、TDX 公車站與臺鐵車站來源檔。Python 3.10 以上可安裝第三方依賴：
 
 ```powershell
 py -m pip install -r .\tools\offline_maps\requirements.txt
@@ -55,6 +56,27 @@ py .\tools\offline_maps\build_offline_map_data.py --shelter-json-dir "D:\map-sou
 
 ```powershell
 py -m unittest tools.offline_maps.test_build_offline_map_data -v
+```
+
+### 重建行政區 JSON
+
+產生器位於 `tools/offline_maps/build_admin_areas.py`，輸出 `flutter_ui/assets/data/admin_areas_tw.json`。需先取得內政部國土測繪中心鄉鎮市區界線（`TOWN_MOI_*.shp` 與補充檔 `*Sanhe*.shp`）及村里界圖（`VILLAGE_NLSC_*.shp` 與補充檔 `*Sanhe*.shp`）解壓縮目錄。Python 3.10 以上可安裝第三方依賴（`pyproj`、`pyshp`、`shapely`）：
+
+```powershell
+py -m pip install -r .\tools\offline_maps\requirements.txt
+```
+
+在 repository root 執行；先用 `--check` 驗證並查看筆數與檔案大小，不會寫檔。確認無誤後，才加 `--overwrite` 更新既有 JSON：
+
+```powershell
+py .\tools\offline_maps\build_admin_areas.py --town-dir "D:\map-source\admin-areas\towns" --village-dir "D:\map-source\admin-areas\villages" --check
+py .\tools\offline_maps\build_admin_areas.py --town-dir "D:\map-source\admin-areas\towns" --village-dir "D:\map-source\admin-areas\villages" --overwrite
+```
+
+產生器會依行政區代碼分組合併飛地補充檔（如屏東縣瑪家鄉三和村）、修補無效幾何、略過空白 `VILLNAME`（未編定村里），以 `point_on_surface()` 計算幾何表面代表點與包圍盒，並驗證 22 縣市完整、無重複鍵值、每個村里皆對應既有鄉鎮市區且代表點位於幾何內。以目前來源（`1140318` 與 `1151126`）執行，共輸出 8,149 筆（22 縣市、368 鄉鎮市區、7,781 村里；略過 206 筆空白村里名；合併 1 筆鄉鎮補充檔、新增 1 筆村里補充檔），檔案大小 765,215 bytes（747.3 KiB）。
+
+```powershell
+py -m unittest tools.offline_maps.test_build_admin_areas -v
 ```
 
 ## Windows 下載環境
