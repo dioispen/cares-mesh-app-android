@@ -421,5 +421,160 @@ void main() {
       expect(bounds.contains(0.0, 179.98), isTrue);
       expect(bounds.contains(0.0, -179.98), isTrue);
     });
+
+    test(
+      'fitCameraToShelters with extraPoints fits pin together with nearest 3 shelters',
+      () {
+        const pin = (22.0, 120.5);
+        const shelters = [
+          NearbyShelter(
+            location: ShelterLocation(
+              name: 'S1',
+              latitude: 22.15,
+              longitude: 120.5,
+            ),
+            distanceMeters: 16700,
+          ),
+          NearbyShelter(
+            location: ShelterLocation(
+              name: 'S2',
+              latitude: 22.18,
+              longitude: 120.54,
+            ),
+            distanceMeters: 20400,
+          ),
+          NearbyShelter(
+            location: ShelterLocation(
+              name: 'S3',
+              latitude: 22.13,
+              longitude: 120.46,
+            ),
+            distanceMeters: 15000,
+          ),
+        ];
+
+        final target = ViewportMarkerSelector.fitCameraToShelters(
+          shelters,
+          viewportWidth: 400,
+          viewportHeight: 600,
+          minZoom: 10,
+          maxZoom: 16,
+          extraPoints: const [pin],
+        );
+
+        expect(target.zoom, greaterThanOrEqualTo(10));
+        expect(target.zoom, lessThanOrEqualTo(16));
+
+        final bounds = GeoBounds.fromViewport(
+          centerLatitude: target.latitude,
+          centerLongitude: target.longitude,
+          zoom: target.zoom,
+          viewportWidth: 400,
+          viewportHeight: 600,
+        );
+        expect(bounds.contains(pin.$1, pin.$2), isTrue);
+        for (final shelter in shelters) {
+          expect(
+            bounds.contains(
+              shelter.location.latitude,
+              shelter.location.longitude,
+            ),
+            isTrue,
+          );
+        }
+      },
+    );
+
+    test(
+      'fitCameraToShelters with extraPoints falls back to pin plus nearest 1 when all 3 do not fit',
+      () {
+        const pin = (22.0, 120.5);
+        const shelters = [
+          NearbyShelter(
+            location: ShelterLocation(
+              name: '最近',
+              latitude: 22.15,
+              longitude: 120.5,
+            ),
+            distanceMeters: 16700,
+          ),
+          NearbyShelter(
+            location: ShelterLocation(
+              name: '極遠北',
+              latitude: 25.1,
+              longitude: 121.5,
+            ),
+            distanceMeters: 350000,
+          ),
+          NearbyShelter(
+            location: ShelterLocation(
+              name: '極遠東北',
+              latitude: 24.8,
+              longitude: 121.7,
+            ),
+            distanceMeters: 330000,
+          ),
+        ];
+
+        final target = ViewportMarkerSelector.fitCameraToShelters(
+          shelters,
+          viewportWidth: 400,
+          viewportHeight: 600,
+          minZoom: 10,
+          maxZoom: 16,
+          extraPoints: const [pin],
+        );
+
+        expect(target.zoom, greaterThanOrEqualTo(10));
+        final bounds = GeoBounds.fromViewport(
+          centerLatitude: target.latitude,
+          centerLongitude: target.longitude,
+          zoom: target.zoom,
+          viewportWidth: 400,
+          viewportHeight: 600,
+        );
+        expect(bounds.contains(pin.$1, pin.$2), isTrue);
+        expect(bounds.contains(22.15, 120.5), isTrue);
+        expect(bounds.contains(25.1, 121.5), isFalse);
+      },
+    );
+
+    test(
+      'fitCameraToShelters with extraPoints centers on pin at minZoom when even nearest 1 cannot fit',
+      () {
+        const pin = (22.0, 120.5);
+        const shelters = [
+          NearbyShelter(
+            location: ShelterLocation(
+              name: '極遠1',
+              latitude: 25.1,
+              longitude: 121.5,
+            ),
+            distanceMeters: 350000,
+          ),
+          NearbyShelter(
+            location: ShelterLocation(
+              name: '極遠2',
+              latitude: 25.2,
+              longitude: 121.6,
+            ),
+            distanceMeters: 365000,
+          ),
+        ];
+
+        final target = ViewportMarkerSelector.fitCameraToShelters(
+          shelters,
+          viewportWidth: 400,
+          viewportHeight: 600,
+          minZoom: 10,
+          maxZoom: 16,
+          extraPoints: const [pin],
+        );
+
+        expect(target.zoom, 10.0);
+        expect(target.latitude, pin.$1);
+        expect(target.longitude, pin.$2);
+      },
+    );
   });
 }

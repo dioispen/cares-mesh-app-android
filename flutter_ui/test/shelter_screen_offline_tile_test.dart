@@ -1380,5 +1380,190 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'pinning coordinates far from all shelters fits pin and nearest 3 shelters in viewport with distance hint, while nearby pin uses zoom 16',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                // Near Taipei GPS & later nearby coordinate pin
+                ShelterLocation(
+                  name: '台北避難所',
+                  latitude: 25.033,
+                  longitude: 121.5654,
+                ),
+                // 15–19 km north of (22.0, 120.5)
+                ShelterLocation(name: '遠方1', latitude: 22.15, longitude: 120.5),
+                ShelterLocation(
+                  name: '遠方2',
+                  latitude: 22.17,
+                  longitude: 120.52,
+                ),
+                ShelterLocation(
+                  name: '遠方3',
+                  latitude: 22.14,
+                  longitude: 120.48,
+                ),
+              ],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Pin remote coordinates (22.0, 120.5) with no shelter within 10 km.
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '22.0, 120.5',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('📌 22.0000, 120.5000'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+          findsOneWidget,
+        );
+        expect(find.text('畫面內避難所 3 處'), findsOneWidget);
+
+        // Both purple pin and all 3 nearest shelters project inside the viewport.
+        final mapRect = tester.getRect(
+          find.byKey(const ValueKey('offline-map-viewport')),
+        );
+        final pinFinder = find.byKey(
+          const ValueKey('pinned-query-center-marker'),
+        );
+        expect(pinFinder, findsOneWidget);
+        expect(mapRect.contains(tester.getCenter(pinFinder)), isTrue);
+
+        final shelterMarkers = find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        );
+        expect(shelterMarkers, findsNWidgets(3));
+        for (var i = 0; i < 3; i++) {
+          expect(
+            mapRect.contains(tester.getCenter(shelterMarkers.at(i))),
+            isTrue,
+          );
+        }
+
+        // Pinning coordinates near a shelter (< 10 km) still centers at zoom 16.
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '25.0330, 121.5654',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('L16 /'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+          findsNothing,
+        );
+        expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'pinning far point via long-press fits pin and nearest shelter, and undo restores without moving camera',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(22.0, 120.5),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '最近遠方',
+                  latitude: 22.15,
+                  longitude: 120.5,
+                ),
+                ShelterLocation(
+                  name: '極遠北1',
+                  latitude: 25.1,
+                  longitude: 121.5,
+                ),
+                ShelterLocation(
+                  name: '極遠北2',
+                  latitude: 25.2,
+                  longitude: 121.6,
+                ),
+              ],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Initial fallback centered on 最近遠方 at L10; pressing ~120 px south
+        // (~17 km south, between top panel and bottom error card) is > 10 km away.
+        expect(find.textContaining('L10 /'), findsOneWidget);
+
+        final mapRect = tester.getRect(
+          find.byKey(const ValueKey('offline-map-viewport')),
+        );
+        final pressPos = Offset(
+          mapRect.center.dx,
+          mapRect.top + mapRect.height * 0.72,
+        );
+
+        final gesture = await tester.startGesture(pressPos);
+        await tester.pump(const Duration(milliseconds: 520));
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        // Fallback fits pin + nearest 1 (all 3 exceed zoom 10); pin & nearest stay in view.
+        final pinFinder = find.byKey(
+          const ValueKey('pinned-query-center-marker'),
+        );
+        expect(pinFinder, findsOneWidget);
+        expect(mapRect.contains(tester.getCenter(pinFinder)), isTrue);
+
+        final shelterMarkers = find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        );
+        expect(shelterMarkers, findsOneWidget);
+        expect(mapRect.contains(tester.getCenter(shelterMarkers)), isTrue);
+        expect(
+          find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+          findsOneWidget,
+        );
+
+        final shelterPosBeforeUndo = tester.getCenter(shelterMarkers);
+        await tester.tap(find.text('復原'));
+        await tester.pumpAndSettle();
+
+        expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+        expect(pinFinder, findsNothing);
+        // Camera was not moved by undo: the shelter stays at the same screen spot.
+        expect(tester.getCenter(shelterMarkers), shelterPosBeforeUndo);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

@@ -119,7 +119,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _zoom = source == QueryCenterSource.coordinates
           ? _coordinatePinZoom
           : _defaultZoom;
-      _pendingFallbackFit = false;
+      _pendingFallbackFit = true;
     }
     unawaited(_openSource());
     unawaited(_loadOfflineData());
@@ -163,6 +163,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   void _onExternalQueryCenterChanged() {
     if (_updatingQueryCenter || !mounted) return;
     setState(() {
+      final isPinned = _queryCenter.isPinned;
       if (_queryCenter case PinnedQueryCenter(
         :final latitude,
         :final longitude,
@@ -170,7 +171,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
         _centerLatitude = latitude;
         _centerLongitude = longitude;
       }
-      _recomputeVisibleMarkers();
+      _recomputeVisibleMarkers(allowFallbackAutoFit: isPinned);
     });
   }
 
@@ -406,12 +407,19 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
         _fallbackNearestDistanceMeters = nearest.first.distanceMeters;
         if (allowFallbackAutoFit) {
           _pendingFallbackFit = false;
+          final extraPoints = switch (_queryCenter) {
+            PinnedQueryCenter(:final latitude, :final longitude) => [
+              (latitude, longitude),
+            ],
+            FollowGpsQueryCenter() => const <(double, double)>[],
+          };
           final target = ViewportMarkerSelector.fitCameraToShelters(
             nearest,
             viewportWidth: _mapViewportSize.width,
             viewportHeight: _mapViewportSize.height,
             minZoom: _minZoom,
-            maxZoom: _defaultZoom,
+            maxZoom: _queryCenter.isPinned ? _zoom : _defaultZoom,
+            extraPoints: extraPoints,
           );
           _centerLatitude = target.latitude;
           _centerLongitude = target.longitude;
@@ -603,7 +611,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _pendingFallbackFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
-      _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+      _recomputeVisibleMarkers(allowFallbackAutoFit: true);
     });
     unawaited(HapticFeedback.mediumImpact());
 
@@ -774,7 +782,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _centerLatitude = center.latitude;
       _centerLongitude = center.longitude;
       _zoom = _coordinatePinZoom;
-      _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+      _recomputeVisibleMarkers(allowFallbackAutoFit: true);
     });
   }
 
@@ -821,7 +829,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _pendingFallbackFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
-      _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+      _recomputeVisibleMarkers(allowFallbackAutoFit: true);
     });
   }
 

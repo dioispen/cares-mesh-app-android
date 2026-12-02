@@ -304,27 +304,73 @@ class ViewportMarkerSelector {
     required double viewportHeight,
     double minZoom = 10.0,
     double maxZoom = 15.0,
+    List<(double latitude, double longitude)> extraPoints = const [],
   }) {
     if (shelters.isEmpty) {
       throw ArgumentError.value(shelters, 'shelters', 'Must not be empty');
     }
+    for (final (lat, lon) in extraPoints) {
+      validateCoordinates(lat, lon);
+    }
 
     final nearest = shelters.first.location;
-    final lowZoom = minZoom.round();
-    final highZoom = math.max(lowZoom, maxZoom.round());
+    final (fallbackLat, fallbackLon) = extraPoints.isNotEmpty
+        ? extraPoints.first
+        : (nearest.latitude, nearest.longitude);
+    final lowZoom = minZoom.ceil();
+    final highZoom = math.max(lowZoom, maxZoom.floor());
 
     if (viewportWidth <= 0 || viewportHeight <= 0) {
       return ViewportCameraTarget(
-        latitude: nearest.latitude,
-        longitude: nearest.longitude,
+        latitude: fallbackLat,
+        longitude: fallbackLon,
         zoom: lowZoom.toDouble(),
       );
     }
 
-    if (shelters.length == 1) {
+    final allPoints = <(double, double)>[
+      ...extraPoints,
+      for (final shelter in shelters)
+        (shelter.location.latitude, shelter.location.longitude),
+    ];
+    final fitAll = _fitPointsToViewport(
+      allPoints,
+      viewportWidth: viewportWidth,
+      viewportHeight: viewportHeight,
+      lowZoom: lowZoom,
+      highZoom: highZoom,
+    );
+    if (fitAll != null) return fitAll;
+
+    if (extraPoints.isNotEmpty && shelters.length > 1) {
+      final fitNearest = _fitPointsToViewport(
+        [...extraPoints, (nearest.latitude, nearest.longitude)],
+        viewportWidth: viewportWidth,
+        viewportHeight: viewportHeight,
+        lowZoom: lowZoom,
+        highZoom: highZoom,
+      );
+      if (fitNearest != null) return fitNearest;
+    }
+
+    return ViewportCameraTarget(
+      latitude: fallbackLat,
+      longitude: fallbackLon,
+      zoom: lowZoom.toDouble(),
+    );
+  }
+
+  static ViewportCameraTarget? _fitPointsToViewport(
+    List<(double latitude, double longitude)> points, {
+    required double viewportWidth,
+    required double viewportHeight,
+    required int lowZoom,
+    required int highZoom,
+  }) {
+    if (points.length == 1) {
       return ViewportCameraTarget(
-        latitude: nearest.latitude,
-        longitude: nearest.longitude,
+        latitude: points.first.$1,
+        longitude: points.first.$2,
         zoom: highZoom.toDouble(),
       );
     }
@@ -333,11 +379,11 @@ class ViewportMarkerSelector {
     var maxY = double.negativeInfinity;
     final longitudes = <double>[];
 
-    for (final shelter in shelters) {
-      final y = mercatorY(shelter.location.latitude);
+    for (final (latitude, longitude) in points) {
+      final y = mercatorY(latitude);
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
-      longitudes.add(normalizeLongitude(shelter.location.longitude));
+      longitudes.add(normalizeLongitude(longitude));
     }
 
     final spanY = maxY - minY;
@@ -378,11 +424,7 @@ class ViewportMarkerSelector {
       }
     }
 
-    return ViewportCameraTarget(
-      latitude: nearest.latitude,
-      longitude: nearest.longitude,
-      zoom: lowZoom.toDouble(),
-    );
+    return null;
   }
 }
 
