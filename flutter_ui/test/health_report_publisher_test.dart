@@ -958,5 +958,198 @@ void main() {
       expect(env['medicalInfo'], '氣喘');
       expect(env['survey'], isNull);
     });
+
+    test('伺服器讀取永不完成時，舉起 SOS 只讀本機快取並立即廣播，帶著快取的狀況調查', () async {
+      final hangingStore = _HangingServerStore(
+        cachedDetail: {
+          'reporterId': 'alice',
+          'status': '重傷',
+          'description': '四肢骨折、擦傷',
+          'survey': {
+            'mobility': '無法移動',
+            'location': '家中',
+            'companions': 1,
+            'housing': '嚴重損壞，暫時無法居住',
+            'needs': ['醫療協助'],
+          },
+        },
+        cachedSensitive: {
+          'surveySensitive': {
+            'vulnerable': ['幼童'],
+            'selfVulnerable': ['長者'],
+            'notes': '受困二樓',
+          },
+        },
+      );
+      await OwnStatusCache.save('alice', '重傷', '四肢骨折、擦傷');
+      final offlinePublisher = HealthReportPublisher(
+        store: hangingStore,
+        uploadTimeout: const Duration(milliseconds: 200),
+        broadcast:
+            ({
+              required String reporterHandle,
+              required String status,
+              required double? lat,
+              required double? lng,
+              required bool sos,
+              required DateTime reportTime,
+              required AdminEnvelopeFields adminEnvelope,
+            }) async {
+              broadcasts.add((
+                handle: reporterHandle,
+                status: status,
+                lat: lat,
+                lng: lng,
+                sos: sos,
+                reportTime: reportTime,
+                adminEnvelope: adminEnvelope,
+              ));
+            },
+      );
+
+      var settled = false;
+      final raising = offlinePublisher.raiseSos(userWithMedical).whenComplete(() => settled = true);
+      await pumpEventQueue();
+
+      // 在上傳逾時計時器到期之前，廣播已經立刻送出，絕不等待伺服器。
+      expect(settled, isFalse);
+      expect(broadcasts, hasLength(1));
+      expect(hangingStore.cacheReadCount, 1);
+      final surveyMap = broadcasts.single.adminEnvelope.toBridgeMap()['survey'] as Map;
+      expect(surveyMap['injuries'], ['四肢骨折', '擦傷']);
+      expect(surveyMap['mobility'], '無法移動');
+      expect(surveyMap['notes'], '受困二樓');
+
+      final sent = await raising;
+      expect(sent.delivery.broadcastFailure, isNull);
+      expect(sent.delivery.uploadQueued, isTrue);
+    });
+
+    test('伺服器讀取永不完成且本機快取拋錯時，舉起 SOS 仍立即廣播且 survey 為 null', () async {
+      final hangingStore = _HangingServerStore(cacheError: StateError('cache unavailable'));
+      final offlinePublisher = HealthReportPublisher(
+        store: hangingStore,
+        uploadTimeout: const Duration(milliseconds: 200),
+        broadcast:
+            ({
+              required String reporterHandle,
+              required String status,
+              required double? lat,
+              required double? lng,
+              required bool sos,
+              required DateTime reportTime,
+              required AdminEnvelopeFields adminEnvelope,
+            }) async {
+              broadcasts.add((
+                handle: reporterHandle,
+                status: status,
+                lat: lat,
+                lng: lng,
+                sos: sos,
+                reportTime: reportTime,
+                adminEnvelope: adminEnvelope,
+              ));
+            },
+      );
+
+      var settled = false;
+      final raising = offlinePublisher.raiseSos(userWithMedical).whenComplete(() => settled = true);
+      await pumpEventQueue();
+
+      expect(settled, isFalse);
+      expect(broadcasts, hasLength(1));
+      expect(hangingStore.cacheReadCount, 1);
+      expect(broadcasts.single.adminEnvelope.survey, isNull);
+      expect(broadcasts.single.adminEnvelope.toBridgeMap()['survey'], isNull);
+
+      final sent = await raising;
+      expect(sent.delivery.failed, isFalse);
+      expect(sent.delivery.broadcastFailure, isNull);
+      expect(sent.delivery.uploadQueued, isTrue);
+    });
+
+    test('表單送出直接用表單調查並立即廣播，不讀快取也不等伺服器', () async {
+      final hangingStore = _HangingServerStore(cacheError: StateError('should not read cache'));
+      final offlinePublisher = HealthReportPublisher(
+        store: hangingStore,
+        uploadTimeout: const Duration(milliseconds: 200),
+        broadcast:
+            ({
+              required String reporterHandle,
+              required String status,
+              required double? lat,
+              required double? lng,
+              required bool sos,
+              required DateTime reportTime,
+              required AdminEnvelopeFields adminEnvelope,
+            }) async {
+              broadcasts.add((
+                handle: reporterHandle,
+                status: status,
+                lat: lat,
+                lng: lng,
+                sos: sos,
+                reportTime: reportTime,
+                adminEnvelope: adminEnvelope,
+              ));
+            },
+      );
+
+      var settled = false;
+      final submitting = offlinePublisher
+          .submitSurvey(userWithMedical, status: '重傷', survey: sampleSurvey)
+          .whenComplete(() => settled = true);
+      await pumpEventQueue();
+
+      expect(settled, isFalse);
+      expect(broadcasts, hasLength(1));
+      expect(hangingStore.cacheReadCount, 0);
+      final surveyMap = broadcasts.single.adminEnvelope.toBridgeMap()['survey'] as Map;
+      expect(surveyMap['injuries'], ['四肢骨折', '擦傷']);
+      expect(surveyMap['mobility'], '需要協助才能移動');
+      expect(surveyMap['notes'], '家中長者需要降血壓藥');
+
+      final sent = await submitting;
+      expect(sent.delivery.broadcastFailure, isNull);
+      expect(sent.delivery.uploadQueued, isTrue);
+    });
   });
+}
+
+/// 模擬離線時伺服器讀取永遠不會完成的 [HealthReportStore]，驗證 SOS 只碰本機快取、絕不等網路。
+class _HangingServerStore implements HealthReportStore {
+  _HangingServerStore({
+    this.cachedDetail,
+    this.cachedSensitive,
+    this.cacheError,
+  });
+
+  final Map<String, dynamic>? cachedDetail;
+  final Map<String, dynamic>? cachedSensitive;
+  final Object? cacheError;
+  int cacheReadCount = 0;
+
+  @override
+  Future<Map<String, dynamic>?> readOwnDetail(String uid) => Completer<Map<String, dynamic>?>().future;
+
+  @override
+  Future<Map<String, dynamic>?> readOwnSensitive(String uid) => Completer<Map<String, dynamic>?>().future;
+
+  @override
+  Future<({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive})> readCachedOwnReport(String uid) async {
+    cacheReadCount++;
+    if (cacheError != null) throw cacheError!;
+    return (detail: cachedDetail, sensitive: cachedSensitive);
+  }
+
+  @override
+  Stream<Map<String, dynamic>?> watchOwnDetail(String uid) => const Stream.empty();
+
+  @override
+  Future<void> write(
+    String uid, {
+    required Map<String, Object?> detail,
+    required Map<String, Object?> sensitive,
+    required bool mergeSensitive,
+  }) => Completer<void>().future;
 }

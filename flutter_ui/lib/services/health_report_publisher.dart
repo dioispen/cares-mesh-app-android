@@ -23,6 +23,10 @@ abstract interface class HealthReportStore {
   /// 自己的 `health_report_sensitive` 文件；讀不到（離線、還沒回報過）時回傳 null。
   Future<Map<String, dynamic>?> readOwnSensitive(String uid);
 
+  /// 只從本機快取（Firestore `Source.cache`）讀自己的兩份文件，絕不連網、絕不等待伺服器逾時。
+  /// 供舉起／撤回 SOS 組 Admin Envelope 時沿用上一次的狀況調查；快取沒有或讀不到時該份回傳 null。
+  Future<({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive})> readCachedOwnReport(String uid);
+
   /// 監聽自己的 `health_reports` 文件；文件不存在時收到 null。
   Stream<Map<String, dynamic>?> watchOwnDetail(String uid);
 
@@ -62,19 +66,32 @@ class _FirestoreHealthReportStore implements HealthReportStore {
 
   @override
   Future<Map<String, dynamic>?> readOwnSensitive(String uid) async {
-    final ref = _db.collection('health_report_sensitive').doc(uid);
-    for (final read in [
-      () => ref.get().timeout(const Duration(seconds: 5)),
-      () => ref.get(const GetOptions(source: Source.cache)),
-    ]) {
+    try {
+      final doc = await _db.collection('health_report_sensitive').doc(uid).get().timeout(const Duration(seconds: 5));
+      return doc.data();
+    } catch (e) {
+      debugPrint('own sensitive survey unavailable: $e');
+      return null;
+    }
+  }
+
+  @override
+  Future<({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive})> readCachedOwnReport(String uid) async {
+    Future<Map<String, dynamic>?> readCached(String collection) async {
       try {
-        final doc = await read();
+        final doc = await _db.collection(collection).doc(uid).get(const GetOptions(source: Source.cache));
         return doc.data();
       } catch (e) {
-        debugPrint('own sensitive survey unavailable: $e');
+        debugPrint('cached $collection unavailable: $e');
+        return null;
       }
     }
-    return null;
+
+    final (detail, sensitive) = await (
+      readCached('health_reports'),
+      readCached('health_report_sensitive'),
+    ).wait;
+    return (detail: detail, sensitive: sensitive);
   }
 
   @override
@@ -251,7 +268,10 @@ class HealthReportPublisher {
       final survey = (await _store.readOwnSensitive(uid))?['surveySensitive'];
       // 讀的這段時間又送出過調查的話，這份已經是舊的。
       if (survey is! Map || controller.isClosed || !identical(_ownSensitiveSurvey[uid], before)) return;
-      _ownSensitiveSurvey[uid] = Map<String, dynamic>.from(survey);
+      final map = Map<String, dynamic>.from(survey);
+      _ownSensitiveSurvey[uid] = map;
+      // 即使 detail 還沒到，也先用已知的 Sensitive Tier 預熱 _lastSurvey，等 detail 到了會再完整合併。
+      _lastSurvey.putIfAbsent(uid, () => HealthSurvey.fromMaps(sensitive: map));
       emit();
     }
 
@@ -481,14 +501,23 @@ class HealthReportPublisher {
     return (sos: await SosStore.load(uid), status: last.status, subInjury: last.subInjury);
   }
 
-  /// 取得 [uid] 上一次的狀況調查：先看記憶體快取，沒有時由 [_store]（含離線快取）讀取兩份文件並合併。
-  /// 從未填過調查或未登入（[uid] 為空）且沒有本機紀錄時回傳 null。
+  /// 取得 [uid] 上一次的狀況調查：先看記憶體快取，沒有時只讀 Firestore 本機快取（絕不碰網路，
+  /// 不拖慢離線 SOS）。快取沒有、未登入或讀取失敗一律回傳 null（`presence` bit1 = 0），絕不擋住 SOS。
   Future<HealthSurvey?> _loadLastSurvey(String uid) async {
     final cached = _actions[uid]?.latestSurvey ?? _lastSurvey[uid];
     if (cached != null) return cached;
     if (uid.isEmpty) return null;
 
-    final (detail, sensitive) = await (_store.readOwnDetail(uid), _store.readOwnSensitive(uid)).wait;
+    final ({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive}) local;
+    try {
+      local = await _store.readCachedOwnReport(uid);
+    } catch (e) {
+      debugPrint('cached own survey read failed: $e');
+      return null;
+    }
+
+    final detail = local.detail;
+    final sensitive = local.sensitive;
     final ownDetail = detail != null && (detail['reporterId'] == null || detail['reporterId'] == uid) ? detail : null;
     final hasDetailSurvey = ownDetail?['survey'] is Map;
     final hasSensitiveSurvey = sensitive?['surveySensitive'] is Map;
@@ -548,6 +577,16 @@ class HealthReportPublisher {
         throw StateError('尚未登入');
       }
       final doc = await _store.readOwnDetail(uid);
+      if (_lastSurvey[uid] == null &&
+          doc != null &&
+          (doc['reporterId'] == null || doc['reporterId'] == uid) &&
+          doc['survey'] is Map) {
+        _lastSurvey[uid] = HealthSurvey.fromMaps(
+          description: doc['description'] as String?,
+          detail: Map<String, dynamic>.from(doc['survey'] as Map),
+          sensitive: _ownSensitiveSurvey[uid],
+        );
+      }
       final write = cloudWrite(
         report,
         doc == null
