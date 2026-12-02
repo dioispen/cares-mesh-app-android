@@ -44,7 +44,7 @@ data class HealthReportPayload(
     /** Reporter 是否正舉著 SOS（見 GLOSSARY.md 的 SOS）。 */
     val sos: Boolean = false,
     /** 尾端固定 [ADMIN_ENVELOPE_BYTES] bytes 的 Admin Envelope，原樣保留、不解密。 */
-    val adminEnvelope: ByteArray = noKeyAdminEnvelope()
+    val adminEnvelope: ByteArray
 ) {
 
     init {
@@ -165,7 +165,7 @@ data class HealthReportPayload(
             lng: Double?,
             reportTimeMillis: Long,
             sos: Boolean = false,
-            adminEnvelope: ByteArray = noKeyAdminEnvelope()
+            adminEnvelope: ByteArray
         ): HealthReportPayload {
             require(HANDLE_REGEX.matches(reporterHandle)) {
                 "reporterHandle 必須是 ${HANDLE_BYTES * 2} 個十六進位字元"

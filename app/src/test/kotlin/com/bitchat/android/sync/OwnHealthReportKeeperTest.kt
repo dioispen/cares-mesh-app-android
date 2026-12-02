@@ -2,12 +2,15 @@ package com.bitchat.android.sync
 
 import android.os.Build
 import com.bitchat.android.model.RequestSyncPacket
+import com.bitchat.android.protocol.AdminEnvelope
+import com.bitchat.android.protocol.AdminEnvelopeFields
 import com.bitchat.android.protocol.BitchatPacket
 import com.bitchat.android.protocol.HealthReportPayload
 import com.bitchat.android.protocol.HealthStatus
 import com.bitchat.android.protocol.MessageType
 import com.bitchat.android.protocol.SpecialRecipients
 import com.bitchat.android.service.HealthReportBroadcast
+import com.bitchat.android.testsupport.TestAdminEnvelopeOpener
 import com.bitchat.android.util.AppConstants
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,8 +59,13 @@ class OwnHealthReportKeeperTest {
     private fun keeper(peerID: String = myPeerID) = OwnHealthReportKeeper(peerID, store, nowMs = { now })
 
     @Test
-    fun `gives back after a restart the very packet that was signed and broadcast`() = runBlocking {
-        val sent = signed(healthReport(myPeerID, now - 1_000))
+    fun `gives back after a restart the very packet and sealed Admin Envelope that was broadcast`() = runBlocking {
+        val sealedEnvelope = AdminEnvelope.seal(
+            fields = AdminEnvelopeFields(uid = "uid-kept", name = "陳小明", phone = "0912345678"),
+            reporterHandle = hex("abcdef012345"),
+            keyTable = TestAdminEnvelopeOpener.TEST_KEY_TABLE_1
+        )
+        val sent = signed(healthReport(myPeerID, now - 1_000, adminEnvelope = sealedEnvelope))
         keeper().keep(sent)
 
         val restored = keeper().latest()
@@ -66,6 +74,9 @@ class OwnHealthReportKeeperTest {
         assertEquals(PacketIdUtil.computeIdHex(sent), PacketIdUtil.computeIdHex(restored!!))
         assertArrayEquals(sent.toBinaryData(padding = false), restored.toBinaryData(padding = false))
         assertTrue(verifies(restored))
+        val decoded = HealthReportPayload.decode(restored.payload.copyOfRange(1, restored.payload.size))!!
+        assertArrayEquals(sealedEnvelope, decoded.adminEnvelope)
+        assertEquals("uid-kept", TestAdminEnvelopeOpener.open(decoded.adminEnvelope, hex("abcdef012345")).uid)
     }
 
     @Test
@@ -282,7 +293,8 @@ class OwnHealthReportKeeperTest {
         sender: String,
         timestamp: Long,
         status: Int = 1,
-        recipient: ByteArray? = null
+        recipient: ByteArray? = null,
+        adminEnvelope: ByteArray = HealthReportPayload.noKeyAdminEnvelope()
     ): BitchatPacket = HealthReportBroadcast
         .packet(
             sender,
@@ -290,7 +302,8 @@ class OwnHealthReportKeeperTest {
                 reporterHandle = "abcdef012345",
                 status = HealthStatus.fromWire(status.toByte())!!,
                 location = null,
-                reportTimeMillis = timestamp
+                reportTimeMillis = timestamp,
+                adminEnvelope = adminEnvelope
             ).encode(),
             timestamp = timestamp
         )

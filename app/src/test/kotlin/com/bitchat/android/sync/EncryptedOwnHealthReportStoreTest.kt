@@ -75,7 +75,8 @@ class EncryptedOwnHealthReportStoreTest {
             reporterHandle = "abcdef012345",
             status = HealthStatus.MINOR,
             location = null,
-            reportTimeMillis = now - 1_000
+            reportTimeMillis = now - 1_000,
+            adminEnvelope = HealthReportPayload.noKeyAdminEnvelope()
         ).encode()
         val sent = HealthReportBroadcast.packet(myPeerID, payload, timestamp = now - 1_000)
             .copy(signature = ByteArray(64) { 7 })

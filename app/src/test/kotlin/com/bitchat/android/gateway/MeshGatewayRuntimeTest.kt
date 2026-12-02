@@ -187,7 +187,14 @@ class MeshGatewayRuntimeTest {
         senderID = ByteArray(8) { (it + 1).toByte() },
         timestamp = reportTimeMs.toULong(),
         payload = byteArrayOf(BroadcastContentTag.HEALTH_REPORT.value) +
-            HealthReportPayload("abcdef012345", HealthStatus.SEVERE, ReportLocation(250_330_000, 1_215_654_000), reportTimeMs, sos = true).encode(),
+            HealthReportPayload(
+                "abcdef012345",
+                HealthStatus.SEVERE,
+                ReportLocation(250_330_000, 1_215_654_000),
+                reportTimeMs,
+                sos = true,
+                adminEnvelope = HealthReportPayload.noKeyAdminEnvelope()
+            ).encode(),
         signature = ByteArray(64) { 7 },
         ttl = 3u
     )

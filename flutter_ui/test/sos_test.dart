@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/models/health_report_delivery.dart';
+import 'package:flutter_ui/models/health_survey.dart';
 import 'package:flutter_ui/models/user.dart';
 import 'package:flutter_ui/screens/sos_screen.dart' show sosDeliveryMessage;
 import 'package:flutter_ui/services/sos.dart';
@@ -347,6 +348,53 @@ void main() {
       const d = HealthReportDelivery(withLocation: false, uploadQueued: true);
 
       expect(sosDeliveryMessage(d), '附近裝置已收到求救，雲端尚未上傳，恢復連線後會自動送出。沒有附上位置，請設法告知所在地。');
+    });
+  });
+
+  group('sosAdminEnvelopeSurvey：舉起或撤回 SOS 時沿用上一次的狀況調查', () {
+    const previous = HealthSurvey(
+      injuries: ['四肢骨折', '擦傷'],
+      mobility: '需要協助才能移動',
+      location: '家中',
+      companions: 2,
+      housing: '輕微損壞，仍可居住',
+      needs: ['飲用水'],
+      vulnerable: ['長者'],
+      selfVulnerable: ['慢性病患'],
+      notes: '需要藥物',
+    );
+
+    test('沒有填過調查時回傳 null', () {
+      expect(sosAdminEnvelopeSurvey(null, '未宣告'), isNull);
+      expect(sosAdminEnvelopeSurvey(null, '安全'), isNull);
+    });
+
+    test('Status 維持重傷時保留全部傷勢與調查欄位', () {
+      final result = sosAdminEnvelopeSurvey(previous, '重傷')!;
+      expect(result.injuries, ['四肢骨折', '擦傷']);
+      expect(result.mobility, '需要協助才能移動');
+      expect(result.notes, '需要藥物');
+    });
+
+    test('Status 為輕傷時只保留輕傷選項', () {
+      final result = sosAdminEnvelopeSurvey(previous, '輕傷')!;
+      expect(result.injuries, ['擦傷']);
+      expect(result.notes, '需要藥物');
+    });
+
+    test('Status 為安全或未宣告時清掉傷勢、保留其餘調查欄位', () {
+      for (final status in ['安全', '未宣告']) {
+        final result = sosAdminEnvelopeSurvey(previous, status)!;
+        expect(result.injuries, isEmpty, reason: status);
+        expect(result.mobility, '需要協助才能移動', reason: status);
+        expect(result.location, '家中', reason: status);
+        expect(result.companions, 2, reason: status);
+        expect(result.housing, '輕微損壞，仍可居住', reason: status);
+        expect(result.needs, ['飲用水'], reason: status);
+        expect(result.vulnerable, ['長者'], reason: status);
+        expect(result.selfVulnerable, ['慢性病患'], reason: status);
+        expect(result.notes, '需要藥物', reason: status);
+      }
     });
   });
 }

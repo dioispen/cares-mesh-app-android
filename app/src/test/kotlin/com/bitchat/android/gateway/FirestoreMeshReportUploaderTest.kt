@@ -96,7 +96,14 @@ class FirestoreMeshReportUploaderTest {
         location: ReportLocation? = ReportLocation(250_330_000, 1_215_654_000),
         announcement: ByteArray? = announce
     ) = GatewayReport(
-        payload = HealthReportPayload("abcdef012345", status, location, 1_700_000_000_000L, sos),
+        payload = HealthReportPayload(
+            "abcdef012345",
+            status,
+            location,
+            1_700_000_000_000L,
+            sos,
+            adminEnvelope = HealthReportPayload.noKeyAdminEnvelope()
+        ),
         senderPeerID = "0102030405060708",
         rawPacket = raw,
         announcement = announcement

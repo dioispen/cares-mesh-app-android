@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/bridge/bitchat_bridge.dart';
+import 'package:flutter_ui/models/admin_envelope_fields.dart';
 import 'package:flutter_ui/models/field_caps.dart';
 import 'package:flutter_ui/models/health_survey.dart';
 import 'package:flutter_ui/models/user.dart';
@@ -26,8 +27,16 @@ final _user = AppUser(
   registeredAt: DateTime(2024),
 );
 
-/// 一份交給 mesh 的 Broadcast Tier。
-typedef _Broadcast = ({String handle, String status, double? lat, double? lng, bool sos, DateTime reportTime});
+/// 一份交給 mesh 的 Health Report（Broadcast Tier ＋ Admin Envelope 明文欄位）。
+typedef _Broadcast = ({
+  String handle,
+  String status,
+  double? lat,
+  double? lng,
+  bool sos,
+  DateTime reportTime,
+  AdminEnvelopeFields adminEnvelope,
+});
 
 void main() {
   late InMemoryHealthReportStore store;
@@ -53,11 +62,20 @@ void main() {
           required double? lng,
           required bool sos,
           required DateTime reportTime,
+          required AdminEnvelopeFields adminEnvelope,
         }) async {
           final error = broadcastError;
           if (error != null) throw error;
           if (broadcastGates.isNotEmpty) await broadcastGates.removeAt(0).future;
-          broadcasts.add((handle: reporterHandle, status: status, lat: lat, lng: lng, sos: sos, reportTime: reportTime));
+          broadcasts.add((
+            handle: reporterHandle,
+            status: status,
+            lat: lat,
+            lng: lng,
+            sos: sos,
+            reportTime: reportTime,
+            adminEnvelope: adminEnvelope,
+          ));
         },
   );
 
@@ -772,6 +790,173 @@ void main() {
         expect(write.data['emergencyContactRelation'], '表哥的鄰');
       }
       expect((store.sensitive['surveySensitive'] as Map)['notes'], '說' * 300);
+    });
+
+    test('廣播給 Kotlin 的 Admin Envelope 帶原值與去空白後的補充說明，讓 Kotlin 截斷並設截斷旗標', () async {
+      await publisher.submitSurvey(
+        overlongUser,
+        status: '輕傷',
+        survey: HealthSurvey(notes: '  a${'說' * 25}  '),
+      );
+
+      final envMap = broadcasts.single.adminEnvelope.toBridgeMap();
+      expect(envMap['name'], overlongUser.name);
+      expect(envMap['area'], overlongUser.area);
+      expect(envMap['phone'], overlongUser.phone);
+      expect(envMap['medicalInfo'], overlongUser.medicalInfo);
+      expect(envMap['emergencyContactName'], overlongUser.emergencyContactName);
+      expect(envMap['emergencyContactPhone'], overlongUser.emergencyContactPhone);
+      expect(envMap['emergencyContactRelation'], overlongUser.emergencyContactRelation);
+      expect((envMap['survey'] as Map)['notes'], 'a${'說' * 25}');
+    });
+  });
+
+  group('Admin Envelope 明文欄位（ADR-0015、ADMIN_ENVELOPE_V1 第 5 節）', () {
+    final userWithMedical = AppUser(
+      id: 'alice',
+      name: '陳小明',
+      phone: '0912-345-678',
+      area: '台北市中正區',
+      emergencyContactName: '陳大明',
+      emergencyContactPhone: '0987-654-321',
+      emergencyContactRelation: '父親',
+      bloodType: 'O 型',
+      medicalInfo: '高血壓',
+      registeredAt: DateTime(2024),
+    );
+
+    const sampleSurvey = HealthSurvey(
+      injuries: ['四肢骨折', '擦傷'],
+      mobility: '需要協助才能移動',
+      location: '家中',
+      companions: 2,
+      housing: '輕微損壞，仍可居住',
+      needs: ['飲用水', '醫療協助'],
+      vulnerable: ['長者'],
+      selfVulnerable: ['慢性病患'],
+      notes: '  家中長者需要降血壓藥  ',
+    );
+
+    test('表單送出：個人檔案與表單調查全部帶進 Admin Envelope', () async {
+      await publisher.submitSurvey(userWithMedical, status: '重傷', survey: sampleSurvey, lat: 25.0, lng: 121.5);
+
+      final env = broadcasts.single.adminEnvelope.toBridgeMap();
+      expect(env, {
+        'uid': 'alice',
+        'name': '陳小明',
+        'area': '台北市中正區',
+        'phone': '0912-345-678',
+        'bloodType': 'O 型',
+        'medicalInfo': '高血壓',
+        'emergencyContactName': '陳大明',
+        'emergencyContactPhone': '0987-654-321',
+        'emergencyContactRelation': '父親',
+        'survey': {
+          'injuries': ['四肢骨折', '擦傷'],
+          'mobility': '需要協助才能移動',
+          'location': '家中',
+          'companions': 2,
+          'housing': '輕微損壞，仍可居住',
+          'needs': ['飲用水', '醫療協助'],
+          'vulnerable': ['長者'],
+          'selfVulnerable': ['慢性病患'],
+          'notes': '家中長者需要降血壓藥',
+        },
+      });
+    });
+
+    test('舉起 SOS、補位置與撤回 SOS：沿用上一次的狀況調查，撤回成安全時清掉傷勢', () async {
+      await publisher.submitSurvey(userWithMedical, status: '重傷', survey: sampleSurvey);
+
+      await publisher.raiseSos(userWithMedical);
+      final raisedEnv = broadcasts.last.adminEnvelope.toBridgeMap();
+      expect((raisedEnv['survey'] as Map)['injuries'], ['四肢骨折', '擦傷']);
+      expect((raisedEnv['survey'] as Map)['mobility'], '需要協助才能移動');
+      expect((raisedEnv['survey'] as Map)['notes'], '家中長者需要降血壓藥');
+
+      // 補位置時內容不變，送出相同的 Admin Envelope 欄位讓 Kotlin 沿用上一份密文
+      await publisher.addSosLocation(userWithMedical, lat: 25.033, lng: 121.5654);
+      expect(broadcasts.last.adminEnvelope.toBridgeMap(), raisedEnv);
+
+      // 撤回 SOS → Status 變「安全」，後端清掉 description，Admin Envelope 同步清掉 injuries 但保留其餘調查
+      await publisher.withdrawSos(userWithMedical);
+      final withdrawnSurvey = broadcasts.last.adminEnvelope.toBridgeMap()['survey'] as Map;
+      expect(withdrawnSurvey['injuries'], isEmpty);
+      expect(withdrawnSurvey['mobility'], '需要協助才能移動');
+      expect(withdrawnSurvey['notes'], '家中長者需要降血壓藥');
+    });
+
+    test('重啟後記憶體沒有紀錄時，舉起 SOS 從後端／離線快取還原上一次的狀況調查', () async {
+      store.detail = {
+        'reporterId': 'alice',
+        'status': '重傷',
+        'description': '四肢骨折、擦傷',
+        'survey': {
+          'mobility': '無法移動',
+          'location': '家中',
+          'companions': 1,
+          'housing': '嚴重損壞，暫時無法居住',
+          'needs': ['醫療協助'],
+        },
+      };
+      store.sensitive = {
+        'surveySensitive': {
+          'vulnerable': ['幼童'],
+          'selfVulnerable': ['長者'],
+          'notes': '受困二樓',
+        },
+      };
+      await OwnStatusCache.save('alice', '重傷', '四肢骨折、擦傷');
+
+      await publisher.raiseSos(userWithMedical);
+
+      final surveyMap = broadcasts.single.adminEnvelope.toBridgeMap()['survey'] as Map;
+      expect(surveyMap['injuries'], ['四肢骨折', '擦傷']);
+      expect(surveyMap['mobility'], '無法移動');
+      expect(surveyMap['location'], '家中');
+      expect(surveyMap['companions'], 1);
+      expect(surveyMap['housing'], '嚴重損壞，暫時無法居住');
+      expect(surveyMap['needs'], ['醫療協助']);
+      expect(surveyMap['vulnerable'], ['幼童']);
+      expect(surveyMap['selfVulnerable'], ['長者']);
+      expect(surveyMap['notes'], '受困二樓');
+    });
+
+    test('從未填過狀況調查時，舉起與撤回 SOS 的 survey 為 null（presence bit1 = 0）', () async {
+      await publisher.raiseSos(userWithMedical);
+      expect(broadcasts.single.adminEnvelope.survey, isNull);
+      expect(broadcasts.single.adminEnvelope.toBridgeMap()['survey'], isNull);
+
+      await publisher.withdrawSos(userWithMedical);
+      expect(broadcasts.last.adminEnvelope.survey, isNull);
+    });
+
+    test('未登入（uid 為空）時 uid 留空、其餘本機欄位照填，藍牙回報照常送出', () async {
+      final signedOut = AppUser(
+        id: '',
+        name: '林小美',
+        phone: '0911-222-333',
+        area: '南投縣埔里鎮',
+        emergencyContactName: '林大強',
+        emergencyContactPhone: '0922-333-444',
+        emergencyContactRelation: '配偶',
+        bloodType: 'B 型',
+        medicalInfo: '氣喘',
+        registeredAt: DateTime(2024),
+      );
+
+      final sent = await publisher.raiseSos(signedOut, lat: 23.97, lng: 120.97);
+
+      expect(sent.delivery.failed, isFalse);
+      expect(sent.delivery.broadcastFailure, isNull);
+      expect(store.detailWrites, isEmpty);
+      final env = broadcasts.single.adminEnvelope.toBridgeMap();
+      expect(env['uid'], isNull);
+      expect(env['name'], '林小美');
+      expect(env['phone'], '0911-222-333');
+      expect(env['bloodType'], 'B 型');
+      expect(env['medicalInfo'], '氣喘');
+      expect(env['survey'], isNull);
     });
   });
 }

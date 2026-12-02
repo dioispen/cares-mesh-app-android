@@ -485,7 +485,14 @@ class MeshGatewayTest {
         sos: Boolean = true,
         rawPacket: ByteArray = byteArrayOf(0x01, 0x30)
     ) = GatewayReport(
-        payload = HealthReportPayload(handle, HealthStatus.SEVERE, ReportLocation(250_330_000, 1_215_654_000), reportTimeMs, sos),
+        payload = HealthReportPayload(
+            handle,
+            HealthStatus.SEVERE,
+            ReportLocation(250_330_000, 1_215_654_000),
+            reportTimeMs,
+            sos,
+            adminEnvelope = HealthReportPayload.noKeyAdminEnvelope()
+        ),
         senderPeerID = "0102030405060708",
         rawPacket = rawPacket,
         announcement = null
