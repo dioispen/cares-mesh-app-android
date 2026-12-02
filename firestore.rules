@@ -69,6 +69,14 @@ service cloud.firestore {
           || data[field] == null
           || (data[field] is string && data[field].toUtf8().size() <= maxBytes);
     }
+    // update 只檢查這次寫入有改動的欄位，未碰到的既有超長舊資料維持原樣，才不會擋下 SOS 等 merge 寫入。
+    function fieldChanged(after, before, field) {
+      return after.diff(before).affectedKeys().hasAny([field]);
+    }
+    function utf8MaxBytesIfChanged(after, before, field, maxBytes) {
+      return !fieldChanged(after, before, field)
+          || utf8MaxBytes(after, field, maxBytes);
+    }
     function detailSurveyKeys() {
       return ['mobility', 'location', 'companions', 'housing', 'needs'];
     }
@@ -113,6 +121,10 @@ service cloud.firestore {
         return utf8MaxBytes(data, 'name', 18)
             && utf8MaxBytes(data, 'area', 30);
       }
+      function validDetailFieldCapsOnUpdate(after, before) {
+        return utf8MaxBytesIfChanged(after, before, 'name', 18)
+            && utf8MaxBytesIfChanged(after, before, 'area', 30);
+      }
 
       allow read: if request.auth != null;
       // 一人一筆：文件 ID 必須是自己的 uid。只檢查 reporterId 的話，任何人都能先建立
@@ -133,7 +145,7 @@ service cloud.firestore {
                     && request.resource.data.keys().hasOnly(detailTierKeys())
                     && sosIsBool()
                     && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
-                    && validDetailFieldCaps(request.resource.data);
+                    && validDetailFieldCapsOnUpdate(request.resource.data, resource.data);
       allow delete: if request.auth != null
                     && resource.data.reporterId == request.auth.uid;
 
@@ -180,16 +192,39 @@ service cloud.firestore {
       function task() {
         return get(/databases/$(database)/documents/health_reports/$(uid)).data;
       }
+      function sensitiveTierBase() {
+        return request.auth != null
+            && uid == request.auth.uid
+            && request.resource.data.reporterId == request.auth.uid
+            && request.resource.data.keys().hasOnly(
+                 ['reporterId', 'phone', 'bloodType', 'medicalInfo',
+                  'emergencyContactName', 'emergencyContactPhone',
+                  'emergencyContactRelation', 'surveySensitive'])
+            && mapFieldHasOnly(request.resource.data, 'surveySensitive',
+                               sensitiveSurveyKeys());
+      }
+      function validSurveySensitiveNotes(data) {
+        return !('surveySensitive' in data)
+            || data.surveySensitive == null
+            || (data.surveySensitive is map
+                && utf8MaxBytes(data.surveySensitive, 'notes', 75));
+      }
       function validSensitiveFieldCaps(data) {
         return utf8MaxBytes(data, 'phone', 16)
             && utf8MaxBytes(data, 'medicalInfo', 60)
             && utf8MaxBytes(data, 'emergencyContactName', 18)
             && utf8MaxBytes(data, 'emergencyContactPhone', 16)
             && utf8MaxBytes(data, 'emergencyContactRelation', 12)
-            && (!('surveySensitive' in data)
-                || data.surveySensitive == null
-                || (data.surveySensitive is map
-                    && utf8MaxBytes(data.surveySensitive, 'notes', 75)));
+            && validSurveySensitiveNotes(data);
+      }
+      function validSensitiveFieldCapsOnUpdate(after, before) {
+        return utf8MaxBytesIfChanged(after, before, 'phone', 16)
+            && utf8MaxBytesIfChanged(after, before, 'medicalInfo', 60)
+            && utf8MaxBytesIfChanged(after, before, 'emergencyContactName', 18)
+            && utf8MaxBytesIfChanged(after, before, 'emergencyContactPhone', 16)
+            && utf8MaxBytesIfChanged(after, before, 'emergencyContactRelation', 12)
+            && (!fieldChanged(after, before, 'surveySensitive')
+                || validSurveySensitiveNotes(after));
       }
 
       allow read: if request.auth != null
@@ -197,16 +232,10 @@ service cloud.firestore {
                       || (isRescuer()
                           && task().get('taskStatus', 'waiting') == 'accepted'
                           && task().get('helperId', null) == request.auth.uid));
-      allow create, update: if request.auth != null
-                            && uid == request.auth.uid
-                            && request.resource.data.reporterId == request.auth.uid
-                            && request.resource.data.keys().hasOnly(
-                                 ['reporterId', 'phone', 'bloodType', 'medicalInfo',
-                                  'emergencyContactName', 'emergencyContactPhone',
-                                  'emergencyContactRelation', 'surveySensitive'])
-                            && mapFieldHasOnly(request.resource.data, 'surveySensitive',
-                                               sensitiveSurveyKeys())
-                            && validSensitiveFieldCaps(request.resource.data);
+      allow create: if sensitiveTierBase()
+                    && validSensitiveFieldCaps(request.resource.data);
+      allow update: if sensitiveTierBase()
+                    && validSensitiveFieldCapsOnUpdate(request.resource.data, resource.data);
       allow delete: if request.auth != null && uid == request.auth.uid;
     }
 

@@ -741,7 +741,13 @@ void main() {
       expect((store.sensitive['surveySensitive'] as Map)['notes'], 'a${'說' * 24}');
     });
 
-    test('舉起 SOS、補位置與撤回 SOS 都成功且寫入截斷後的值', () async {
+    test('舉起 SOS、補位置與撤回 SOS 都成功且寫入截斷後的值，且 Sensitive 寫入不含 surveySensitive', () async {
+      // 模擬後端已有舊版超長 surveySensitive.notes：SOS 以 merge 寫入且不帶 surveySensitive，
+      // 保留舊調查、所有寫出的欄位皆在上限內。
+      store.sensitive = {
+        'surveySensitive': {'notes': '說' * 300},
+      };
+
       final raised = await publisher.raiseSos(overlongUser);
       expect(raised.delivery.complete, isTrue);
       expectAllCapped(store.detail, store.sensitive);
@@ -754,6 +760,18 @@ void main() {
       final withdrawn = await publisher.withdrawSos(overlongUser);
       expect(withdrawn.delivery.complete, isTrue);
       expectAllCapped(store.detail, store.sensitive);
+
+      expect(store.sensitiveWrites, hasLength(3));
+      for (final write in store.sensitiveWrites) {
+        expect(write.merge, isTrue);
+        expect(write.data.containsKey('surveySensitive'), isFalse);
+        expect(write.data['phone'], '0912-345-678-901');
+        expect(write.data['medicalInfo'], 'a${'病' * 19}');
+        expect(write.data['emergencyContactName'], '一二三四五六');
+        expect(write.data['emergencyContactPhone'], '0987-654-321-012');
+        expect(write.data['emergencyContactRelation'], '表哥的鄰');
+      }
+      expect((store.sensitive['surveySensitive'] as Map)['notes'], '說' * 300);
     });
   });
 }

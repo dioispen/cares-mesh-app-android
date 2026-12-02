@@ -264,6 +264,7 @@ void main() {
       }
 
       final sensitive = cloudSosSensitiveFields(overlongUser);
+      expect(sensitive.containsKey('surveySensitive'), isFalse);
       expect(sensitive['phone'], '0912-345-678-901');
       expect(sensitive['medicalInfo'], 'a${'病' * 19}');
       expect(sensitive['emergencyContactName'], '一二三四五六');

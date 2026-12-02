@@ -850,6 +850,78 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
       await assertSucceeds(updateDoc(ref, { surveySensitive: { vulnerable: ['長者'] } }));
       await assertSucceeds(updateDoc(ref, { surveySensitive: { notes: null } }));
     });
+
+    it('★ 既有超長舊資料的 Sensitive Tier：SOS merge 寫入五個聯絡／病史欄位時不被未動到的 surveySensitive 擋下', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), `health_report_sensitive/${ALICE}`), {
+          ...sensitiveTier(ALICE),
+          medicalInfo: '病'.repeat(100),
+          surveySensitive: {
+            vulnerable: ['長者'],
+            notes: '說'.repeat(300),
+          },
+        });
+      });
+
+      const ref = doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`);
+      await assertSucceeds(setDoc(
+        ref,
+        {
+          reporterId: ALICE,
+          phone: '0912345678',
+          medicalInfo: '盤尼西林過敏',
+          emergencyContactName: '王大明',
+          emergencyContactPhone: '0987654321',
+          emergencyContactRelation: '父親',
+        },
+        { merge: true },
+      ));
+    });
+
+    it('既有超長舊資料的 Sensitive Tier：改寫 surveySensitive 時仍檢查 notes 上限（75 bytes）', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), `health_report_sensitive/${ALICE}`), {
+          ...sensitiveTier(ALICE),
+          medicalInfo: '病'.repeat(100),
+          surveySensitive: {
+            vulnerable: ['長者'],
+            notes: '說'.repeat(300),
+          },
+        });
+      });
+
+      const ref = doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`);
+      await assertFails(updateDoc(ref, {
+        surveySensitive: { vulnerable: ['長者'], notes: 'a'.repeat(76) },
+      }));
+      await assertFails(updateDoc(ref, {
+        surveySensitive: { vulnerable: ['長者'], notes: cjkBytes(76) },
+      }));
+      await assertSucceeds(updateDoc(ref, {
+        surveySensitive: { vulnerable: ['長者'], notes: 'a'.repeat(75) },
+      }));
+      await assertSucceeds(updateDoc(ref, {
+        surveySensitive: { vulnerable: ['長者'], notes: cjkBytes(75) },
+      }));
+    });
+
+    it('★ 既有超長 name 的 Detail Tier：只改 sos／status／reportTime 允許，改寫超長 name 被擋', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(
+          doc(ctx.firestore(), `health_reports/${ALICE}`),
+          detailTier(ALICE, { name: 'a'.repeat(40) }),
+        );
+      });
+
+      const ref = doc(dbFor(ALICE), `health_reports/${ALICE}`);
+      await assertSucceeds(updateDoc(ref, {
+        sos: true,
+        status: '未宣告',
+        reportTime: '2026-10-12T10:05:00.000Z',
+      }));
+      await assertFails(updateDoc(ref, { name: 'b'.repeat(19) }));
+      await assertSucceeds(updateDoc(ref, { name: 'b'.repeat(18) }));
+    });
   });
 });
 
