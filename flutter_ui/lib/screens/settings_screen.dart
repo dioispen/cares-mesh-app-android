@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../bridge/bitchat_bridge.dart';
+import '../models/field_caps.dart';
 import '../models/profile_validation.dart';
 import '../models/settings_state.dart';
 import '../models/user.dart';
@@ -12,6 +13,7 @@ import '../services/mascot_service.dart';
 import '../services/profile_store.dart';
 import '../services/settings_service.dart';
 import '../widgets/user_avatar.dart';
+import '../widgets/utf8_byte_input.dart';
 import 'login_screen.dart';
 
 const _bg = Color(0xFFF7F3EC);
@@ -755,6 +757,7 @@ class _ProfileEditorState extends State<_ProfileEditor> {
   Widget _field(
     String label,
     TextEditingController controller, {
+    required int maxBytes,
     FormFieldValidator<String>? validator,
     bool phone = false,
     int maxLines = 1,
@@ -766,9 +769,13 @@ class _ProfileEditorState extends State<_ProfileEditor> {
         validator: validator,
         maxLines: maxLines,
         keyboardType: phone ? TextInputType.phone : null,
-        inputFormatters: phone ? [FilteringTextInputFormatter.allow(ProfileValidation.phoneCharacters)] : null,
+        inputFormatters: [
+          if (phone) FilteringTextInputFormatter.allow(ProfileValidation.phoneCharacters),
+          Utf8ByteLengthLimitingFormatter(maxBytes),
+        ],
         decoration: InputDecoration(
           labelText: label,
+          counter: Utf8ByteCounter(controller: controller, maxBytes: maxBytes, asciiOnly: phone),
           border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
           isDense: true,
         ),
@@ -788,12 +795,17 @@ class _ProfileEditorState extends State<_ProfileEditor> {
             _InfoRow('Email', widget.user.email ?? '—'),
             _InfoRow('User ID', widget.user.id),
             const SizedBox(height: 12),
-            _field('姓名', _name, validator: ProfileValidation.name),
-            _field('手機號碼', _phone, validator: ProfileValidation.phone, phone: true),
-            _field('居住區域', _area, validator: ProfileValidation.area),
-            _field('緊急聯絡人姓名', _contactName, validator: ProfileValidation.emergencyContactName),
-            _field('與你的關係', _contactRelation, validator: ProfileValidation.emergencyContactRelation),
-            _field('緊急聯絡人電話', _contactPhone, validator: ProfileValidation.emergencyContactPhone, phone: true),
+            _field('姓名', _name, maxBytes: FieldCaps.name, validator: ProfileValidation.name),
+            _field('手機號碼', _phone, maxBytes: FieldCaps.phone, validator: ProfileValidation.phone, phone: true),
+            _field('居住區域', _area, maxBytes: FieldCaps.area, validator: ProfileValidation.area),
+            _field('緊急聯絡人姓名', _contactName,
+                maxBytes: FieldCaps.emergencyContactName, validator: ProfileValidation.emergencyContactName),
+            _field('與你的關係', _contactRelation,
+                maxBytes: FieldCaps.emergencyContactRelation, validator: ProfileValidation.emergencyContactRelation),
+            _field('緊急聯絡人電話', _contactPhone,
+                maxBytes: FieldCaps.emergencyContactPhone,
+                validator: ProfileValidation.emergencyContactPhone,
+                phone: true),
             const Text('血型', style: TextStyle(fontSize: 13, color: _textSecondary)),
             const SizedBox(height: 6),
             Wrap(
@@ -809,7 +821,8 @@ class _ProfileEditorState extends State<_ProfileEditor> {
               ],
             ),
             const SizedBox(height: 12),
-            _field('慢性病 / 藥物過敏', _medical, maxLines: 3),
+            _field('慢性病 / 藥物過敏', _medical,
+                maxBytes: FieldCaps.medicalInfo, validator: ProfileValidation.medicalInfo, maxLines: 3),
             Row(
               children: [
                 Expanded(

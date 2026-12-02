@@ -750,6 +750,179 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
       }));
     });
   });
+
+  // ADR-0015 / #160：Detail Tier 與 Sensitive Tier 的文字欄位以 UTF-8 bytes 設上限，
+  // 欄位不存在或為 null 時照常允許。
+  describe('文字欄位 UTF-8 位元組上限（ADR-0015、#160）', () => {
+    // 產出剛好 n bytes 的中文混合字串（盡量填 3-byte 中文字，尾端補 ASCII）。
+    const cjkBytes = (n) => '中'.repeat(Math.floor(n / 3)) + 'a'.repeat(n % 3);
+
+    const detailCaps = [
+      ['name', 18],
+      ['area', 30],
+    ];
+    for (const [field, cap] of detailCaps) {
+      it(`health_reports.${field}：剛好 ${cap} bytes 允許、多 1 byte 被擋（create 與 update）`, async () => {
+        const ref = doc(dbFor(BOB), `health_reports/${BOB}`);
+        await assertSucceeds(setDoc(ref, detailTier(BOB, { [field]: 'a'.repeat(cap) })));
+        await assertSucceeds(updateDoc(ref, { [field]: cjkBytes(cap) }));
+        await assertFails(updateDoc(ref, { [field]: 'a'.repeat(cap + 1) }));
+        await assertFails(updateDoc(ref, { [field]: cjkBytes(cap + 1) }));
+
+        const carolRef = doc(dbFor(CAROL), `health_reports/${CAROL}`);
+        await assertFails(setDoc(carolRef, detailTier(CAROL, { [field]: 'a'.repeat(cap + 1) })));
+        await assertFails(setDoc(carolRef, detailTier(CAROL, { [field]: cjkBytes(cap + 1) })));
+      });
+
+      it(`health_reports.${field}：欄位不存在或為 null 時照常允許`, async () => {
+        const missing = detailTier(BOB);
+        delete missing[field];
+        await assertSucceeds(setDoc(doc(dbFor(BOB), `health_reports/${BOB}`), missing));
+        await assertSucceeds(setDoc(
+          doc(dbFor(CAROL), `health_reports/${CAROL}`),
+          detailTier(CAROL, { [field]: null }),
+        ));
+      });
+    }
+
+    const sensitiveCaps = [
+      ['phone', 16],
+      ['medicalInfo', 60],
+      ['emergencyContactName', 18],
+      ['emergencyContactPhone', 16],
+      ['emergencyContactRelation', 12],
+    ];
+    for (const [field, cap] of sensitiveCaps) {
+      it(`health_report_sensitive.${field}：剛好 ${cap} bytes 允許、多 1 byte 被擋（create 與 update）`, async () => {
+        const ref = doc(dbFor(BOB), `health_report_sensitive/${BOB}`);
+        await assertSucceeds(setDoc(ref, { ...sensitiveTier(BOB), [field]: 'a'.repeat(cap) }));
+        await assertSucceeds(updateDoc(ref, { [field]: cjkBytes(cap) }));
+        await assertFails(updateDoc(ref, { [field]: 'a'.repeat(cap + 1) }));
+        await assertFails(updateDoc(ref, { [field]: cjkBytes(cap + 1) }));
+
+        const carolRef = doc(dbFor(CAROL), `health_report_sensitive/${CAROL}`);
+        await assertFails(setDoc(carolRef, { ...sensitiveTier(CAROL), [field]: 'a'.repeat(cap + 1) }));
+        await assertFails(setDoc(carolRef, { ...sensitiveTier(CAROL), [field]: cjkBytes(cap + 1) }));
+      });
+
+      it(`health_report_sensitive.${field}：欄位不存在或為 null 時照常允許`, async () => {
+        const missing = sensitiveTier(BOB);
+        delete missing[field];
+        await assertSucceeds(setDoc(doc(dbFor(BOB), `health_report_sensitive/${BOB}`), missing));
+        await assertSucceeds(setDoc(
+          doc(dbFor(CAROL), `health_report_sensitive/${CAROL}`),
+          { ...sensitiveTier(CAROL), [field]: null },
+        ));
+      });
+    }
+
+    it('health_report_sensitive.surveySensitive.notes：剛好 75 bytes 允許、多 1 byte 被擋（create 與 update）', async () => {
+      const ref = doc(dbFor(BOB), `health_report_sensitive/${BOB}`);
+      await assertSucceeds(setDoc(ref, {
+        ...sensitiveTier(BOB),
+        surveySensitive: { notes: 'a'.repeat(75) },
+      }));
+      await assertSucceeds(updateDoc(ref, {
+        surveySensitive: { notes: cjkBytes(75) },
+      }));
+      await assertFails(updateDoc(ref, {
+        surveySensitive: { notes: 'a'.repeat(76) },
+      }));
+      await assertFails(updateDoc(ref, {
+        surveySensitive: { notes: cjkBytes(76) },
+      }));
+
+      const carolRef = doc(dbFor(CAROL), `health_report_sensitive/${CAROL}`);
+      await assertFails(setDoc(carolRef, {
+        ...sensitiveTier(CAROL),
+        surveySensitive: { notes: 'a'.repeat(76) },
+      }));
+      await assertFails(setDoc(carolRef, {
+        ...sensitiveTier(CAROL),
+        surveySensitive: { notes: cjkBytes(76) },
+      }));
+    });
+
+    it('health_report_sensitive.surveySensitive.notes：欄位不存在或為 null 時照常允許', async () => {
+      const ref = doc(dbFor(BOB), `health_report_sensitive/${BOB}`);
+      await assertSucceeds(setDoc(ref, sensitiveTier(BOB)));
+      await assertSucceeds(updateDoc(ref, { surveySensitive: null }));
+      await assertSucceeds(updateDoc(ref, { surveySensitive: { vulnerable: ['長者'] } }));
+      await assertSucceeds(updateDoc(ref, { surveySensitive: { notes: null } }));
+    });
+
+    it('★ 既有超長舊資料的 Sensitive Tier：SOS merge 寫入五個聯絡／病史欄位時不被未動到的 surveySensitive 擋下', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), `health_report_sensitive/${ALICE}`), {
+          ...sensitiveTier(ALICE),
+          medicalInfo: '病'.repeat(100),
+          surveySensitive: {
+            vulnerable: ['長者'],
+            notes: '說'.repeat(300),
+          },
+        });
+      });
+
+      const ref = doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`);
+      await assertSucceeds(setDoc(
+        ref,
+        {
+          reporterId: ALICE,
+          phone: '0912345678',
+          medicalInfo: '盤尼西林過敏',
+          emergencyContactName: '王大明',
+          emergencyContactPhone: '0987654321',
+          emergencyContactRelation: '父親',
+        },
+        { merge: true },
+      ));
+    });
+
+    it('既有超長舊資料的 Sensitive Tier：改寫 surveySensitive 時仍檢查 notes 上限（75 bytes）', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(doc(ctx.firestore(), `health_report_sensitive/${ALICE}`), {
+          ...sensitiveTier(ALICE),
+          medicalInfo: '病'.repeat(100),
+          surveySensitive: {
+            vulnerable: ['長者'],
+            notes: '說'.repeat(300),
+          },
+        });
+      });
+
+      const ref = doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`);
+      await assertFails(updateDoc(ref, {
+        surveySensitive: { vulnerable: ['長者'], notes: 'a'.repeat(76) },
+      }));
+      await assertFails(updateDoc(ref, {
+        surveySensitive: { vulnerable: ['長者'], notes: cjkBytes(76) },
+      }));
+      await assertSucceeds(updateDoc(ref, {
+        surveySensitive: { vulnerable: ['長者'], notes: 'a'.repeat(75) },
+      }));
+      await assertSucceeds(updateDoc(ref, {
+        surveySensitive: { vulnerable: ['長者'], notes: cjkBytes(75) },
+      }));
+    });
+
+    it('★ 既有超長 name 的 Detail Tier：只改 sos／status／reportTime 允許，改寫超長 name 被擋', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(
+          doc(ctx.firestore(), `health_reports/${ALICE}`),
+          detailTier(ALICE, { name: 'a'.repeat(40) }),
+        );
+      });
+
+      const ref = doc(dbFor(ALICE), `health_reports/${ALICE}`);
+      await assertSucceeds(updateDoc(ref, {
+        sos: true,
+        status: '未宣告',
+        reportTime: '2026-10-12T10:05:00.000Z',
+      }));
+      await assertFails(updateDoc(ref, { name: 'b'.repeat(19) }));
+      await assertSucceeds(updateDoc(ref, { name: 'b'.repeat(18) }));
+    });
+  });
 });
 
 describe('rescuers（issue #33：救援者身分不可自我提權）', () => {

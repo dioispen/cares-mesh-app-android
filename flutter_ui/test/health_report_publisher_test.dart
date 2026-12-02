@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/bridge/bitchat_bridge.dart';
+import 'package:flutter_ui/models/field_caps.dart';
 import 'package:flutter_ui/models/health_survey.dart';
 import 'package:flutter_ui/models/user.dart';
 import 'package:flutter_ui/services/health_report_publisher.dart';
@@ -686,6 +688,90 @@ void main() {
       await publisher.withdrawSos(_user, lat: 25.033, lng: 121.5654);
 
       expect(DateTime.parse(store.detail['reportTime'] as String), broadcasts.last.reportTime);
+    });
+  });
+
+  group('既有的超長個人檔案：送出健康回報與 SOS 都會成功，寫入截斷在字元邊界的值（ADR-0015）', () {
+    final overlongUser = AppUser(
+      id: 'alice',
+      name: 'a王小明王大明王', // 22B → 16B ('a王小明王大')
+      phone: '0912-345-678-901234', // 19B → 16B
+      area: '😀${'南' * 10}', // 34B → 4 + 24 = 28B ('😀' + 8 個「南」)
+      emergencyContactName: '一二三四五六七', // 21B → 18B
+      emergencyContactPhone: '0987-654-321-012345', // 19B → 16B
+      emergencyContactRelation: '表哥的鄰居', // 15B → 12B
+      bloodType: 'O 型',
+      medicalInfo: 'a${'病' * 25}', // 76B → 58B ('a' + 19 個「病」)
+      registeredAt: DateTime(2024),
+    );
+
+    void expectAllCapped(Map<String, Object?> detail, Map<String, Object?> sensitive) {
+      expect(detail['name'], 'a王小明王大');
+      expect(detail['area'], '😀${'南' * 8}');
+      expect(sensitive['phone'], '0912-345-678-901');
+      expect(sensitive['medicalInfo'], 'a${'病' * 19}');
+      expect(sensitive['emergencyContactName'], '一二三四五六');
+      expect(sensitive['emergencyContactPhone'], '0987-654-321-012');
+      expect(sensitive['emergencyContactRelation'], '表哥的鄰');
+
+      for (final entry in {
+        detail['name'] as String: FieldCaps.name,
+        detail['area'] as String: FieldCaps.area,
+        sensitive['phone'] as String: FieldCaps.phone,
+        sensitive['medicalInfo'] as String: FieldCaps.medicalInfo,
+        sensitive['emergencyContactName'] as String: FieldCaps.emergencyContactName,
+        sensitive['emergencyContactPhone'] as String: FieldCaps.emergencyContactPhone,
+        sensitive['emergencyContactRelation'] as String: FieldCaps.emergencyContactRelation,
+      }.entries) {
+        final encoded = utf8.encode(entry.key);
+        expect(encoded.length, lessThanOrEqualTo(entry.value));
+        expect(utf8.decode(encoded), entry.key);
+      }
+    }
+
+    test('送出健康回報時截斷個人檔案與超長補充說明', () async {
+      final sent = await publisher.submitSurvey(
+        overlongUser,
+        status: '輕傷',
+        survey: HealthSurvey(notes: 'a${'說' * 25}'), // 76B → 73B
+      );
+
+      expect(sent.delivery.complete, isTrue);
+      expectAllCapped(store.detail, store.sensitive);
+      expect((store.sensitive['surveySensitive'] as Map)['notes'], 'a${'說' * 24}');
+    });
+
+    test('舉起 SOS、補位置與撤回 SOS 都成功且寫入截斷後的值，且 Sensitive 寫入不含 surveySensitive', () async {
+      // 模擬後端已有舊版超長 surveySensitive.notes：SOS 以 merge 寫入且不帶 surveySensitive，
+      // 保留舊調查、所有寫出的欄位皆在上限內。
+      store.sensitive = {
+        'surveySensitive': {'notes': '說' * 300},
+      };
+
+      final raised = await publisher.raiseSos(overlongUser);
+      expect(raised.delivery.complete, isTrue);
+      expectAllCapped(store.detail, store.sensitive);
+
+      // patch 路徑（補位置）同樣寫入截斷後的值
+      final located = await publisher.addSosLocation(overlongUser, lat: 25.0, lng: 121.5);
+      expect(located.delivery.complete, isTrue);
+      expectAllCapped(store.detail, store.sensitive);
+
+      final withdrawn = await publisher.withdrawSos(overlongUser);
+      expect(withdrawn.delivery.complete, isTrue);
+      expectAllCapped(store.detail, store.sensitive);
+
+      expect(store.sensitiveWrites, hasLength(3));
+      for (final write in store.sensitiveWrites) {
+        expect(write.merge, isTrue);
+        expect(write.data.containsKey('surveySensitive'), isFalse);
+        expect(write.data['phone'], '0912-345-678-901');
+        expect(write.data['medicalInfo'], 'a${'病' * 19}');
+        expect(write.data['emergencyContactName'], '一二三四五六');
+        expect(write.data['emergencyContactPhone'], '0987-654-321-012');
+        expect(write.data['emergencyContactRelation'], '表哥的鄰');
+      }
+      expect((store.sensitive['surveySensitive'] as Map)['notes'], '說' * 300);
     });
   });
 }

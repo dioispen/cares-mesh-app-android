@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../models/field_caps.dart';
 import '../models/health_survey.dart';
+import 'utf8_byte_input.dart';
 
 /// 健康回報的完整調查表。
 ///
@@ -94,6 +96,11 @@ class _HealthSurveyFormState extends State<HealthSurveyForm> {
     }
     if (status != '安全' && _survey.injuries.isEmpty) {
       setState(() => _error = '請勾選至少一項傷勢或不適');
+      return;
+    }
+    final notesError = HealthSurvey.validateNotes(_notesCtrl.text);
+    if (notesError != null) {
+      setState(() => _error = '補充說明：$notesError');
       return;
     }
     final survey = _survey.forStatus(status).copyWith(notes: _notesCtrl.text);
@@ -220,13 +227,17 @@ class _HealthSurveyFormState extends State<HealthSurveyForm> {
             hint: '選填',
             child: TextField(
               controller: _notesCtrl,
-              onChanged: (_) => _dirty = true,
+              onChanged: (_) {
+                _dirty = true;
+                if (_error != null) setState(() => _error = null);
+              },
               maxLines: 4,
               minLines: 3,
-              maxLength: 300,
+              inputFormatters: const [Utf8ByteLengthLimitingFormatter(FieldCaps.notes)],
               decoration: InputDecoration(
                 hintText: '例如：家中長者需要每日服用的藥快用完了',
                 hintStyle: const TextStyle(fontSize: 13, color: _textSecondary),
+                counter: Utf8ByteCounter(controller: _notesCtrl, maxBytes: FieldCaps.notes),
                 filled: true,
                 fillColor: _card,
                 border: OutlineInputBorder(

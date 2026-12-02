@@ -144,4 +144,52 @@ void main() {
       expect([for (final (s, _, r) in submitted) (s, r)], [('重傷', false)]);
     });
   });
+
+  group('補充說明 UTF-8 長度上限（75 bytes，ADR-0015）', () {
+    testWidgets('顯示剩餘字數，中文、英文、混合輸入都以 UTF-8 bytes 換算', (tester) async {
+      await pumpForm(tester, const HealthSurvey());
+      expect(find.text('剩餘 25 中字／75 英數'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), '中' * 10); // 30 bytes
+      await tester.pump();
+      expect(find.text('剩餘 15 中字／45 英數'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), 'abcde'); // 5 bytes
+      await tester.pump();
+      expect(find.text('剩餘 23 中字／70 英數'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), '王小明ab'); // 11 bytes → 剩 64 bytes
+      await tester.pump();
+      expect(find.text('剩餘 21 中字／64 英數'), findsOneWidget);
+    });
+
+    testWidgets('輸入超過 75 bytes 會截斷在字元邊界，寫不進去', (tester) async {
+      await pumpForm(tester, const HealthSurvey());
+
+      await tester.enterText(find.byType(TextField), '中' * 26); // 78 bytes
+      await tester.pump();
+      final ctrl = tester.widget<TextField>(find.byType(TextField)).controller!;
+      expect(ctrl.text, '中' * 25);
+      expect(find.text('剩餘 0 中字／0 英數'), findsOneWidget);
+    });
+
+    testWidgets('既有的超長補充說明無法送出，縮短至 75 bytes 內後才能送出', (tester) async {
+      await pumpForm(tester, HealthSurvey(notes: '中' * 26)); // 78 bytes
+      expect(find.text('超出 1 中字／3 英數'), findsOneWidget);
+
+      await tester.tap(find.text('送出健康回報'));
+      await tester.pump();
+      expect(submitted, isEmpty);
+      expect(find.textContaining('超過上限'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), '中' * 25); // 75 bytes
+      await tester.pump();
+      expect(find.text('剩餘 0 中字／0 英數'), findsOneWidget);
+
+      await tester.tap(find.text('送出健康回報'));
+      await tester.pump();
+      expect(submitted, hasLength(1));
+      expect(submitted.single.$2.notes, '中' * 25);
+    });
+  });
 }

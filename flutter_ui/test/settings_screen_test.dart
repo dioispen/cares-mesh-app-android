@@ -112,12 +112,12 @@ void main() {
     clearNoticeKey = () async => account.add('noticeKey');
   });
 
-  Future<void> pumpSettings(WidgetTester tester) async {
+  Future<void> pumpSettings(WidgetTester tester, {AppUser? user}) async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(SystemChannels.platform, (call) async => null);
     await tester.pumpWidget(MaterialApp(
       home: SettingsScreen(
-        user: _user(),
+        user: user ?? _user(),
         settings: native.service(),
         profiles: ProfileStore(writeRemote: (uid, fields) {
           remoteWrites.add(fields);
@@ -380,6 +380,59 @@ void main() {
 
       expect(find.text('王小華'), findsNothing);
       expect(remoteWrites, isEmpty);
+    });
+
+    testWidgets('編輯個人檔案顯示剩餘字數，且超過上限時寫不進去', (tester) async {
+      await pumpSettings(tester);
+      await startEditing(tester);
+
+      // 姓名 '王小明' (9B / 18B) → 剩餘 3 中字／9 英數
+      expect(find.text('剩餘 3 中字／9 英數'), findsWidgets);
+      // 手機 '0912-345-678' (12B / 16B) → 剩餘 4 碼
+      expect(find.text('剩餘 4 碼'), findsWidgets);
+
+      await tester.enterText(find.widgetWithText(TextFormField, '姓名'), '一二三四五六七');
+      await tester.pump();
+      expect(
+        tester.widget<TextFormField>(find.widgetWithText(TextFormField, '姓名')).controller!.text,
+        '一二三四五六',
+      );
+      expect(find.text('剩餘 0 中字／0 英數'), findsOneWidget);
+    });
+
+    testWidgets('既有的超長個人檔案欄位無法儲存，縮短後才能儲存', (tester) async {
+      final overlong = AppUser(
+        id: 'uid-1234',
+        email: 'a@example.com',
+        name: '一二三四五六七', // 21B > 18B
+        phone: '0912-345-678',
+        area: '南投縣埔里鎮',
+        emergencyContactName: '王大明',
+        emergencyContactPhone: '0923-456-789',
+        emergencyContactRelation: '父親',
+        bloodType: 'O 型',
+        medicalInfo: '病' * 21, // 63B > 60B
+        registeredAt: DateTime.utc(2026, 1, 2),
+        avatar: 'cat',
+      );
+      await pumpSettings(tester, user: overlong);
+      await startEditing(tester);
+
+      expect(find.text('超出 1 中字／3 英數'), findsNWidgets(2));
+
+      await save(tester);
+      expect(remoteWrites, isEmpty);
+      expect(find.textContaining('超過上限'), findsNWidgets(2));
+
+      await scrollTo(tester, find.widgetWithText(TextFormField, '姓名'));
+      await tester.enterText(find.widgetWithText(TextFormField, '姓名'), '一二三四五六');
+      await scrollTo(tester, find.widgetWithText(TextFormField, '慢性病 / 藥物過敏'));
+      await tester.enterText(find.widgetWithText(TextFormField, '慢性病 / 藥物過敏'), '病' * 20);
+      await save(tester);
+
+      expect(remoteWrites, hasLength(1));
+      expect(remoteWrites.single['name'], '一二三四五六');
+      expect(remoteWrites.single['medicalInfo'], '病' * 20);
     });
   });
 

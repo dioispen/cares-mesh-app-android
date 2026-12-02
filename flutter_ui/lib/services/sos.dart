@@ -1,6 +1,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+import '../models/field_caps.dart';
 import '../models/health_report.dart';
 import '../models/user.dart';
 import 'mutual_aid_tasks.dart' show mutualAidInjuries;
@@ -126,6 +127,7 @@ CloudSosWrite cloudSosWriteFor({
 ///
 /// Status 一律照寫：本機以為的 Status 可能過期，只改 `sos` 會留下「安全＋SOS」這種救援端查不到
 /// 的組合。這次沒有位置時不寫座標——不送假座標，也不把先前回報的真實位置抹成 null。
+/// 姓名與居住區域一律在 UTF-8 字元邊界截斷後寫入，既有超長個人檔案不會讓規則擋下 SOS（ADR-0015）。
 Map<String, Object?> cloudSosFields(
   CloudSosWrite mode, {
   required ({String id, String name, String area}) reporter,
@@ -136,14 +138,14 @@ Map<String, Object?> cloudSosFields(
 }) =>
     {
       'reporterId': reporter.id,
+      'name': truncateUtf8(reporter.name, FieldCaps.name),
+      'area': truncateUtf8(reporter.area, FieldCaps.area),
       'status': report.status,
       'sos': report.sos,
       'reportTime': now.toUtc().toIso8601String(),
       if (lat != null && lng != null) ...{'lat': lat, 'lng': lng},
       if (mode == CloudSosWrite.replace) ...{
         'id': const Uuid().v4(),
-        'name': reporter.name,
-        'area': reporter.area,
         'description': null,
         'taskStatus': 'waiting',
         'helperId': null,
