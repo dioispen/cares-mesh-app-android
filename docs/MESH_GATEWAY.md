@@ -1,20 +1,20 @@
 # Mesh Gateway 規格
 
 > 狀態：已實作（#108–#113），待實機驗收（第 10 節）。實作與草案不同之處已併入本文。
-> 決策紀錄：[ADR-0008](adr/0008-broadcast-tier-carries-precise-location.md)（Broadcast Tier 帶精確座標，取代 geohash-6）、[ADR-0009](adr/0009-gateway-uploads-broadcast-tier-from-kotlin.md)（Gateway 只代傳 Broadcast Tier、由 Kotlin 寫 Firestore）。
+> 決策紀錄：[ADR-0008](adr/0008-broadcast-tier-carries-precise-location.md)（Broadcast Tier 帶精確座標，取代 geohash-6）、[ADR-0009](adr/0009-gateway-uploads-broadcast-tier-from-kotlin.md)（Gateway 由 Kotlin 寫 Firestore）、[ADR-0015](adr/0015-health-report-carries-admin-envelope.md)（Health Report 帶 Admin Envelope、`schemaVersion` 3 與上傳收據）。
 > 前提：ADR-0003（分層揭露）、ADR-0004（SOS 是 Health Report 上的標記，實作見 #105，須先合併）、ADR-0005（Detail／Sensitive Tier）、ADR-0006（驗簽 key 快取）。
 > 領域語彙見 [GLOSSARY.md](../GLOSSARY.md)；本文新增 **Gateway** 與 **Administrator**。
-> 規劃中的變更：[ADR-0015](adr/0015-health-report-carries-admin-envelope.md) 與 [ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md)（Admin Envelope、`schemaVersion` 3、上傳收據、管理後台回填）會改動第 1、2、3、5、6、7.5、8、9、10 節。本文描述的是目前已實作的行為，對應的 PR 合併時再改寫。
+> 規劃中的變更：[ADR-0015](adr/0015-health-report-carries-admin-envelope.md) 與 [ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md)（管理後台回填與本人不補送）後續還會改動第 8、9、10 節。本文描述的是目前已實作的行為，對應的 PR 合併時再改寫。
 
 ## 1. 目標與範圍
 
-**目標**：整段期間都沒有網路的 Reporter，其 Health Report 經 mesh 到達任何一支已登入、有網路的手機後，被寫進 Firestore，讓管理後台能以**村里、收容避難所的層級**統計各區有多少人需要協助，並派人前往個別的 Reporter（ADR-0008）。
+**目標**：整段期間都沒有網路的 Reporter，其 Health Report（Broadcast Tier 與原樣的 Admin Envelope）經 mesh 到達任何一支已登入、有網路的手機後，由 Gateway 寫進 Firestore（`mesh_reports` 與 `mesh_report_receipts`），讓管理後台能以**村里、收容避難所的層級**統計各區有多少人需要協助、解開 Admin Envelope 辨識 Reporter，並派人前往個別的 Reporter（ADR-0008、ADR-0015）。
 
 **消費端**：另一組開發的 Flutter Web 管理後台，以 Administrator 帳號讀 Firestore。介面契約見[第 8 節](#8-給管理後台的介面契約)。
 
 **不在範圍內**：
 
-- 代傳 Detail Tier 或 Sensitive Tier、任何加密（ADR-0009）。
+- Gateway 解密或解讀 Admin Envelope（Detail Tier 與 Sensitive Tier 只封在 Admin Envelope 內原樣代傳，只有 Administrator 解得開，ADR-0015）。
 - 伺服器端驗簽、Cloud Functions（不開 Blaze 方案）。
 - 自動刪除 `mesh_reports`。
 - App 內顯示 gateway 上傳的資料；互助任務維持原樣。
@@ -25,7 +25,7 @@
 
 ```
 Reporter A（無網路）
-  │  HEALTH_REPORT（簽章明文，Broadcast Tier，精確座標）
+  │  HEALTH_REPORT v4（簽章，Broadcast Tier ‖ Admin Envelope，精確座標）
   ▼
 mesh：flood（TTL 7，ADR-0014）或 gossip sync 補送（TTL 0，2 小時內）
       成立中的回報另由 A 的裝置每 30 分鐘重發，reportTime 不變（ADR-0012）
@@ -34,8 +34,9 @@ mesh：flood（TTL 7，ADR-0014）或 gossip sync 補送（TTL 0，2 小時內�
 Gateway G（已登入、gateway 開啟）
   MessageHandler.handleHealthReport ── 驗證通過、可解碼、非實驗 Handle
   │
-  ├─ 有網路 ──► set mesh_reports/{reporterHandle}
-  └─ 沒網路 ──► 記憶體暫存（每個 Handle 最新一份，≤ 2 小時）── 網路恢復 ──► set
+  ├─ 有網路 ──► batch：set mesh_reports/{reporterHandle}（含 adminEnvelope）
+  │                    ＋ set mesh_report_receipts/{reporterHandle}
+  └─ 沒網路 ──► 記憶體暫存（每個 Handle 最新一份，≤ 2 小時）── 網路恢復 ──► batch set
 
 Reporter（曾經有網路、已登入）
   └─ App 啟動 ──► set reporter_handles/{uid}/installations/{reporterHandle}
@@ -44,19 +45,20 @@ Reporter（曾經有網路、已登入）
   └─ 讀 mesh_reports、reporter_handles、health_reports，統計與去重
 ```
 
-## 3. 線路格式（ADR-0008）
+## 3. 線路格式（ADR-0008、ADR-0015）
 
-Gateway 最初上線時，Broadcast Tier 帶的是 geohash-6（payload 版本 2）。ADR-0008 改為精確座標：
+Gateway 最初上線時，Broadcast Tier 帶的是 geohash-6（payload 版本 2）；ADR-0008 改為精確座標（版本 3）；ADR-0015 在尾端加上固定 369 bytes 的 Admin Envelope（版本 4，細節見 [ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 3、4 節）：
 
-| 項目 | 版本 2 | 版本 3 |
-|---|---|---|
-| 位置 | `geohashLen`（0 或 6）＋ ASCII geohash | flags bit1 表示有位置；有的話是兩個 big-endian int32（緯度、經度，單位 1e-7 度） |
-| 解碼端接受的版本 | 1、2 | **只有 3** |
-| `MAX_ENCODED_SIZE` | 20 | 21（沒有位置時 13） |
-| `mesh_reports.schemaVersion` | 1（`geohash`） | **2**（`lat`／`lng`） |
+| 項目 | 版本 2 | 版本 3 | 版本 4（目前） |
+|---|---|---|---|
+| 位置 | `geohashLen`（0 或 6）＋ ASCII geohash | flags bit1 表示有位置；有的話是兩個 big-endian int32（緯度、經度，單位 1e-7 度） | 同版本 3 |
+| Admin Envelope | 無 | 無 | 尾端固定 369 bytes，原樣代傳 |
+| 解碼端接受的版本 | 1、2 | 只有 3 | **只有 4** |
+| `MAX_ENCODED_SIZE` | 20 | 21（沒有位置時 13） | **390**（沒有位置時 382） |
+| `mesh_reports.schemaVersion` | 1（`geohash`） | 2（`lat`／`lng`） | **3**（新增 `adminEnvelope`） |
 
 - 兩端的權威向量（`DisasterReportTest`、`health_report_payload_test.dart`）同步更新。
-- 舊版裝置與新版互相拒收；所有裝置一起更新，實機實驗期間不混用。舊版 Gateway 寫的 `schemaVersion` 1 文件會被新規則擋下。
+- 舊版裝置與新版互相拒收；所有裝置一起更新，實機實驗期間不混用。舊版 Gateway 寫的 `schemaVersion` 1、2 文件都會被新規則擋下。
 
 ## 4. 名詞
 
@@ -75,7 +77,7 @@ Gateway 最初上線時，Broadcast Tier 帶的是 geohash-6（payload 版本 2�
 
 | 欄位 | 型別 | 說明 |
 |---|---|---|
-| `schemaVersion` | int | 固定為 `2`（`1` 是 geohash-6 的舊格式） |
+| `schemaVersion` | int | 固定為 `3`（`2` 不含 `adminEnvelope`；`1` 是 geohash-6 的舊格式） |
 | `reporterHandle` | string | 與文件 ID 相同 |
 | `status` | string | `安全`／`輕傷`／`重傷`／`未宣告`，與 `health_reports.status` 同一組值 |
 | `sos` | bool | Reporter 正舉著 SOS |
@@ -87,11 +89,12 @@ Gateway 最初上線時，Broadcast Tier 帶的是 geohash-6（payload 版本 2�
 | `senderPeerId` | string | 封包標頭的 `senderID`（16 個十六進位字元） |
 | `rawPacket` | bytes | 收到的 HEALTH_REPORT 封包原樣編碼，含 content tag 與簽章 |
 | `announcement` | bytes 或 null | 發送者經過驗證的已簽章 ANNOUNCE；取不到時為 null |
+| `adminEnvelope` | bytes | payload 尾端的 369 bytes，原樣，Gateway 不解密（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 4、9.1 節） |
 
 - `rawPacket` 與 `announcement` 是日後驗簽的材料（ADR-0009），現在沒有人驗。`rawPacket` 必須是**收到時的編碼**，而不是 `MessageHandler` 剝掉 content tag 之後的版本。重新編碼時要保留收到時的壓縮狀態（見 `BinaryProtocol` 對 preimage 的說明）。
 - `announcement` 取自 `HealthReportSigningKeyCache.announcementFor`：每份通過驗證的 ANNOUNCE 都會記進這份快取，保留 2 小時（ADR-0006），與 gateway 的暫存期限相同。Gateway 在**收到回報的當下**取這份 ANNOUNCE，連同回報一起暫存。
-- 12 個欄位每次都要寫：`lat`、`lng` 與 `announcement` 沒有值時寫 null，不能省略（規則以 `hasAll` 檢查）。
-- 一份文件約 500 bytes 以內。
+- 13 個欄位每次都要寫：`lat`、`lng` 與 `announcement` 沒有值時寫 null，不能省略（規則以 `hasAll` 檢查）。
+- 一份文件約 1.1 KB（`rawPacket` 補齊後是 512 bytes，仍在 1 KB 上限內）。
 
 ### 5.3 `reporter_handles/{uid}/installations/{reporterHandle}`
 
@@ -105,6 +108,17 @@ Reporter 本人登記「這次安裝的 Handle 屬於我」。一個帳號可以
 | `registeredAt` | timestamp | 伺服器時間 |
 
 登出時不刪除。
+
+### 5.4 `mesh_report_receipts/{reporterHandle}`
+
+Gateway 寫入 `mesh_reports/{handle}` 時在同一個 batch 留下的收據，讓沒有網路的 Reporter 連回網路後知道已經有人代傳、不必補送（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 7.4、9.2 節）。
+
+刻意**不放 `gatewayUid`**：讀得到這份文件的人，只要冒領了 Handle 就能讀，不能讓他因此知道哪些帳號曾在那位 Reporter 附近（ADR-0015）。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| `reporterHandle` | string | 與文件 ID 相同 |
+| `reportTime` | timestamp | 與同一個 batch 寫入的 `mesh_reports/{handle}.reportTime` 相同 |
 
 ## 6. Firestore 規則
 
@@ -128,6 +142,20 @@ match /mesh_reports/{handle} {
                 && request.resource.data.reportTime > resource.data.reportTime;
 }
 
+match /mesh_report_receipts/{handle} {
+  allow read: if isAdmin()
+              || (request.auth != null
+                  && exists(/databases/$(database)/documents/reporter_handles/$(request.auth.uid)/installations/$(handle)));
+  allow create, update: if request.auth != null
+              && request.resource.data.keys().hasAll(['reporterHandle', 'reportTime'])
+              && request.resource.data.keys().hasOnly(['reporterHandle', 'reportTime'])
+              && handle.matches('^[0-9a-f]{12}$')
+              && handle == request.resource.data.reporterHandle
+              && request.resource.data.reportTime
+                   == getAfter(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime;
+  allow delete: if isAdmin();
+}
+
 match /reporter_handles/{uid}/installations/{handle} {
   allow read: if isAdmin() || isOwner(uid);
   allow create, update: if isOwner(uid) && validInstallation(handle);
@@ -145,7 +173,7 @@ match /{path=**}/installations/{handle} {
 `validMeshReport(handle)` 必須全部成立：
 
 - `request.auth != null`，且 `gatewayUid == request.auth.uid`。
-- 鍵**恰好**是 5.2 列出的 12 個（`hasAll` 與 `hasOnly`），`lat`、`lng` 與 `announcement` 即使為 null 也要在；`schemaVersion == 2`。
+- 鍵**恰好**是 5.2 列出的 13 個（`hasAll` 與 `hasOnly`），`lat`、`lng` 與 `announcement` 即使為 null 也要在；`schemaVersion == 3`。
 - `handle` 符合 `^[0-9a-f]{12}$`，且等於 `reporterHandle`。
 - `status` 屬於四個值之一；`sos` 是 bool；合法組合依 ADR-0004：`安全` 不可帶 SOS，`未宣告` 必須帶 SOS。
 - `lat`、`lng` 同時為 null，或同時是 number 且在 ±90°、±180° 以內。
@@ -154,6 +182,13 @@ match /{path=**}/installations/{handle} {
 - `reportTime` 是 timestamp，且 `<= request.time + 10 分鐘`（容忍時鐘誤差，並防止用未來時間鎖住文件）。
 - `reportTime >= request.time - 2 小時 10 分鐘`（不接受超過保留期限的舊回報）。
 - `rawPacket` 是 bytes 且不超過 1 KB；`announcement` 為 null 或不超過 1 KB 的 bytes。
+- `adminEnvelope` 是 bytes 且長度恰好等於 369。
+
+`mesh_report_receipts/{handle}`：
+
+- 讀：Administrator，或已於 `reporter_handles/{自己的 uid}/installations/{handle}` 登記該 Handle 的本人。
+- 寫（create／update）：任何登入帳號，鍵恰好是 `reporterHandle` 與 `reportTime`（不含 `gatewayUid`），`handle` 符合 `^[0-9a-f]{12}$` 且等於 `reporterHandle`，且 `reportTime` 等於同一個 batch 寫入後的 `mesh_reports/{handle}.reportTime`（以 `getAfter` 檢查）。因為 `mesh_reports` 只能往新的方向更新，收據也就只會往前走。
+- 刪：只有 Administrator。
 
 `validInstallation(handle)`：鍵恰好是 5.3 列出的那些（`hasAll` 與 `hasOnly`）；`handle` 符合 `^[0-9a-f]{12}$` 且等於 `reporterHandle`；`signingPublicKey` 與 `noticePublicKey` 都是 32 bytes；`registeredAt == request.time`。
 
@@ -206,11 +241,11 @@ match /{path=**}/installations/{handle} {
 
 ### 7.5 寫入與去重
 
-- 用 `set`（整份覆寫，不 merge）寫 `mesh_reports/{reporterHandle}`，`uploadedAt` 用 `FieldValue.serverTimestamp()`。
+- 用一個 `WriteBatch` 同時 `set`（整份覆寫，不 merge）兩份文件：`mesh_reports/{reporterHandle}`（`schemaVersion` 3，含原樣的 `adminEnvelope`，`uploadedAt` 用 `FieldValue.serverTimestamp()`）與 `mesh_report_receipts/{reporterHandle}`（`reporterHandle` 與相同的 `reportTime`）。兩筆一起成功或一起失敗。
 - **成功**：記下該 Handle 的 `reportTime`，從暫存移除。
 - **`PERMISSION_DENIED`**：最可能是其他 gateway 已寫入同一份或更新的回報（規則要求嚴格遞增），**視同成功**處理：記下 `reportTime`、從暫存移除。同時記一筆 log，方便排查是否為欄位或規則錯誤。
 - **`UNAVAILABLE` 等暫時性錯誤**：留在暫存，等下一次網路事件再試。`PERMISSION_DENIED` 以外的錯誤都算暫時性；寫入 30 秒沒有得到伺服器確認也算（Firestore 的寫入要等伺服器確認才完成，斷線時會一直等下去）。即時上傳失敗的回報同樣進暫存。
-- 不先讀再寫，以節省 Spark 方案每天 50,000 次讀取的額度。寫入額度為每天 20,000 次。舉著 SOS 或受傷的 Health Report 會由 Reporter 的裝置每 30 分鐘重發（ADR-0012），但重發不改 `reportTime`，7.3 的條件 4 會把它略過，不會多寫一次；寫入量仍取決於使用者送出新回報的次數，加上本機去重，量級在額度之內。
+- 不先讀再寫，以節省 Spark 方案每天 50,000 次讀取的額度。寫入額度為每天 20,000 次；每次上傳是一個含兩筆寫入的 batch（`mesh_reports` 與收據）。舉著 SOS 或受傷的 Health Report 會由 Reporter 的裝置每 30 分鐘重發（ADR-0012），但重發不改 `reportTime`，7.3 的條件 4 會把它略過，不會多寫一次；寫入量仍取決於使用者送出新回報的次數，加上本機去重，量級在額度之內。
 - 「已上傳過的最新 `reportTime`」只放記憶體；service 重啟後重傳一次會被規則拒絕並視同成功，不影響正確性。
 - 寫到一半斷線的那一筆可能留在 Firestore SDK 的磁碟佇列裡（ADR-0009 已接受）。
 

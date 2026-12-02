@@ -8,6 +8,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,6 +39,27 @@ class MeshGatewayTest {
         runCurrent()
 
         assertEquals(listOf(report to GATEWAY_UID), uploader.uploads)
+    }
+
+    @Test
+    fun `the uploaded report carries the Admin Envelope untouched, both live and after holding`() = runTest {
+        val liveEnvelope = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES) { ((it * 13) and 0xFF).toByte() }
+            .also { it[0] = 0x01 }
+        val heldEnvelope = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES) { ((it * 29) and 0xFF).toByte() }
+            .also { it[0] = 0x02 }
+        val gateway = gateway()
+
+        gateway.onReport(heard(handle = "aaaaaaaaaaaa", adminEnvelope = liveEnvelope))
+        runCurrent()
+
+        gateway.onNetworkChanged(false)
+        gateway.onReport(heard(handle = "bbbbbbbbbbbb", adminEnvelope = heldEnvelope))
+        gateway.onNetworkChanged(true)
+        runCurrent()
+
+        assertEquals(2, uploader.uploads.size)
+        assertArrayEquals(liveEnvelope, uploader.uploads[0].first.adminEnvelope)
+        assertArrayEquals(heldEnvelope, uploader.uploads[1].first.adminEnvelope)
     }
 
     @Test
@@ -483,9 +505,17 @@ class MeshGatewayTest {
         handle: String = "abcdef012345",
         reportTimeMs: Long = now - 60_000,
         sos: Boolean = true,
-        rawPacket: ByteArray = byteArrayOf(0x01, 0x30)
+        rawPacket: ByteArray = byteArrayOf(0x01, 0x30),
+        adminEnvelope: ByteArray = HealthReportPayload.noKeyAdminEnvelope()
     ) = GatewayReport(
-        payload = HealthReportPayload(handle, HealthStatus.SEVERE, ReportLocation(250_330_000, 1_215_654_000), reportTimeMs, sos),
+        payload = HealthReportPayload(
+            handle,
+            HealthStatus.SEVERE,
+            ReportLocation(250_330_000, 1_215_654_000),
+            reportTimeMs,
+            sos,
+            adminEnvelope
+        ),
         senderPeerID = "0102030405060708",
         rawPacket = rawPacket,
         announcement = null
