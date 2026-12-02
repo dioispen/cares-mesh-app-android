@@ -1,0 +1,764 @@
+{
+  "formatVersion": 1,
+  "envelopeSize": 369,
+  "plaintextSize": 320,
+  "context": "CARES-ADMIN-ENVELOPE-v1",
+  "byteOrder": "big-endian",
+  "options": {
+    "minorInjuryOptions": [
+      "擦傷",
+      "割傷",
+      "瘀傷 / 撞傷",
+      "扭傷",
+      "燙傷（輕度）",
+      "頭暈 / 頭痛",
+      "手指或腳趾骨折",
+      "輕度呼吸不適"
+    ],
+    "severeInjuryOptions": [
+      "四肢骨折",
+      "大量出血",
+      "嚴重燙傷",
+      "頭部外傷",
+      "胸腹部外傷",
+      "脊椎傷害",
+      "曾短暫失去意識"
+    ],
+    "mobilityOptions": [
+      "可自行行動",
+      "需要協助才能移動",
+      "無法移動"
+    ],
+    "locationOptions": [
+      "家中",
+      "避難所 / 收容處",
+      "親友住處",
+      "戶外或車上",
+      "其他"
+    ],
+    "housingOptions": [
+      "沒有損壞",
+      "輕微損壞，仍可居住",
+      "嚴重損壞，暫時無法居住",
+      "不清楚"
+    ],
+    "needOptions": [
+      "飲用水",
+      "食物",
+      "藥品",
+      "醫療協助",
+      "電力 / 充電",
+      "保暖衣物",
+      "臨時住所",
+      "交通接送",
+      "心理支持"
+    ],
+    "vulnerableOptions": [
+      "長者",
+      "幼童",
+      "孕婦",
+      "身心障礙者",
+      "慢性病患",
+      "寵物"
+    ],
+    "selfVulnerableOptions": [
+      "長者",
+      "孕婦",
+      "身心障礙者",
+      "慢性病患"
+    ],
+    "bloodTypes": [
+      "A 型",
+      "B 型",
+      "O 型",
+      "AB 型",
+      "不清楚"
+    ]
+  },
+  "keys": {
+    "0x01": {
+      "keyId": 1,
+      "privateHex": "b7b16f7b4cd63dde21cf24c2d1d2e1767cb6960496298bbb15a0b4964992182c",
+      "publicHex": "0d90896a29bf7ef8b1c5814459dc3dd9473a531e0d1127a849722d3abea7ec3d"
+    },
+    "0x02": {
+      "keyId": 2,
+      "privateHex": "5f78d8842db445af691ef44d94c17f13f1f8c9303443a1411c0aaa0d3a71cfb4",
+      "publicHex": "e1948be980b9a6574dd196c3a0cdaffddff61e96b6ba8886b95f59f47316f924"
+    }
+  },
+  "vectors": [
+    {
+      "id": "V1_full_survey",
+      "description": "已登入、完整狀況調查（含輕傷與重傷、needs 跨 2 bytes 位元圖）",
+      "keyId": 1,
+      "reporterHandleHex": "a1b2c3d4e5f6",
+      "ephemeralPrivateHex": "5b47121d79f669a5639414ea679607eef3d966a0e84f45ebf88bb4bd0ba02a24",
+      "ephemeralPublicHex": "b60ad75489df3a796079bed6c802bfd1b2b93abcb210426402fe120a0e021e66",
+      "input": {
+        "uid": "u1a2b3c4d5e6f7g8h9i0j1k2l3m4",
+        "name": "陳小明",
+        "area": "台北市大安區仁愛里",
+        "phone": "0912-345-678",
+        "bloodType": "O 型",
+        "medicalInfo": "高血壓、對盤尼西林過敏",
+        "emergencyContactName": "陳大明",
+        "emergencyContactPhone": "0987-654-321",
+        "emergencyContactRelation": "兄長",
+        "survey": {
+          "injuries": [
+            "擦傷",
+            "頭暈 / 頭痛",
+            "大量出血",
+            "曾短暫失去意識"
+          ],
+          "mobility": "需要協助才能移動",
+          "location": "家中",
+          "companions": 3,
+          "housing": "輕微損壞，仍可居住",
+          "needs": [
+            "飲用水",
+            "醫療協助",
+            "心理支持"
+          ],
+          "vulnerable": [
+            "長者",
+            "寵物"
+          ],
+          "selfVulnerable": [
+            "慢性病患"
+          ],
+          "notes": "三樓樓梯受損，請由後門進入"
+        }
+      },
+      "expectedDecoded": {
+        "formatVersion": 1,
+        "presence": 3,
+        "hasAccount": true,
+        "hasSurvey": true,
+        "truncated": false,
+        "uid": "u1a2b3c4d5e6f7g8h9i0j1k2l3m4",
+        "name": "陳小明",
+        "area": "台北市大安區仁愛里",
+        "phone": "0912-345-678",
+        "bloodType": "O 型",
+        "medicalInfo": "高血壓、對盤尼西林過敏",
+        "emergencyContactName": "陳大明",
+        "emergencyContactPhone": "0987-654-321",
+        "emergencyContactRelation": "兄長",
+        "survey": {
+          "injuries": [
+            "擦傷",
+            "頭暈 / 頭痛",
+            "大量出血",
+            "曾短暫失去意識"
+          ],
+          "mobility": "需要協助才能移動",
+          "location": "家中",
+          "companions": 3,
+          "housing": "輕微損壞，仍可居住",
+          "needs": [
+            "飲用水",
+            "醫療協助",
+            "心理支持"
+          ],
+          "vulnerable": [
+            "長者",
+            "寵物"
+          ],
+          "selfVulnerable": [
+            "慢性病患"
+          ],
+          "notes": "三樓樓梯受損，請由後門進入"
+        }
+      },
+      "plaintextHex": "01031c75316132623363346435653666376738683969306a316b326c336d3409e999b3e5b08fe6988e1be58fb0e58c97e5b882e5a4a7e5ae89e58d80e4bb81e6849be9878c422102010302010921080c303931322d3334352d3637380321e9ab98e8a180e5a393e38081e5b08de79ba4e5b0bce8a5bfe69e97e9818ee6958f09e999b3e5a4a7e6988e0c303938372d3635342d33323106e58584e995b727e4b889e6a893e6a893e6a2afe58f97e6908defbc8ce8ab8be794b1e5be8ce99680e980b2e585a5000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "trace": {
+        "sharedHex": "e49fbfbb34c6fd4088a9a221201621a3ea177f5076a8f9998161f5a557aa1823",
+        "keyHex": "8143740bd7b05b6c042569137ddc7a0ac356570c7a6d93f0c92fc922460fe055",
+        "nonceHex": "7ec4d394d3a39786162811e0",
+        "aadHex": "43415245532d41444d494e2d454e56454c4f50452d763101a1b2c3d4e5f6"
+      },
+      "envelopeHex": "01b60ad75489df3a796079bed6c802bfd1b2b93abcb210426402fe120a0e021e663d61f5af6cf19c56fc277e19401c8f0c33e24f16315a0f083e1a77f5b1c5e73c6c1ddd05c7ed7bdfa63654b93c2f80434d3ad3234765fb803a7a9e6fdbdd6ca9a9538a73a8621d9e2cf0915fbb7602496e7d744bf99dc2363620fb6dcad124258fca918d5abce5410ebf7921d280e1d76e287f37a257c17919bc8eb01cef3ffea26552f353b36109e6ee392c27627d591cee427b52b18bc9b5d2241a678a3f048abc68e3f99e8061f48c94d9692a5f1281d18a1d4e840db1e52069dc1d5a212d33312e062a4218b14f523f06217be9b918ebe6990355e2538170e794775af21322786c16eab0309a7a13237fe32be80b688420b41672da1c1490afb26736e5d6fed74659be7d6597eeebd61be4f323c1b77801b11ffc61be34901f070abd2be53dda0890e2b41ee5b797ecf74f6d48d9ee7810366144318efe0414abf52bc5548bb73f36dd983b78181110bacf664b8a"
+    },
+    {
+      "id": "V2_sos_no_survey",
+      "description": "已登入、只舉 SOS 沒有狀況調查（presence = 0x01）",
+      "keyId": 1,
+      "reporterHandleHex": "112233445566",
+      "ephemeralPrivateHex": "56b5d32129f31859ab6ba97a876fe98baef45eca0f62f16b57ff248d2a0ed4e6",
+      "ephemeralPublicHex": "2dfc41e2745a4e8a130ef2694674a056ec0f29dd13223891929f62f4b9bb746c",
+      "input": {
+        "uid": "sosUserUid1234567890abcdefgh",
+        "name": "林美華",
+        "area": "新北市板橋區",
+        "phone": "0922333444",
+        "bloodType": "AB 型",
+        "medicalInfo": "氣喘",
+        "emergencyContactName": "林爸爸",
+        "emergencyContactPhone": "0911222333",
+        "emergencyContactRelation": "父親",
+        "survey": null
+      },
+      "expectedDecoded": {
+        "formatVersion": 1,
+        "presence": 1,
+        "hasAccount": true,
+        "hasSurvey": false,
+        "truncated": false,
+        "uid": "sosUserUid1234567890abcdefgh",
+        "name": "林美華",
+        "area": "新北市板橋區",
+        "phone": "0922333444",
+        "bloodType": "AB 型",
+        "medicalInfo": "氣喘",
+        "emergencyContactName": "林爸爸",
+        "emergencyContactPhone": "0911222333",
+        "emergencyContactRelation": "父親",
+        "survey": null
+      },
+      "plaintextHex": "01011c736f735573657255696431323334353637383930616263646566676809e69e97e7be8ee88faf12e696b0e58c97e5b882e69dbfe6a98be58d80000000000000000000000a303932323333333434340406e6b0a3e5969809e69e97e788b8e788b80a3039313132323233333306e788b6e8a6aa0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "trace": {
+        "sharedHex": "fe2071b28089b1db143a145d094a7d617f02ed06bff983c08a8395ef77850e41",
+        "keyHex": "400efe6eec12848e3a70b65199121a52656c37f90f15d50ad6612a3fe8a039c8",
+        "nonceHex": "37f9fd82d5f0f1521541d8a7",
+        "aadHex": "43415245532d41444d494e2d454e56454c4f50452d763101112233445566"
+      },
+      "envelopeHex": "012dfc41e2745a4e8a130ef2694674a056ec0f29dd13223891929f62f4b9bb746ca92a4d9db644ff1bb4ba103d3028778d63f987faaf96e03fb7425b473942363ea2bdac66ce81e18d5f13909f0ed92fb5b6c25bc665f9f5b602b5e5f76efed24b74444d09389bd2b77d6cea6387c4a7e0548e003990e27738ef6de39503606bee6e904859395453a79ccd58b2d116263d29ed86668bc872783f477a298b4fe65e96687324fa1106acd5c2613061265fc3f8607c3c123572716488385c17a40af037d7aa7ea14d1e35f3bbdf05c232c16dc9c9b2204c5bc82435d15ab64305bc8e2aca98ee705455865969d147de42741c90f45e050e43b1ee0d5fd471f221339230ec425e03fe02130212d2f5ed1b9a6945520b27329440561ebac76d978230c890077a400cbe8ea3710950f3fdb6880688d8ea9e5a1d66690d55f8bed422d29c4277c61e5f2e03510fe5d4eedc013612030e1478c178b9941deb61b790f25f5785f0ec426d36447ce87e345ae4ffd0a8"
+    },
+    {
+      "id": "V3_unauthenticated",
+      "description": "未登入（uid 為空）但有狀況調查（presence = 0x02）",
+      "keyId": 1,
+      "reporterHandleHex": "010203040506",
+      "ephemeralPrivateHex": "de18cf9c0fe099cdb534051e3d0cf333ce754f51c8402ee292787196c76019d0",
+      "ephemeralPublicHex": "1da26fe16202d58556fdf5656ab2e5c1fdd5ff2d1abbf97ea9893eadbdd7e105",
+      "input": {
+        "uid": null,
+        "name": "王訪客",
+        "area": "花蓮市",
+        "phone": "",
+        "bloodType": null,
+        "medicalInfo": "",
+        "emergencyContactName": "",
+        "emergencyContactPhone": "",
+        "emergencyContactRelation": "",
+        "survey": {
+          "injuries": [
+            "割傷"
+          ],
+          "mobility": "可自行行動",
+          "location": "避難所 / 收容處",
+          "companions": 0,
+          "housing": "不清楚",
+          "needs": [
+            "食物",
+            "電力 / 充電"
+          ],
+          "vulnerable": [],
+          "selfVulnerable": [],
+          "notes": "目前安全"
+        }
+      },
+      "expectedDecoded": {
+        "formatVersion": 1,
+        "presence": 2,
+        "hasAccount": false,
+        "hasSurvey": true,
+        "truncated": false,
+        "uid": null,
+        "name": "王訪客",
+        "area": "花蓮市",
+        "phone": "",
+        "bloodType": null,
+        "medicalInfo": "",
+        "emergencyContactName": "",
+        "emergencyContactPhone": "",
+        "emergencyContactRelation": "",
+        "survey": {
+          "injuries": [
+            "割傷"
+          ],
+          "mobility": "可自行行動",
+          "location": "避難所 / 收容處",
+          "companions": 0,
+          "housing": "不清楚",
+          "needs": [
+            "食物",
+            "電力 / 充電"
+          ],
+          "vulnerable": [],
+          "selfVulnerable": [],
+          "notes": "目前安全"
+        }
+      },
+      "plaintextHex": "01020009e78e8be8a8aae5aea209e88ab1e893aee5b882000201020004001200000000000000000ce79baee5898de5ae89e585a800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "trace": {
+        "sharedHex": "43cbf23211a405fa38906f16d8a89a06f1ca65fa5c8bfc7f444b669c14e3876e",
+        "keyHex": "b3d40f0effbf571d1b0aeeedd0ab82c4c555646ab74ca7ccb0dcee422dd26782",
+        "nonceHex": "c384d0bd3f916589d49e6fb8",
+        "aadHex": "43415245532d41444d494e2d454e56454c4f50452d763101010203040506"
+      },
+      "envelopeHex": "011da26fe16202d58556fdf5656ab2e5c1fdd5ff2d1abbf97ea9893eadbdd7e10511e19877abaffe61df244aa39d8a4ae4c0461597be815138a742d3bcebc3d410583f36a766a66136920033f0307a97aeb8aebe7365a42ca4156cce9ebd81008bb2a566cf42a710ba7c970a7703dea4f79056bd176128a6a911aeff113d86f6309ae5eb27d7b809aa1a049c55d8c165c463cf47e25a2c1170291e71bca4a18e3ab0da4e84f445816459edde02cfc3eb5f23293ba92a478f47b01b5267860c69a96edd597459be4fa5e1af1fa7a2f14ecb5328b2048965d5deb70c2fb9795bc72babc98a1ca05a05a840490e8b64eb48ee0ec68daf1b4ae93a988d8d40d461c156300337f0e30b32c1a08a89741ea5de0bd184171f30124d34e9b709d70f6ce148e0f78f3c61c5b9588e6be966acf339aa7055254ca60da9f52ef746bd19b43f148c57191422a53633e19cb1b94ec94a936f99848d914824a5b7bb2fdbff2aa64bcb2591e9f7ed8a8c8981ad46d2c270cc"
+    },
+    {
+      "id": "V4_minimal_empty",
+      "description": "未登入、無狀況調查、全欄位留空（presence = 0x00）",
+      "keyId": 1,
+      "reporterHandleHex": "000000000001",
+      "ephemeralPrivateHex": "56cd0971b3b5ae5a206feb8afe9aa85ea3722a3b4513ef9194204c630b04f3cd",
+      "ephemeralPublicHex": "ab26b60bf78a33c554e7a3afa8834158d5a0e01c7b43d1e66f24556e90b06f40",
+      "input": {
+        "uid": null,
+        "name": "",
+        "area": "",
+        "phone": "",
+        "bloodType": null,
+        "medicalInfo": "",
+        "emergencyContactName": "",
+        "emergencyContactPhone": "",
+        "emergencyContactRelation": "",
+        "survey": null
+      },
+      "expectedDecoded": {
+        "formatVersion": 1,
+        "presence": 0,
+        "hasAccount": false,
+        "hasSurvey": false,
+        "truncated": false,
+        "uid": null,
+        "name": "",
+        "area": "",
+        "phone": "",
+        "bloodType": null,
+        "medicalInfo": "",
+        "emergencyContactName": "",
+        "emergencyContactPhone": "",
+        "emergencyContactRelation": "",
+        "survey": null
+      },
+      "plaintextHex": "0100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "trace": {
+        "sharedHex": "71ebe34a5d8b10e13d2831eb0cab5f3abaa00c5f7934c352bf749ebe1501a179",
+        "keyHex": "4694d13058451c5c62b08fad49521c78bc9ab57f0e474eea052db482a76a59cf",
+        "nonceHex": "4727a81f852a2ea9eb3e6f78",
+        "aadHex": "43415245532d41444d494e2d454e56454c4f50452d763101000000000001"
+      },
+      "envelopeHex": "01ab26b60bf78a33c554e7a3afa8834158d5a0e01c7b43d1e66f24556e90b06f403f4894060fa58f6c14c04669b7704bf99d52dd21d4d612748ee0ccd46d59ac96890b8c7483be91a845ab3fcef33b4e897f781e19e99462dd08d5243f08879e29e72e0cd05898cf7860b12601e59c666825dc28d5e5ab5d1446afaf17ae06656abcbe1d7f311019e961552256fdf07eae747c6ec7261c5718893e9647b04e0418cb71c905d359b7193a34305b6d1633d9753fef654d135a3af728f421491851cc65d5909976832b6a2bfc7c6239abaa4084657a1e5759d186c1d3bfcaa8c1e2c898341aa6c61475837d43f008e286d6f91d90a6e28eaa3a919ba339e36173f8288a561649ce15699e207ddc70238431e3e867d256ef2f9e8b0118fa74de752dcee9495027817685e6be9fe25a6c578bbb5067e4dde25b4e39bb446d6cb732b586ccc7cf8c806b88c27b742410fcab2d78649888570b0deea8aafd998da6d2c9d6018dc3641d2c8f4761f7ae2e483120ee"
+    },
+    {
+      "id": "V5_exact_limits",
+      "description": "所有欄位都在上限邊界（合計 303 bytes + 17 bytes 補 0，不截斷，presence = 0x03）",
+      "keyId": 1,
+      "reporterHandleHex": "abcdef012345",
+      "ephemeralPrivateHex": "97c8b75eda6c1c2d7b61f9d43efa8ec3670c0ef0554f203967d8b00e8b561917",
+      "ephemeralPublicHex": "75c3f68cdb4cb557caa5320c53754a5759f46f05654f2865deefe4fca8697f7d",
+      "input": {
+        "uid": "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu",
+        "name": "甲乙丙丁戊己",
+        "area": "台北市信義區松壽路十段",
+        "phone": "0912-3456-789012",
+        "bloodType": "不清楚",
+        "medicalInfo": "一二三四五六七八九十一二三四五六七八九十",
+        "emergencyContactName": "子丑寅卯辰巳",
+        "emergencyContactPhone": "0987-6543-210987",
+        "emergencyContactRelation": "外曾祖母",
+        "survey": {
+          "injuries": [
+            "擦傷",
+            "割傷",
+            "瘀傷 / 撞傷",
+            "扭傷",
+            "燙傷（輕度）",
+            "頭暈 / 頭痛",
+            "手指或腳趾骨折",
+            "輕度呼吸不適",
+            "四肢骨折",
+            "大量出血",
+            "嚴重燙傷",
+            "頭部外傷",
+            "胸腹部外傷",
+            "脊椎傷害",
+            "曾短暫失去意識"
+          ],
+          "mobility": "無法移動",
+          "location": "其他",
+          "companions": 255,
+          "housing": "不清楚",
+          "needs": [
+            "飲用水",
+            "食物",
+            "藥品",
+            "醫療協助",
+            "電力 / 充電",
+            "保暖衣物",
+            "臨時住所",
+            "交通接送",
+            "心理支持"
+          ],
+          "vulnerable": [
+            "長者",
+            "幼童",
+            "孕婦",
+            "身心障礙者",
+            "慢性病患",
+            "寵物"
+          ],
+          "selfVulnerable": [
+            "長者",
+            "孕婦",
+            "身心障礙者",
+            "慢性病患"
+          ],
+          "notes": "一二三四五六七八九十一二三四五六七八九十一二三四五"
+        }
+      },
+      "expectedDecoded": {
+        "formatVersion": 1,
+        "presence": 7,
+        "hasAccount": true,
+        "hasSurvey": true,
+        "truncated": true,
+        "uid": "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu",
+        "name": "甲乙丙丁戊己",
+        "area": "台北市信義區松壽路十",
+        "phone": "0912-3456-789012",
+        "bloodType": "不清楚",
+        "medicalInfo": "一二三四五六七八九十一二三四五六七八九十",
+        "emergencyContactName": "子丑寅卯辰巳",
+        "emergencyContactPhone": "0987-6543-210987",
+        "emergencyContactRelation": "外曾祖母",
+        "survey": {
+          "injuries": [
+            "擦傷",
+            "割傷",
+            "瘀傷 / 撞傷",
+            "扭傷",
+            "燙傷（輕度）",
+            "頭暈 / 頭痛",
+            "手指或腳趾骨折",
+            "輕度呼吸不適",
+            "四肢骨折",
+            "大量出血",
+            "嚴重燙傷",
+            "頭部外傷",
+            "胸腹部外傷",
+            "脊椎傷害",
+            "曾短暫失去意識"
+          ],
+          "mobility": "無法移動",
+          "location": "其他",
+          "companions": 255,
+          "housing": "不清楚",
+          "needs": [
+            "飲用水",
+            "食物",
+            "藥品",
+            "醫療協助",
+            "電力 / 充電",
+            "保暖衣物",
+            "臨時住所",
+            "交通接送",
+            "心理支持"
+          ],
+          "vulnerable": [
+            "長者",
+            "幼童",
+            "孕婦",
+            "身心障礙者",
+            "慢性病患",
+            "寵物"
+          ],
+          "selfVulnerable": [
+            "長者",
+            "孕婦",
+            "身心障礙者",
+            "慢性病患"
+          ],
+          "notes": "一二三四五六七八九十一二三四五六七八九十一二三四五"
+        }
+      },
+      "plaintextHex": "01072475757575757575757575757575757575757575757575757575757575757575757575757512e794b2e4b999e4b899e4b881e6888ae5b7b11ee58fb0e58c97e5b882e4bfa1e7bea9e58d80e69dbee5a3bde8b7afe58d817fff0305ff0401ff3f0f10303931322d333435362d373839303132053ce4b880e4ba8ce4b889e59b9be4ba94e585ade4b883e585abe4b99de58d81e4b880e4ba8ce4b889e59b9be4ba94e585ade4b883e585abe4b99de58d8112e5ad90e4b891e5af85e58dafe8beb0e5b7b310303938372d363534332d3231303938370ce5a496e69bbee7a596e6af8d4be4b880e4ba8ce4b889e59b9be4ba94e585ade4b883e585abe4b99de58d81e4b880e4ba8ce4b889e59b9be4ba94e585ade4b883e585abe4b99de58d81e4b880e4ba8ce4b889e59b9be4ba940000000000000000000000000000000000",
+      "trace": {
+        "sharedHex": "4c9e3c4cdd1f0c6f80e37998a758a71936c16401033a449f3b362dd0064c6574",
+        "keyHex": "93d0a0f3ebebb63d9528f8f5ade1c573378f1d5f1bf17021a57f2e365c4204f1",
+        "nonceHex": "cbe0be749d62f038ba7193a9",
+        "aadHex": "43415245532d41444d494e2d454e56454c4f50452d763101abcdef012345"
+      },
+      "envelopeHex": "0175c3f68cdb4cb557caa5320c53754a5759f46f05654f2865deefe4fca8697f7df287b1ae833f59b05d001ee05076f689879ef7a4ca6c67c6d1731b97857605cedf7af60381a2814a51e9abe26495bfd674cab5a50e7c2e119d0714e23abf92cda383d1cf45d4ccfcef7aa73de35f476b9d8508ffce4a38de2baf3486420128bddbc3c507a46ce8aee6f090d5f4f2d8f81870e37ef5026e0b3f5c757eed3206f459e13e01e09a75f619360ada28d17a491604995adcc3cc110181113eb1c002463c6dd70b047c79117913eea6e162534a073d97baead38ae4ae4b09f314972ce367d4d078ffed226d284656e2678375bb84e76bcd4755e0ac6a4fa0616898df7c7a03357329b8732e479a40e5ee49cd11613aa3fdabcf07080b0ae8d11585a9e9c4199f9514a9f336d36c60b6c6f061ffaadcebb301aab1c99230d8fae9160b099149dcd2fac2cce7a6d93bbac8d6e9e5dd8fcd0b751ea434e7f0e125941ea71d490a62f2c33c740760f7a1b0f00cb6b0"
+    },
+    {
+      "id": "V6_truncation_utf8_boundaries",
+      "description": "多欄位超過上限且跨 UTF-8 多位元組字元邊界（含 3-byte 中文與 4-byte emoji），presence = 0x07",
+      "keyId": 1,
+      "reporterHandleHex": "5566778899aa",
+      "ephemeralPrivateHex": "f6622d27986f7b9a36affa551e777faa3169c1a04bfa79f433ae7d302be1fadc",
+      "ephemeralPublicHex": "6f8e58feb112c6e168100ae039b141dfe277d091f7f18728722508ae0e97d723",
+      "input": {
+        "uid": "truncUser0123456789abcdef012",
+        "name": "A一二三四五六",
+        "area": "區區區區區區區區區區區",
+        "phone": "09123456789012345678",
+        "bloodType": "B 型",
+        "medicalInfo": "AB病病病病病病病病病病病病病病病病病病病病",
+        "emergencyContactName": "聯絡人一二三四",
+        "emergencyContactPhone": "09876543210987654",
+        "emergencyContactRelation": "親戚關係一",
+        "survey": {
+          "injuries": [
+            "扭傷",
+            "脊椎傷害"
+          ],
+          "mobility": "無法移動",
+          "location": "戶外或車上",
+          "companions": 300,
+          "housing": "嚴重損壞，暫時無法居住",
+          "needs": [
+            "藥品",
+            "臨時住所"
+          ],
+          "vulnerable": [
+            "幼童",
+            "孕婦"
+          ],
+          "selfVulnerable": [
+            "長者",
+            "孕婦"
+          ],
+          "notes": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx🚑"
+        }
+      },
+      "expectedDecoded": {
+        "formatVersion": 1,
+        "presence": 7,
+        "hasAccount": true,
+        "hasSurvey": true,
+        "truncated": true,
+        "uid": "truncUser0123456789abcdef012",
+        "name": "A一二三四五",
+        "area": "區區區區區區區區區區",
+        "phone": "0912345678901234",
+        "bloodType": "B 型",
+        "medicalInfo": "AB病病病病病病病病病病病病病病病病病病病",
+        "emergencyContactName": "聯絡人一二三",
+        "emergencyContactPhone": "0987654321098765",
+        "emergencyContactRelation": "親戚關係",
+        "survey": {
+          "injuries": [
+            "扭傷",
+            "脊椎傷害"
+          ],
+          "mobility": "無法移動",
+          "location": "戶外或車上",
+          "companions": 255,
+          "housing": "嚴重損壞，暫時無法居住",
+          "needs": [
+            "藥品",
+            "臨時住所"
+          ],
+          "vulnerable": [
+            "幼童",
+            "孕婦"
+          ],
+          "selfVulnerable": [
+            "長者",
+            "孕婦"
+          ],
+          "notes": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "plaintextHex": "01071c7472756e6355736572303132333435363738396162636465663031321041e4b880e4ba8ce4b889e59b9be4ba941ee58d80e58d80e58d80e58d80e58d80e58d80e58d80e58d80e58d80e58d8020080304ff03004406031030393132333435363738393031323334023b4142e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e79785e7978512e881afe7b5a1e4babae4b880e4ba8ce4b88910303938373635343332313039383736350ce8a6aae6889ae9979ce4bf824878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787800000000000000000000000000000000000000000000000000000000000000",
+      "trace": {
+        "sharedHex": "0f9039cc5352b1c2c534d8a09db5962091677bfdb3d9e01168bd103074beeb42",
+        "keyHex": "5881e1062208e2e41c39aa1cfc7747099fbe62139b50a750a1d03ea9e5eace8a",
+        "nonceHex": "dcb0e64b09d6f8a434e70cf9",
+        "aadHex": "43415245532d41444d494e2d454e56454c4f50452d7631015566778899aa"
+      },
+      "envelopeHex": "016f8e58feb112c6e168100ae039b141dfe277d091f7f18728722508ae0e97d723606b3e2e824296f33b29c34ac7116609ccf88f20f1e72556b49d39ed158784af7f7b5b23a687a3a8c0041beee0ee983ebe711495b0f91acdf8a309e5a285f3465f5af50e4fa8995b500f96c8cf9c4249a2d11870cb3d31aa108a592dcc618f6d8255d68c2e5c4f0e11aa5cf8615229c0c8f5a5e61e5848ad30424d6ac9a9bda3bb7e87d497964fd93a83ebd83595d1fc1a7e5ad62ca3f3759c83405139a8bb39a31779e897119281d604f6e97e9c7f01fee3e9007a842a8c0b1430a5b52fcc48b9784dc085a3f4fbabe5a03b2adf47449e01df3efd8db90a785ea6bdc713325e8c3b9d937aae9348c881f065b4c7a3a67f5eac55179387d02c26951eb12bc1f2365e9d06dee621eab338bec7e2ed9220e6c2cb99a6392a3de0e8a8a02c55605ac7ffcf292a91d9abf022ac5967ad02c24ecd06563c99dc35c4788b01c34d675d1a60cd62bb4ee5fc983c1b46377ec6cc"
+    },
+    {
+      "id": "V7_uid_too_long",
+      "description": "uid 超過 36 bytes（37 bytes）時 uid 留空、presence bit0 = 0、且不設截斷旗標 bit2",
+      "keyId": 1,
+      "reporterHandleHex": "deadbeefcafe",
+      "ephemeralPrivateHex": "43fc4f569ddd84e5637192c49490b9367b6b1ae63017a116f88ad2bfb860389d",
+      "ephemeralPublicHex": "0fadc7b635f477a0766f86ef1160fbdc2ed909f899830b652a7a92b442411329",
+      "input": {
+        "uid": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "name": "張三",
+        "area": "台中市",
+        "phone": "0900111222",
+        "bloodType": "A 型",
+        "medicalInfo": "",
+        "emergencyContactName": "",
+        "emergencyContactPhone": "",
+        "emergencyContactRelation": "",
+        "survey": null
+      },
+      "expectedDecoded": {
+        "formatVersion": 1,
+        "presence": 0,
+        "hasAccount": false,
+        "hasSurvey": false,
+        "truncated": false,
+        "uid": null,
+        "name": "張三",
+        "area": "台中市",
+        "phone": "0900111222",
+        "bloodType": "A 型",
+        "medicalInfo": "",
+        "emergencyContactName": "",
+        "emergencyContactPhone": "",
+        "emergencyContactRelation": "",
+        "survey": null
+      },
+      "plaintextHex": "01000006e5bcb5e4b88909e58fb0e4b8ade5b882000000000000000000000a30393030313131323232010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "trace": {
+        "sharedHex": "9abc1009ba92b7ab6c6ed052c86228d8ed3eab6c5df49954198789bd455f6f02",
+        "keyHex": "b66e659772a88f4fe8163042f61a3015dbeac78c2493f689b2d73df84c826d3b",
+        "nonceHex": "b24104218ffbac80207b6525",
+        "aadHex": "43415245532d41444d494e2d454e56454c4f50452d763101deadbeefcafe"
+      },
+      "envelopeHex": "010fadc7b635f477a0766f86ef1160fbdc2ed909f899830b652a7a92b442411329a25f3be06e8287b548e1c7f4ac43cad95de09fb19f9a799ea66d6fb7b46cc3ee854a2993458af137439e9abefeeff3557fec0b66ceb3ae176351c040ba05b1cb8ce6cd5bc7cf5a41b3a18701ba1f6676b5cbe6b607cb2f6206d6ee1a8bf1b9795a7e032d8b0d6bb81a56824a0b0d5d34b9ac2359502933ef29d2076772af05fcf75c8dfc3dc88153a3626fe4f761c8c77b6691969c2fd785c22d55a58989e7a990774b059cc5e12ef7bea7840b15ab3328652bee81d51da34e0e1b86a69f25bfbaa27d2dfc6b8784a898c64278e0ae238cc374090c70c5fe8db63ae0ab983a0ad014309ffb7f59dd160597ca869626bee2ea6fa4f6e327e4edc6f3a6a58962fa0f83470037b9a37be83ee023c15f9f3a385df1953a8f020ecd11cdeff079e073bf4f1fb7edac49017e1d43eb573faf9433f7cf5900f02aa85bceef37d10caeb90755b9d3acf415967a1f5cf553ff030b"
+    },
+    {
+      "id": "V8_key_id_02",
+      "description": "以 keyId 0x02 加密（驗證換 key 與 info／aad 的 keyId 綁定）",
+      "keyId": 2,
+      "reporterHandleHex": "123456789abc",
+      "ephemeralPrivateHex": "ca224e0a05e0906f58e65b393e4bdc0bac3fe40f90c74d9d5ca875350eb918dd",
+      "ephemeralPublicHex": "108e2c3ca77f650bfd486bf6e640c8bcf14bf5e3fb560993a52e9f1fb9fc314b",
+      "input": {
+        "uid": "key2UserUid00000000000000001",
+        "name": "李四",
+        "area": "高雄市前鎮區",
+        "phone": "0933444555",
+        "bloodType": "A 型",
+        "medicalInfo": "",
+        "emergencyContactName": "",
+        "emergencyContactPhone": "",
+        "emergencyContactRelation": "",
+        "survey": {
+          "injuries": [
+            "四肢骨折"
+          ],
+          "mobility": "無法移動",
+          "location": "親友住處",
+          "companions": 1,
+          "housing": "沒有損壞",
+          "needs": [
+            "交通接送"
+          ],
+          "vulnerable": [
+            "身心障礙者"
+          ],
+          "selfVulnerable": [
+            "身心障礙者"
+          ],
+          "notes": "需要輪椅"
+        }
+      },
+      "expectedDecoded": {
+        "formatVersion": 1,
+        "presence": 3,
+        "hasAccount": true,
+        "hasSurvey": true,
+        "truncated": false,
+        "uid": "key2UserUid00000000000000001",
+        "name": "李四",
+        "area": "高雄市前鎮區",
+        "phone": "0933444555",
+        "bloodType": "A 型",
+        "medicalInfo": "",
+        "emergencyContactName": "",
+        "emergencyContactPhone": "",
+        "emergencyContactRelation": "",
+        "survey": {
+          "injuries": [
+            "四肢骨折"
+          ],
+          "mobility": "無法移動",
+          "location": "親友住處",
+          "companions": 1,
+          "housing": "沒有損壞",
+          "needs": [
+            "交通接送"
+          ],
+          "vulnerable": [
+            "身心障礙者"
+          ],
+          "selfVulnerable": [
+            "身心障礙者"
+          ],
+          "notes": "需要輪椅"
+        }
+      },
+      "plaintextHex": "01031c6b65793255736572556964303030303030303030303030303030303106e69d8ee59b9b12e9ab98e99b84e5b882e5898de98eaee58d80010003030101008008040a3039333334343435353501000000000ce99c80e8a681e8bcaae6a4850000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "trace": {
+        "sharedHex": "b0d0620c1dbdf84ebe896ce60c21838b8438b3409b467bc6019883e950fab94f",
+        "keyHex": "6552acf029c1a4b7c7593aac522058c2910aa254d2b875835ecac3afae53818b",
+        "nonceHex": "578b01b828707eb7937781c5",
+        "aadHex": "43415245532d41444d494e2d454e56454c4f50452d763102123456789abc"
+      },
+      "envelopeHex": "02108e2c3ca77f650bfd486bf6e640c8bcf14bf5e3fb560993a52e9f1fb9fc314b8b797f570420750734cf159e087fc459452653740c12ba1670f3176dd3badcd9a1d4fa14d84039e6a305be971cf4eaf746afdc6f1aa91d8993bfd56c93620ab2e15655a5a1f7536b39fb3acc37c62260b1d85e8762bf9c69b6e229eef1598e022d108b5851f87eb31b10454a348907ae21f44e4dffa1c2decb7b2dfc2f289af57eec0a44f2fc0c1b3bd28554506a97030044ece61f1bb1a8e70bff4562f4c002c88f608b93bfb910b62d4a5b200bd46f47a34a7e40aaeb986734f1636c16697637e14b604fba279dbd858ff345d1651c6614be74ccf5d3c1ba89a15d3c3002f93a00d944d0d5f1df180742a6c76bd3bf83b17ad6d9dce6a2c249815f054ce394b7687bc4d41f1c4b2585bb706449f66069ba92fc72252d057937721cba6a521639324f632d1e10950b8fcd80f1bc8aa1156e94fdd4642770b4c7b6c86e928177e14f39ce310fd1dc822526f9c6f7737f"
+    }
+  ],
+  "negativeVectors": [
+    {
+      "id": "N1_key_id_zero",
+      "description": "keyId 為 0x00（無金鑰／實驗發送器），管理後台不解密",
+      "reporterHandleHex": "a1b2c3d4e5f6",
+      "envelopeHex": "008af79af0fc2322eede11ca318d2ea64cc370ab96dc514fbdd9008bf32c3504cc2c55c46c78910c83247b9e24dba27ca3165f1db8d1401678e0af285717916e7e421045ebf5689160fd5f093bfbe27133b0135e0945d68aa54be0d75f15000fd22b3d1d11cb00b776e511319ece54da6dc525e0049fd4fb34e92a03d6a077c1e78a1850eea0c0758026de3870da602afcd5cd724e1be00f34f8387a18e94004ea8d0c42ef2a7b7fc4f4ddc497bfd0b266fdfba2a3a9ece5c3de196bb8ee1a0e02952f662ecf40a9d0dbabfbea65fa50303aba8bdbf5ff1db957ad753ea915b664f749035b5ce4a645ad345458a14e13bb710765bdd482d4aea22944f6757f011eaa40b69772a173306dd3e17bc62c221afd6f5c41c2b3139bfc53a312f53568d3f0c849d5eaa7c3bf278ebb3d6fa19dbb58b0fa034dd9270bd78e747302fba089ff79c59d0304f595c7226d247a253d8ee06293a11c309a2fab67915a3602ec786bd659c1be0749670e6add9284b4208c",
+      "expectedOutcome": "no_key"
+    },
+    {
+      "id": "N2_tampered_ciphertext",
+      "description": "V1 的密文被竄改 1 bit，GCM 驗證必須失敗",
+      "reporterHandleHex": "a1b2c3d4e5f6",
+      "envelopeHex": "01b60ad75489df3a796079bed6c802bfd1b2b93abcb210426402fe120a0e021e663d61f5af6cf19c57fc277e19401c8f0c33e24f16315a0f083e1a77f5b1c5e73c6c1ddd05c7ed7bdfa63654b93c2f80434d3ad3234765fb803a7a9e6fdbdd6ca9a9538a73a8621d9e2cf0915fbb7602496e7d744bf99dc2363620fb6dcad124258fca918d5abce5410ebf7921d280e1d76e287f37a257c17919bc8eb01cef3ffea26552f353b36109e6ee392c27627d591cee427b52b18bc9b5d2241a678a3f048abc68e3f99e8061f48c94d9692a5f1281d18a1d4e840db1e52069dc1d5a212d33312e062a4218b14f523f06217be9b918ebe6990355e2538170e794775af21322786c16eab0309a7a13237fe32be80b688420b41672da1c1490afb26736e5d6fed74659be7d6597eeebd61be4f323c1b77801b11ffc61be34901f070abd2be53dda0890e2b41ee5b797ecf74f6d48d9ee7810366144318efe0414abf52bc5548bb73f36dd983b78181110bacf664b8a",
+      "expectedOutcome": "bad_envelope"
+    },
+    {
+      "id": "N3_tampered_tag",
+      "description": "V1 的 GCM tag 被竄改 1 bit，GCM 驗證必須失敗",
+      "reporterHandleHex": "a1b2c3d4e5f6",
+      "envelopeHex": "01b60ad75489df3a796079bed6c802bfd1b2b93abcb210426402fe120a0e021e663d61f5af6cf19c56fc277e19401c8f0c33e24f16315a0f083e1a77f5b1c5e73c6c1ddd05c7ed7bdfa63654b93c2f80434d3ad3234765fb803a7a9e6fdbdd6ca9a9538a73a8621d9e2cf0915fbb7602496e7d744bf99dc2363620fb6dcad124258fca918d5abce5410ebf7921d280e1d76e287f37a257c17919bc8eb01cef3ffea26552f353b36109e6ee392c27627d591cee427b52b18bc9b5d2241a678a3f048abc68e3f99e8061f48c94d9692a5f1281d18a1d4e840db1e52069dc1d5a212d33312e062a4218b14f523f06217be9b918ebe6990355e2538170e794775af21322786c16eab0309a7a13237fe32be80b688420b41672da1c1490afb26736e5d6fed74659be7d6597eeebd61be4f323c1b77801b11ffc61be34901f070abd2be53dda0890e2b41ee5b797ecf74f6d48d9ee7810366144318efe0414abf52bc5548bb73f36dd983b78181110bacf664b8b",
+      "expectedOutcome": "bad_envelope"
+    },
+    {
+      "id": "N4_tampered_ephemeral_public",
+      "description": "V1 的 ephemeralPublicKey 被竄改 1 bit，解密必須失敗",
+      "reporterHandleHex": "a1b2c3d4e5f6",
+      "envelopeHex": "01b70ad75489df3a796079bed6c802bfd1b2b93abcb210426402fe120a0e021e663d61f5af6cf19c56fc277e19401c8f0c33e24f16315a0f083e1a77f5b1c5e73c6c1ddd05c7ed7bdfa63654b93c2f80434d3ad3234765fb803a7a9e6fdbdd6ca9a9538a73a8621d9e2cf0915fbb7602496e7d744bf99dc2363620fb6dcad124258fca918d5abce5410ebf7921d280e1d76e287f37a257c17919bc8eb01cef3ffea26552f353b36109e6ee392c27627d591cee427b52b18bc9b5d2241a678a3f048abc68e3f99e8061f48c94d9692a5f1281d18a1d4e840db1e52069dc1d5a212d33312e062a4218b14f523f06217be9b918ebe6990355e2538170e794775af21322786c16eab0309a7a13237fe32be80b688420b41672da1c1490afb26736e5d6fed74659be7d6597eeebd61be4f323c1b77801b11ffc61be34901f070abd2be53dda0890e2b41ee5b797ecf74f6d48d9ee7810366144318efe0414abf52bc5548bb73f36dd983b78181110bacf664b8a",
+      "expectedOutcome": "bad_envelope"
+    },
+    {
+      "id": "N5_wrong_handle",
+      "description": "V1 的密文搬到另一個 Reporter Handle 底下，salt／aad 不符，必須解不開",
+      "reporterHandleHex": "fedcba987654",
+      "envelopeHex": "01b60ad75489df3a796079bed6c802bfd1b2b93abcb210426402fe120a0e021e663d61f5af6cf19c56fc277e19401c8f0c33e24f16315a0f083e1a77f5b1c5e73c6c1ddd05c7ed7bdfa63654b93c2f80434d3ad3234765fb803a7a9e6fdbdd6ca9a9538a73a8621d9e2cf0915fbb7602496e7d744bf99dc2363620fb6dcad124258fca918d5abce5410ebf7921d280e1d76e287f37a257c17919bc8eb01cef3ffea26552f353b36109e6ee392c27627d591cee427b52b18bc9b5d2241a678a3f048abc68e3f99e8061f48c94d9692a5f1281d18a1d4e840db1e52069dc1d5a212d33312e062a4218b14f523f06217be9b918ebe6990355e2538170e794775af21322786c16eab0309a7a13237fe32be80b688420b41672da1c1490afb26736e5d6fed74659be7d6597eeebd61be4f323c1b77801b11ffc61be34901f070abd2be53dda0890e2b41ee5b797ecf74f6d48d9ee7810366144318efe0414abf52bc5548bb73f36dd983b78181110bacf664b8a",
+      "expectedOutcome": "bad_envelope"
+    },
+    {
+      "id": "N6_unknown_key_id",
+      "description": "V1 的 keyId 改成不存在的 0x09，必須解不開",
+      "reporterHandleHex": "a1b2c3d4e5f6",
+      "envelopeHex": "09b60ad75489df3a796079bed6c802bfd1b2b93abcb210426402fe120a0e021e663d61f5af6cf19c56fc277e19401c8f0c33e24f16315a0f083e1a77f5b1c5e73c6c1ddd05c7ed7bdfa63654b93c2f80434d3ad3234765fb803a7a9e6fdbdd6ca9a9538a73a8621d9e2cf0915fbb7602496e7d744bf99dc2363620fb6dcad124258fca918d5abce5410ebf7921d280e1d76e287f37a257c17919bc8eb01cef3ffea26552f353b36109e6ee392c27627d591cee427b52b18bc9b5d2241a678a3f048abc68e3f99e8061f48c94d9692a5f1281d18a1d4e840db1e52069dc1d5a212d33312e062a4218b14f523f06217be9b918ebe6990355e2538170e794775af21322786c16eab0309a7a13237fe32be80b688420b41672da1c1490afb26736e5d6fed74659be7d6597eeebd61be4f323c1b77801b11ffc61be34901f070abd2be53dda0890e2b41ee5b797ecf74f6d48d9ee7810366144318efe0414abf52bc5548bb73f36dd983b78181110bacf664b8a",
+      "expectedOutcome": "bad_envelope"
+    },
+    {
+      "id": "N7_wrong_length",
+      "description": "長度少 1 byte（368 bytes），必須拒收",
+      "reporterHandleHex": "a1b2c3d4e5f6",
+      "envelopeHex": "01b60ad75489df3a796079bed6c802bfd1b2b93abcb210426402fe120a0e021e663d61f5af6cf19c56fc277e19401c8f0c33e24f16315a0f083e1a77f5b1c5e73c6c1ddd05c7ed7bdfa63654b93c2f80434d3ad3234765fb803a7a9e6fdbdd6ca9a9538a73a8621d9e2cf0915fbb7602496e7d744bf99dc2363620fb6dcad124258fca918d5abce5410ebf7921d280e1d76e287f37a257c17919bc8eb01cef3ffea26552f353b36109e6ee392c27627d591cee427b52b18bc9b5d2241a678a3f048abc68e3f99e8061f48c94d9692a5f1281d18a1d4e840db1e52069dc1d5a212d33312e062a4218b14f523f06217be9b918ebe6990355e2538170e794775af21322786c16eab0309a7a13237fe32be80b688420b41672da1c1490afb26736e5d6fed74659be7d6597eeebd61be4f323c1b77801b11ffc61be34901f070abd2be53dda0890e2b41ee5b797ecf74f6d48d9ee7810366144318efe0414abf52bc5548bb73f36dd983b78181110bacf664b",
+      "expectedOutcome": "bad_envelope"
+    },
+    {
+      "id": "N8_bad_format_version",
+      "description": "GCM 合法但明文 formatVersion = 2（不認得的版本），必須拒收",
+      "reporterHandleHex": "a1b2c3d4e5f6",
+      "envelopeHex": "0164f1879f94cc52ba038db4c9c88b999730eda17260998386ae605043b523a903f3b86e72e9bcd8504207b41b74c3476971c82f948de58ec9218dccc1a193971022ee0c7be8f1c158aacf87538bbd418da0aa2693f783ecb7180e32c6ad769cefceaeb717f2ee4e7f0195b3aaff685cc59ef9a8eb2c8efb775484b94e605fb0ced083b008f7a66ebd48f5ef902394ca6f6093559e9355759e0fa673d45744e3fc682000c82237ee6d54deeca2f20b018311ea1b55e6c5ca1b25d218a7556242a30e80971e3f62af4ac3e3e6ee9f8263757bdca98aca1f98568685632bf7d01b6cadbff23770eec8b68e0965ec9ede8337f479191dcf67150ea33e602518f7ba3df1bdecb3bf5386bb035453bc6a6dde2378e8223eabd26d7ad54d0d0390d0f26a8f5ec82696e64b5bbf0cec2c84108ece9016eb97fefd347f2b0b64f17bd8f3c2cb702602f1a1775aea281c9d71859cd94f79e89455836e444d8af9d2a2dd045704e6b6339063cefcbcb758aab6122dde",
+      "expectedOutcome": "bad_envelope"
+    }
+  ]
+}
