@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -22,6 +23,31 @@ Position _testPosition(double latitude, double longitude) => Position(
   speed: 0,
   speedAccuracy: 0,
 );
+
+class _CountingShelterList extends ListBase<ShelterLocation> {
+  _CountingShelterList(this._inner);
+
+  final List<ShelterLocation> _inner;
+  int iteratorCalls = 0;
+
+  @override
+  int get length => _inner.length;
+
+  @override
+  set length(int newLength) => _inner.length = newLength;
+
+  @override
+  ShelterLocation operator [](int index) => _inner[index];
+
+  @override
+  void operator []=(int index, ShelterLocation value) => _inner[index] = value;
+
+  @override
+  Iterator<ShelterLocation> get iterator {
+    iteratorCalls++;
+    return _inner.iterator;
+  }
+}
 
 void main() {
   testWidgets('shelter map supports dragging and opens its helper', (
@@ -459,11 +485,13 @@ void main() {
     await tester.pump();
     await tester.pump();
 
+    expect(find.text('畫面內避難所 165 處'), findsOneWidget);
     expect(
-      find.text('畫面內避難所 ${OfflineTilePreviewScreen.maxVisibleShelters} 處'),
+      find.text(
+        '僅顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處，放大地圖以顯示更多避難所',
+      ),
       findsOneWidget,
     );
-    expect(find.text('放大地圖以顯示更多避難所'), findsOneWidget);
     expect(
       find.descendant(
         of: find.byKey(const ValueKey('offline-map-drag-layer')),
@@ -477,7 +505,12 @@ void main() {
       await tester.tap(find.byTooltip('放大'));
       await tester.pump();
     }
-    expect(find.text('放大地圖以顯示更多避難所'), findsNothing);
+    expect(
+      find.text(
+        '僅顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處，放大地圖以顯示更多避難所',
+      ),
+      findsNothing,
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -623,6 +656,93 @@ void main() {
       expect(find.textContaining('L10 /'), findsOneWidget);
       expect(find.text('畫面內避難所 1 處'), findsOneWidget);
       expect(find.text('最近的避難所在 16.7 公里外'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('surfaces shelter and facility asset load errors in the panel', (
+    tester,
+  ) async {
+    final streamController = StreamController<Position>();
+    addTearDown(streamController.close);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OfflineTilePreviewScreen(
+          getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+          positionStream: () => streamController.stream,
+          loadShelters: () async => throw const FormatException('避難所格式錯誤'),
+          loadFacilities: () async => throw const FormatException('設施格式錯誤'),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('shelter-load-error')), findsOneWidget);
+    expect(find.textContaining('避難所資料載入失敗：'), findsOneWidget);
+    expect(find.textContaining('避難所格式錯誤'), findsOneWidget);
+    expect(find.byKey(const ValueKey('facility-load-error')), findsOneWidget);
+    expect(find.textContaining('公共設施資料載入失敗：'), findsOneWidget);
+    expect(find.textContaining('設施格式錯誤'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'caches fallback shelter scans across search, chip, and zoom until reference changes',
+    (tester) async {
+      final streamController = StreamController<Position>();
+      addTearDown(streamController.close);
+
+      final shelters = _CountingShelterList(const [
+        ShelterLocation(name: '遠方1', latitude: 22.15, longitude: 120.5),
+        ShelterLocation(name: '遠方2', latitude: 22.17, longitude: 120.52),
+        ShelterLocation(name: '遠方3', latitude: 22.16, longitude: 120.48),
+      ]);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () async => _testPosition(22.0, 120.5),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => shelters,
+            loadFacilities: () async => const [],
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('畫面內避難所 3 處'), findsOneWidget);
+      expect(find.text('最近的避難所在 16.7 公里外'), findsOneWidget);
+
+      // With fallback cached, a chip tap, search input, and zoom each only
+      // iterate the shelter list once (for viewport selection), not 3 times.
+      final callsBeforeChip = shelters.iteratorCalls;
+      await tester.tap(find.widgetWithText(ChoiceChip, '消防局'));
+      await tester.pump();
+      expect(shelters.iteratorCalls - callsBeforeChip, 1);
+
+      final callsBeforeSearch = shelters.iteratorCalls;
+      await tester.enterText(
+        find.byKey(const ValueKey('public-facility-search')),
+        '遠方1',
+      );
+      await tester.pump();
+      expect(shelters.iteratorCalls - callsBeforeSearch, 1);
+
+      final callsBeforeZoom = shelters.iteratorCalls;
+      await tester.tap(find.byTooltip('放大'));
+      await tester.pump();
+      expect(shelters.iteratorCalls - callsBeforeZoom, 1);
+
+      // Moving GPS to a new reference point invalidates the fallback cache
+      // (runs hasShelterWithinRadius + selectNearestShelters + viewport scan = 3).
+      final callsBeforeMove = shelters.iteratorCalls;
+      streamController.add(_testPosition(22.01, 120.5));
+      await tester.pump();
+      expect(shelters.iteratorCalls - callsBeforeMove, 3);
+      expect(find.text('最近的避難所在 15.6 公里外'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

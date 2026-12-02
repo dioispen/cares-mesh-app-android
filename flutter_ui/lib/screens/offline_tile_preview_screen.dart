@@ -119,10 +119,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   List<PublicFacilityLocation> _allFacilities = const [];
   bool _sheltersLoaded = false;
   bool _pendingFallbackFit = true;
+  String? _shelterLoadError;
+  String? _facilityLoadError;
   List<NearbyShelter> _visibleShelters = const [];
   List<NearbyPublicFacility> _visibleFacilities = const [];
+  int _sheltersTotalInBounds = 0;
   bool _sheltersTruncated = false;
   double? _fallbackNearestDistanceMeters;
+  _ShelterFallbackCache? _fallbackCache;
   NearbyShelter? _selectedShelter;
   NearbyPublicFacility? _selectedFacility;
 
@@ -158,10 +162,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       setState(() {
         _allShelters = shelters;
         _sheltersLoaded = true;
+        _shelterLoadError = null;
         _recomputeVisibleMarkers(allowFallbackAutoFit: _pendingFallbackFit);
       });
-    } catch (_) {
-      // Keep empty list if offline shelter asset fails to load.
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _shelterLoadError = '避難所資料載入失敗：$error';
+      });
     }
   }
 
@@ -173,10 +181,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       if (!mounted) return;
       setState(() {
         _allFacilities = facilities;
+        _facilityLoadError = null;
         _recomputeVisibleMarkers();
       });
-    } catch (_) {
-      // Keep empty list if offline facility asset fails to load.
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _facilityLoadError = '公共設施資料載入失敗：$error';
+      });
     }
   }
 
@@ -306,6 +318,37 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       ? (_position!.latitude, _position!.longitude)
       : (_centerLatitude, _centerLongitude);
 
+  List<NearbyShelter>? _resolveFallbackNearestShelters(
+    double refLat,
+    double refLon,
+  ) {
+    final cached = _fallbackCache;
+    if (cached != null && cached.matches(_allShelters, refLat, refLon)) {
+      return cached.nearestShelters;
+    }
+
+    List<NearbyShelter>? nearest;
+    if (!ViewportMarkerSelector.hasShelterWithinRadius(
+      _allShelters,
+      latitude: refLat,
+      longitude: refLon,
+    )) {
+      nearest = ViewportMarkerSelector.selectNearestShelters(
+        _allShelters,
+        latitude: refLat,
+        longitude: refLon,
+      );
+    }
+
+    _fallbackCache = _ShelterFallbackCache(
+      shelters: _allShelters,
+      referenceLatitude: refLat,
+      referenceLongitude: refLon,
+      nearestShelters: nearest,
+    );
+    return nearest;
+  }
+
   void _recomputeVisibleMarkers({bool allowFallbackAutoFit = false}) {
     if (_mapViewportSize.width <= 0 || _mapViewportSize.height <= 0) {
       if (allowFallbackAutoFit) _pendingFallbackFit = true;
@@ -319,21 +362,13 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     } else if (_allShelters.isEmpty) {
       _pendingFallbackFit = false;
       _fallbackNearestDistanceMeters = null;
+      _fallbackCache = null;
     } else {
-      final hasNearby = ViewportMarkerSelector.hasShelterWithinRadius(
-        _allShelters,
-        latitude: refLat,
-        longitude: refLon,
-      );
-      if (hasNearby) {
+      final nearest = _resolveFallbackNearestShelters(refLat, refLon);
+      if (nearest == null) {
         _pendingFallbackFit = false;
         _fallbackNearestDistanceMeters = null;
       } else {
-        final nearest = ViewportMarkerSelector.selectNearestShelters(
-          _allShelters,
-          latitude: refLat,
-          longitude: refLon,
-        );
         _fallbackNearestDistanceMeters = nearest.first.distanceMeters;
         if (allowFallbackAutoFit) {
           _pendingFallbackFit = false;
@@ -373,6 +408,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           : (shelter) => shelter.name.toLowerCase().contains(normalizedQuery),
     );
     _visibleShelters = shelterResult.items;
+    _sheltersTotalInBounds = shelterResult.totalInBounds;
     _sheltersTruncated = shelterResult.isTruncated;
 
     final facilityResult = _selectVisibleFacilities(
@@ -848,7 +884,6 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   }
 
   Widget _buildControls() {
-    final shelters = _visibleShelters;
     return Positioned(
       left: 12,
       right: 12,
@@ -873,7 +908,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '畫面內避難所 ${shelters.length} 處',
+                      '畫面內避難所 $_sheltersTotalInBounds 處',
                       style: const TextStyle(fontWeight: FontWeight.w700),
                     ),
                   ),
@@ -889,7 +924,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 const Padding(
                   padding: EdgeInsets.only(top: 2),
                   child: Text(
-                    '放大地圖以顯示更多避難所',
+                    '僅顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處，放大地圖以顯示更多避難所',
                     key: ValueKey('shelter-zoom-in-hint'),
                     style: TextStyle(color: Color(0xFF9A6700), fontSize: 12),
                   ),
@@ -970,6 +1005,30 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                   padding: const EdgeInsets.only(top: 4),
                   child: Text(
                     _locationError!,
+                    style: const TextStyle(
+                      color: Color(0xFF9A6700),
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              if (_shelterLoadError != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    _shelterLoadError!,
+                    key: const ValueKey('shelter-load-error'),
+                    style: const TextStyle(
+                      color: Color(0xFF9A6700),
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+              if (_facilityLoadError != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    _facilityLoadError!,
+                    key: const ValueKey('facility-load-error'),
                     style: const TextStyle(
                       color: Color(0xFF9A6700),
                       fontSize: 12,
@@ -1296,6 +1355,29 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       ),
     );
   }
+}
+
+class _ShelterFallbackCache {
+  const _ShelterFallbackCache({
+    required this.shelters,
+    required this.referenceLatitude,
+    required this.referenceLongitude,
+    required this.nearestShelters,
+  });
+
+  final List<ShelterLocation> shelters;
+  final double referenceLatitude;
+  final double referenceLongitude;
+  final List<NearbyShelter>? nearestShelters;
+
+  bool matches(
+    List<ShelterLocation> currentShelters,
+    double latitude,
+    double longitude,
+  ) =>
+      identical(shelters, currentShelters) &&
+      referenceLatitude == latitude &&
+      referenceLongitude == longitude;
 }
 
 class _VisibleTile {
