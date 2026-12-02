@@ -331,6 +331,60 @@ service cloud.firestore {
       // 會換成新的寫入者。代價是同一秒內送出的第二份回報會被拒；極少見，接受。
       allow update: if validMeshReport(handle)
                     && request.resource.data.reportTime > resource.data.reportTime;
+
+      // mesh_reports/{handle}/task/current（#163、docs/ADMIN_ENVELOPE_V1.md 第 11 節）：
+      // Rescuer 接下、完成或放棄只在 mesh 上看到的 Mutual-aid Task 時寫入的進度。
+      // 只有 Administrator 讀得到（管理後台回填 health_reports 時會一併帶入）；其他 Rescuer
+      // 看不到這份進度，App 也不讀取它，直接整份 set() 寫入。
+      match /task/{docId} {
+        function validMeshTask() {
+          let data = request.resource.data;
+          let fields = ['taskStatus', 'helperId', 'reportTime', 'updatedAt'];
+          return request.auth != null
+              && docId == 'current'
+              && handle.matches('^[0-9a-f]{12}$')
+              && data.keys().hasAll(fields)
+              && data.keys().hasOnly(fields)
+              && data.updatedAt == request.time
+              && data.reportTime is timestamp
+              && data.reportTime <= request.time + duration.value(10, 'm');
+        }
+        function curStatus() { return resource.data.taskStatus; }
+        function newStatus() { return request.resource.data.taskStatus; }
+        function curHelper() { return resource.data.helperId; }
+        function newHelper() { return request.resource.data.helperId; }
+
+        allow read, delete: if isAdmin();
+        allow create: if validMeshTask()
+                      && newStatus() == 'accepted'
+                      && newHelper() == request.auth.uid;
+        allow update: if validMeshTask()
+                      && (
+                           // 同一個 reportTime：狀態機與 health_reports 相同
+                           (request.resource.data.reportTime == resource.data.reportTime
+                            && (
+                                 // 認領：等待中 → 已接受，且只能把自己填為 Helper
+                                 (curStatus() == 'waiting'
+                                  && newStatus() == 'accepted'
+                                  && newHelper() == request.auth.uid)
+                                 // 完成：已接受 → 已完成，限原本的 Helper
+                                 || (curStatus() == 'accepted'
+                                     && newStatus() == 'done'
+                                     && curHelper() == request.auth.uid
+                                     && newHelper() == request.auth.uid)
+                                 // 放棄：已接受 → 等待中，限原本的 Helper，helperId 清為 null
+                                 || (curStatus() == 'accepted'
+                                     && newStatus() == 'waiting'
+                                     && curHelper() == request.auth.uid
+                                     && newHelper() == null)
+                               ))
+                           // 較新的 reportTime：只能是自己接下新的回報，而且原本不是別人 accepted 中
+                           || (request.resource.data.reportTime > resource.data.reportTime
+                               && newStatus() == 'accepted'
+                               && newHelper() == request.auth.uid
+                               && (curStatus() != 'accepted' || curHelper() == request.auth.uid))
+                         );
+      }
     }
 
     // admin_notices/{messageId}：Administrator 發出的 Admin Notice（docs/ADMIN_NOTICE_V1.md、

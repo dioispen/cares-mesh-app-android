@@ -206,17 +206,191 @@ void main() {
   });
 
   group('任務進度', () {
-    test('BLE 任務的進度只記在本機', () async {
+    test('已登入時，接下、放棄、完成 BLE 任務都寫出對應的 mesh 進度，不寫 health_reports', () async {
+      board.startCollecting();
+      final list = await watch();
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', secs: 1700000000)));
+      final reportTime = DateTime.fromMillisecondsSinceEpoch(1700000000 * 1000, isUtc: true);
+
+      expect(
+        await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me'),
+        TaskUpdate.updated,
+      );
+      expect(list().tasksNear().single.status, TaskStatus.accepted);
+
+      expect(
+        await board.updateStatus(list().tasksNear().single, TaskStatus.waiting, currentUserId: 'me'),
+        TaskUpdate.updated,
+      );
+      expect(list().tasksNear().single.status, TaskStatus.waiting);
+
+      expect(
+        await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me'),
+        TaskUpdate.updated,
+      );
+      expect(
+        await board.updateStatus(list().tasksNear().single, TaskStatus.done, currentUserId: 'me'),
+        TaskUpdate.updated,
+      );
+      await pumpEventQueue();
+
+      expect(list().tasksNear().single.status, TaskStatus.done);
+      expect(store.updates, isEmpty);
+      expect(store.meshUpdates, [
+        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.accepted, helperId: 'me', reportTime: reportTime),
+        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.waiting, helperId: null, reportTime: reportTime),
+        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.accepted, helperId: 'me', reportTime: reportTime),
+        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.done, helperId: 'me', reportTime: reportTime),
+      ]);
+    });
+
+    test('未登入時操作 BLE 任務仍更新本機進度，不寫入 Firestore', () async {
       board.startCollecting();
       final list = await watch();
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb')));
 
-      final result = await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
+      expect(
+        await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: null),
+        TaskUpdate.updated,
+      );
+      expect(
+        await board.updateStatus(list().tasksNear().single, TaskStatus.done, currentUserId: null),
+        TaskUpdate.updated,
+      );
       await pumpEventQueue();
 
+      expect(list().tasksNear().single.status, TaskStatus.done);
+      expect(store.meshUpdates, isEmpty);
+      expect(store.updates, isEmpty);
+    });
+
+    test('離線時本機進度立刻更新不阻塞；稍後連上網被規則擋下時回報失敗', () async {
+      board.startCollecting();
+      final list = await watch();
+      final failures = <BleTaskSyncFailure>[];
+      final failureSub = board.watchBleSyncFailures().listen(failures.add);
+      addTearDown(failureSub.cancel);
+
+      final pending = Completer<void>();
+      store.pendingMeshUpdate = pending;
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb')));
+
+      // 不等伺服器確認，本機進度立刻更新且回傳 updated。
+      final result = await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
       expect(result, TaskUpdate.updated);
       expect(list().tasksNear().single.status, TaskStatus.accepted);
-      expect(store.updates, isEmpty);
+      expect(failures, isEmpty);
+
+      // 稍後連上網，規則擋下（例如別人先接走）。
+      pending.completeError(const TaskAccessDenied());
+      await pumpEventQueue();
+
+      expect(failures, hasLength(1));
+      expect(failures.single.reporterHandle, 'bbbbbbbbbbbb');
+      expect(failures.single.taskName, '匿名回報 bbbb');
+      expect(failures.single.status, TaskStatus.accepted);
+      expect(failures.single.denied, isTrue);
+    });
+
+    test('BLE 任務寫入發生其他錯誤也會回報失敗（denied 為 false）', () async {
+      board.startCollecting();
+      final list = await watch();
+      final failures = <BleTaskSyncFailure>[];
+      final failureSub = board.watchBleSyncFailures().listen(failures.add);
+      addTearDown(failureSub.cancel);
+
+      store.meshUpdateError = StateError('unavailable');
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb')));
+      await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
+      await pumpEventQueue();
+
+      expect(failures, hasLength(1));
+      expect(failures.single.denied, isFalse);
+      expect(failures.single.status, TaskStatus.accepted);
+    });
+
+    test('寫入失敗時若畫面未開，下次監聽時補送；登出清除後不再補送', () async {
+      board.startCollecting();
+      final list = await watch();
+      store.meshUpdateError = const TaskAccessDenied();
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb')));
+
+      await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
+      await pumpEventQueue();
+
+      final received = <BleTaskSyncFailure>[];
+      final sub = board.watchBleSyncFailures().listen(received.add);
+      await pumpEventQueue();
+      expect(received, hasLength(1));
+      await sub.cancel();
+
+      // 清除前暫存的失敗，清除後不再補送。
+      await board.updateStatus(list().tasksNear().single, TaskStatus.done, currentUserId: 'me');
+      await pumpEventQueue();
+      board.clear();
+      final afterClear = <BleTaskSyncFailure>[];
+      final sub2 = board.watchBleSyncFailures().listen(afterClear.add);
+      addTearDown(sub2.cancel);
+      await pumpEventQueue();
+      expect(afterClear, isEmpty);
+    });
+
+    test('進行中收到同一人相同 Status 的較新回報，完成時沿用接下時的 reportTime；重開後用新的', () async {
+      board.startCollecting();
+      final list = await watch();
+      final t1 = DateTime.fromMillisecondsSinceEpoch(1700000000 * 1000, isUtc: true);
+      final t3 = DateTime.fromMillisecondsSinceEpoch(1700000200 * 1000, isUtc: true);
+
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', status: 2, secs: 1700000000)));
+      await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
+
+      // 相同 Status 的較新回報不重開任務，完成時仍對應當初接下的 t1。
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', status: 2, secs: 1700000100)));
+      await board.updateStatus(list().tasksNear().single, TaskStatus.done, currentUserId: 'me');
+
+      // 舉起 SOS 重開任務，重新接下時用新的 t3。
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', status: 2, sos: true, secs: 1700000200)));
+      await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
+      await pumpEventQueue();
+
+      expect(store.meshUpdates, [
+        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.accepted, helperId: 'me', reportTime: t1),
+        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.done, helperId: 'me', reportTime: t1),
+        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.accepted, helperId: 'me', reportTime: t3),
+      ]);
+    });
+
+    test('後端與 mesh 合併成一筆的任務（ADR-0010）照舊寫 health_reports，不寫 mesh 任務進度', () async {
+      board.startCollecting();
+      final list = await watch();
+      store.pushReports([
+        (
+          id: 'alice',
+          data: {
+            'reporterId': 'alice',
+            'name': '名字alice',
+            'status': '重傷',
+            'sos': true,
+            'lat': 25.033,
+            'lng': 121.5654,
+            'reportTime': '2023-11-14T22:13:20.456Z',
+          },
+        ),
+      ]);
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', status: 2, sos: true, secs: 1700000000)));
+
+      final merged = list().tasksNear(currentUserId: 'me').single;
+      expect(merged.isBle, isFalse);
+
+      expect(await board.updateStatus(merged, TaskStatus.accepted, currentUserId: 'me'), TaskUpdate.updated);
+      expect(await board.updateStatus(merged, TaskStatus.done, currentUserId: 'me'), TaskUpdate.updated);
+      await pumpEventQueue();
+
+      expect(store.updates, [
+        (reportId: 'alice', status: TaskStatus.accepted, helperId: 'me'),
+        (reportId: 'alice', status: TaskStatus.done, helperId: 'me'),
+      ]);
+      expect(store.meshUpdates, isEmpty);
     });
 
     test('Firestore 任務寫回進度與 Helper；放棄時清掉 Helper', () async {
