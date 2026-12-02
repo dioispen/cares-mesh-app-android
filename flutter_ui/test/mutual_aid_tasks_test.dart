@@ -327,6 +327,62 @@ void main() {
 
         expect(tasks.single.isBle, isTrue);
       });
+
+      // #166 / MESH_GATEWAY.md 第 8.5 節：管理後台依契約格式回填寫入的 health_reports
+      // （reportTime 精度到秒的 ISO-8601 UTC 字串、description 重傷在前以「、」連接、
+      // 並帶入 mesh_reports/{handle}/task/current 的進度）與對應的 BLE 回報合併成一筆。
+      test('依契約格式回填的 health_reports 與對應的 BLE 回報合併成一筆，並保留帶入的 task/current 進度', () {
+        const uid = 'u1a2b3c4d5e6f7g8h9i0j1k2l3m4';
+        final backfilled = (
+          id: uid,
+          data: <String, dynamic>{
+            'id': '550e8400-e29b-41d4-a716-446655440000',
+            'reporterId': uid,
+            'name': '陳小明',
+            'area': '台北市大安區仁愛里',
+            'status': '重傷',
+            'sos': true,
+            'lat': 25.033,
+            'lng': 121.5654,
+            'reportTime': '2026-11-23T08:00:00Z',
+            'description': '大量出血、曾短暫失去意識、擦傷、頭暈 / 頭痛',
+            'survey': <String, dynamic>{
+              'mobility': '需要協助才能移動',
+              'location': '家中',
+              'companions': 3,
+              'housing': '輕微損壞，仍可居住',
+              'needs': ['飲用水', '醫療協助', '心理支持'],
+            },
+            'taskStatus': 'accepted',
+            'helperId': 'rescuer-bob',
+          },
+        );
+        final ble = heard();
+
+        final tasks = build(backfilled, ble);
+
+        expect(tasks, hasLength(1));
+        final merged = tasks.single;
+        expect(merged.isBle, isFalse);
+        expect(merged.id, uid);
+        expect(merged.userId, uid);
+        expect(merged.name, '陳小明');
+        expect(merged.area, '台北市大安區仁愛里');
+        expect(merged.injury, '重傷');
+        expect(merged.sos, isTrue);
+        expect(merged.note, '大量出血、曾短暫失去意識、擦傷、頭暈 / 頭痛');
+        expect(merged.reportTime, meshTime);
+        expect(merged.status, TaskStatus.accepted);
+        expect(merged.helperId, 'rescuer-bob');
+        expect(
+          sensitiveAccessFor(merged, currentUserId: 'rescuer-bob', isVerifiedRescuer: true),
+          SensitiveAccess.granted,
+        );
+        expect(
+          sensitiveAccessFor(merged, currentUserId: 'other-rescuer', isVerifiedRescuer: true),
+          SensitiveAccess.acceptFirst,
+        );
+      });
     });
 
     test('組任務不會就地改動傳進來的 BLE 任務物件', () {

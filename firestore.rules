@@ -27,9 +27,11 @@ service cloud.firestore {
     // 內容不限，空文件也可以；刪掉那份文件就是撤銷。
     //
     // 與 Verified Rescuer 互相獨立：rescuers 與 admins 是兩份名單，持有其中一個不會得到
-    // 另一個的任何權限——Administrator 讀不到 Sensitive Tier，Verified Rescuer 也讀不到
-    // Gateway 的資料。和 isRescuer() 一樣不放在 users/{uid} 的欄位，因為使用者能寫自己的
-    // users 文件，放在那裡等於讓人自我提權。
+    // 另一個的任何權限——規則仍不開放 Administrator 讀取 health_report_sensitive，但
+    // Administrator 會透過 Admin Envelope 讀到同樣的 Detail Tier 與 Sensitive Tier 內容
+    // （ADR-0005、ADR-0015），並在回填時寫入 health_reports 與 health_report_sensitive；
+    // Verified Rescuer 依然讀不到 Gateway 的資料。和 isRescuer() 一樣不放在 users/{uid} 的
+    // 欄位，因為使用者能寫自己的 users 文件，放在那裡等於讓人自我提權。
     function productionNoticeEnabled() {
       let p = /databases/$(database)/documents/admin_deployment_policies/production-notice;
       return exists(p) && get(p).data.enabled == true
@@ -146,6 +148,15 @@ service cloud.firestore {
                     && sosIsBool()
                     && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
                     && validDetailFieldCapsOnUpdate(request.resource.data, resource.data);
+      // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.5）：Administrator 解開
+      // Admin Envelope、核對 reporter_handles 與 rawPacket 簽章後，整份寫入對應 uid 的
+      // Detail Tier。文件 ID 必須等於 reporterId，欄位、survey 與長度上限檢查同本人建立。
+      allow create, update: if isAdmin()
+                            && request.resource.data.reporterId == docId
+                            && request.resource.data.keys().hasOnly(detailTierKeys())
+                            && sosIsBool()
+                            && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
+                            && validDetailFieldCaps(request.resource.data);
       allow delete: if request.auth != null
                     && resource.data.reporterId == request.auth.uid;
 
@@ -187,21 +198,26 @@ service cloud.firestore {
     //   2. 經過認證的救援者（rescuers 名單，只能由後台授予），而且此刻正接著這位
     //      Reporter 的互助任務：health_reports/{uid} 的 taskStatus 是 accepted、
     //      helperId 是自己。放棄或完成任務之後就讀不到了。
+    // Administrator 仍然不能讀這份文件（回填用不到，相同內容已在 Admin Envelope 裡），
+    // 但可以在回填時整份 create／update（ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.5）。
     // NOTE: 規則只能擋之後的讀取，已經讀到協助者手機上的內容收不回來。
     match /health_report_sensitive/{uid} {
       function task() {
         return get(/databases/$(database)/documents/health_reports/$(uid)).data;
       }
-      function sensitiveTierBase() {
-        return request.auth != null
-            && uid == request.auth.uid
-            && request.resource.data.reporterId == request.auth.uid
+      function validSensitiveTierShape(ownerUid) {
+        return request.resource.data.reporterId == ownerUid
             && request.resource.data.keys().hasOnly(
                  ['reporterId', 'phone', 'bloodType', 'medicalInfo',
                   'emergencyContactName', 'emergencyContactPhone',
                   'emergencyContactRelation', 'surveySensitive'])
             && mapFieldHasOnly(request.resource.data, 'surveySensitive',
                                sensitiveSurveyKeys());
+      }
+      function sensitiveTierBase() {
+        return request.auth != null
+            && uid == request.auth.uid
+            && validSensitiveTierShape(request.auth.uid);
       }
       function validSurveySensitiveNotes(data) {
         return !('surveySensitive' in data)
@@ -236,6 +252,12 @@ service cloud.firestore {
                     && validSensitiveFieldCaps(request.resource.data);
       allow update: if sensitiveTierBase()
                     && validSensitiveFieldCapsOnUpdate(request.resource.data, resource.data);
+      // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.5）：Administrator 解開
+      // Admin Envelope 後整份寫入對應 uid 的 Sensitive Tier，套用完整的欄位與長度上限檢查。
+      // 仍不開放 Administrator 讀取或刪除。
+      allow create, update: if isAdmin()
+                            && validSensitiveTierShape(uid)
+                            && validSensitiveFieldCaps(request.resource.data);
       allow delete: if request.auth != null && uid == request.auth.uid;
     }
 
@@ -466,6 +488,28 @@ service cloud.firestore {
                   && request.resource.data.reportTime
                        == getAfter(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime;
       allow delete: if isAdmin();
+    }
+
+    // mesh_backfills/{reporterHandle}（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）：
+    // 管理後台處理過哪些 mesh_reports 以及處理結果，避免重複處理並留存稽核紀錄。
+    // 只有 Administrator 能讀寫與刪除。
+    match /mesh_backfills/{handle} {
+      function validMeshBackfill(handle) {
+        let data = request.resource.data;
+        let fields = ['reportTime', 'outcome', 'uid', 'processedAt', 'processedBy'];
+        return handle.matches('^[0-9a-f]{12}$')
+            && data.keys().hasAll(fields)
+            && data.keys().hasOnly(fields)
+            && data.reportTime is timestamp
+            && data.outcome in ['backfilled', 'backend_newer', 'no_key', 'no_account',
+                                'unregistered', 'bad_signature', 'bad_envelope']
+            && (data.uid == null || data.uid is string)
+            && data.processedAt == request.time
+            && data.processedBy == request.auth.uid;
+      }
+
+      allow read, delete: if isAdmin();
+      allow create, update: if isAdmin() && validMeshBackfill(handle);
     }
 
     // admin_notices/{messageId}：Administrator 發出的 Admin Notice（docs/ADMIN_NOTICE_V1.md、
