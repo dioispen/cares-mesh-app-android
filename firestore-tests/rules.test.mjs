@@ -24,9 +24,11 @@
 //   - reporter_handles：Reporter Handle 屬於哪個帳號，只有 Administrator 與本人讀得到
 //   最關鍵的一條是「其他登入者（含 Verified Rescuer）查不到 Handle 是誰」（ADR-0009）。
 //
-//   issue #111
-//   - mesh_reports：Gateway 代傳的 Broadcast Tier，任何登入帳號都能寫，只有 Administrator 能讀
-//   最關鍵的兩條是「gatewayUid 必須是寫入者自己」與「update 的 reportTime 必須嚴格遞增」。
+//   issue #111 / #165
+//   - mesh_reports：Gateway 代傳的 Broadcast Tier 與 Admin Envelope（schemaVersion 3），任何登入帳號都能寫，
+//     只有 Administrator 能讀；gatewayUid 必須是寫入者自己、update 的 reportTime 必須嚴格遞增。
+//   - mesh_report_receipts：Gateway 在同一個 batch 留下的收據（reporterHandle、reportTime），
+//     只有登記了 Handle 的本人與 Administrator 讀得到，reportTime 必須與寫入後的 mesh_reports 一致。
 //
 //   issue #135
 //   - admin_notices：Administrator 簽好章的 Admin Notice，只有 Administrator 能建立與刪除，
@@ -1240,7 +1242,7 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
   const minutesFromNow = (m) =>
     Timestamp.fromMillis(Math.floor((Date.now() + m * 60_000) / 1000) * 1000);
   const meshReport = (extra = {}) => ({
-    schemaVersion: 2,
+    schemaVersion: 3,
     reporterHandle: HANDLE,
     status: '未宣告',
     sos: true,
@@ -1250,8 +1252,9 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
     uploadedAt: serverTimestamp(),
     gatewayUid: GATEWAY,
     senderPeerId: '0123456789abcdef',
-    rawPacket: bytesOf(256),
+    rawPacket: bytesOf(512),
     announcement: bytesOf(256, 9),
+    adminEnvelope: bytesOf(369, 5),
     ...extra,
   });
   const upload = (data, uid = GATEWAY, handle = HANDLE) =>
@@ -1336,7 +1339,7 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
     });
 
     it('缺欄位被擋（lat、lng、announcement 沒有值也要寫 null）', async () => {
-      for (const field of ['lat', 'lng', 'announcement', 'senderPeerId', 'rawPacket', 'schemaVersion']) {
+      for (const field of ['lat', 'lng', 'announcement', 'senderPeerId', 'rawPacket', 'schemaVersion', 'adminEnvelope']) {
         const { [field]: _, ...rest } = meshReport();
         await assertFails(upload(rest));
       }
@@ -1379,12 +1382,23 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
       await uploadFails({ reporterHandle: '0123456789ab' });
     });
 
-    it('schemaVersion 必須是 2（舊版 Gateway 的 geohash 文件被擋）', async () => {
+    it('★ schemaVersion 必須是 3（舊版 Gateway 的 schemaVersion 2 與 geohash 文件都被擋）', async () => {
       await uploadFails({ schemaVersion: 1 });
-      await uploadFails({ schemaVersion: 3 });
-      await uploadFails({ schemaVersion: '2' });
-      const { lat: _lat, lng: _lng, ...withoutLocation } = meshReport();
-      await assertFails(upload({ ...withoutLocation, schemaVersion: 1, geohash: 'wsqqqm' }));
+      await uploadFails({ schemaVersion: 2 });
+      await uploadFails({ schemaVersion: 4 });
+      await uploadFails({ schemaVersion: '3' });
+      const { adminEnvelope: _env, ...v2 } = meshReport();
+      await assertFails(upload({ ...v2, schemaVersion: 2 }));
+      const { lat: _lat, lng: _lng, ...v1Base } = v2;
+      await assertFails(upload({ ...v1Base, schemaVersion: 1, geohash: 'wsqqqm' }));
+    });
+
+    it('★ adminEnvelope 必須是剛好 369 bytes 的 bytes', async () => {
+      await uploadFails({ adminEnvelope: bytesOf(368) });
+      await uploadFails({ adminEnvelope: bytesOf(370) });
+      await uploadFails({ adminEnvelope: bytesOf(0) });
+      await uploadFails({ adminEnvelope: 'deadbeef' });
+      await uploadFails({ adminEnvelope: null });
     });
 
     it('uploadedAt 必須是伺服器時間', async () => {
@@ -1683,6 +1697,193 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
         const t1 = Timestamp.fromMillis(t2.toMillis() - 60_000);
         await assertFails(writeTask(taskDoc({ reportTime: t1, taskStatus: 'accepted', helperId: CAROL }), CAROL));
       });
+    });
+  });
+});
+
+// mesh_report_receipts/{reporterHandle}（#165、docs/ADMIN_ENVELOPE_V1.md 9.2）：
+// Gateway 與 mesh_reports/{handle} 同一個 batch 寫入的收據，只放 reporterHandle 與 reportTime。
+// 情境：Alice（無網路的 Reporter）曾在有網路時登記 Handle；Carol（Gateway）上傳 Alice 的回報並留收據，
+// Alice 連回網路後讀這份收據決定是否補送。
+describe('mesh_report_receipts（#165：Gateway 上傳收據，與 mesh_reports 同 batch）', () => {
+  const GATEWAY = CAROL;
+  const OTHER_GATEWAY = BOB;
+  const HANDLE = 'a1b2c3d4e5f6';
+  const OTHER_HANDLE = '0123456789ab';
+  const minutesFromNow = (m) =>
+    Timestamp.fromMillis(Math.floor((Date.now() + m * 60_000) / 1000) * 1000);
+  const meshReport = (extra = {}) => ({
+    schemaVersion: 3,
+    reporterHandle: HANDLE,
+    status: '未宣告',
+    sos: true,
+    lat: 25.033,
+    lng: 121.5654,
+    reportTime: minutesFromNow(-1),
+    uploadedAt: serverTimestamp(),
+    gatewayUid: GATEWAY,
+    senderPeerId: '0123456789abcdef',
+    rawPacket: bytesOf(512),
+    announcement: bytesOf(256, 9),
+    adminEnvelope: bytesOf(369, 5),
+    ...extra,
+  });
+  const receipt = (reportTime, extra = {}) => ({
+    reporterHandle: HANDLE,
+    reportTime,
+    ...extra,
+  });
+  const reportRef = (db, handle = HANDLE) => doc(db, `mesh_reports/${handle}`);
+  const receiptRef = (db, handle = HANDLE) => doc(db, `mesh_report_receipts/${handle}`);
+  const uploadBatch = (uid, reportData, receiptData, handle = HANDLE) => {
+    const db = dbFor(uid);
+    const batch = writeBatch(db);
+    batch.set(reportRef(db, handle), reportData);
+    batch.set(receiptRef(db, handle), receiptData);
+    return batch.commit();
+  };
+  const seedInstallation = async (uid = ALICE, handle = HANDLE) => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `reporter_handles/${uid}/installations/${handle}`), {
+        reporterHandle: handle,
+        signingPublicKey: bytesOf(32),
+        noticePublicKey: bytesOf(32, 9),
+        registeredAt: Timestamp.now(),
+      });
+    });
+  };
+  const seedReportAndReceipt = async (at = minutesFromNow(-5), handle = HANDLE) => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(reportRef(ctx.firestore(), handle), {
+        ...meshReport({ reporterHandle: handle, reportTime: at }),
+        uploadedAt: Timestamp.now(),
+      });
+      await setDoc(receiptRef(ctx.firestore(), handle), {
+        reporterHandle: handle,
+        reportTime: at,
+      });
+    });
+    return at;
+  };
+
+  describe('讀取與刪除', () => {
+    it('★ 登記了 Handle 的本人與 Administrator 讀得到收據', async () => {
+      await seedInstallation(ALICE, HANDLE);
+      await seedReportAndReceipt();
+      await assertSucceeds(getDoc(receiptRef(dbFor(ALICE))));
+      await assertSucceeds(getDoc(receiptRef(dbFor(ADMIN))));
+      await assertSucceeds(getDocs(collection(dbFor(ADMIN), 'mesh_report_receipts')));
+    });
+
+    it('★ 沒登記這個 Handle 的人讀不到（含寫入的 Gateway、一般帳號、Verified Rescuer、未登入）', async () => {
+      await seedInstallation(ALICE, HANDLE);
+      await seedReportAndReceipt();
+      for (const db of [dbFor(BOB), dbFor(GATEWAY), dbFor(RESCUER), anonDb()]) {
+        await assertFails(getDoc(receiptRef(db)));
+        await assertFails(getDocs(collection(db, 'mesh_report_receipts')));
+      }
+    });
+
+    it('★ 登記了另一個 Handle 的本人讀不到這份收據，也不能列出整個 collection', async () => {
+      await seedInstallation(ALICE, OTHER_HANDLE);
+      await seedReportAndReceipt();
+      await assertFails(getDoc(receiptRef(dbFor(ALICE), HANDLE)));
+      await assertFails(getDocs(collection(dbFor(ALICE), 'mesh_report_receipts')));
+    });
+
+    it('只有 Administrator 能刪，登記了 Handle 的本人與 Gateway 都不能刪', async () => {
+      await seedInstallation(ALICE, HANDLE);
+      await seedReportAndReceipt();
+      for (const db of [dbFor(ALICE), dbFor(GATEWAY), dbFor(BOB), dbFor(RESCUER), anonDb()]) {
+        await assertFails(deleteDoc(receiptRef(db)));
+      }
+      await assertSucceeds(deleteDoc(receiptRef(dbFor(ADMIN))));
+    });
+  });
+
+  describe('寫入（與 mesh_reports 同一個 batch）', () => {
+    it('★ Gateway 可用一個 batch 同時建立 mesh_reports 與收據，再以較新的 reportTime 一起更新', async () => {
+      const t1 = minutesFromNow(-5);
+      await assertSucceeds(uploadBatch(GATEWAY, meshReport({ reportTime: t1 }), receipt(t1)));
+
+      const t2 = minutesFromNow(-1);
+      await assertSucceeds(uploadBatch(
+        OTHER_GATEWAY,
+        meshReport({ reportTime: t2, gatewayUid: OTHER_GATEWAY, status: '安全', sos: false }),
+        receipt(t2),
+      ));
+
+      const snap = await getDoc(receiptRef(dbFor(ADMIN)));
+      if (snap.data().reportTime.toMillis() !== t2.toMillis()) {
+        throw new Error(`收據的 reportTime 沒有更新：${JSON.stringify(snap.data())}`);
+      }
+    });
+
+    it('★ 收據與同一個 batch 的 mesh_reports 不一致被擋，整批都不寫入', async () => {
+      const t1 = minutesFromNow(-5);
+      const t2 = minutesFromNow(-4);
+      await assertFails(uploadBatch(GATEWAY, meshReport({ reportTime: t1 }), receipt(t2)));
+
+      const reportSnap = await getDoc(reportRef(dbFor(ADMIN)));
+      const receiptSnap = await getDoc(receiptRef(dbFor(ADMIN)));
+      if (reportSnap.exists() || receiptSnap.exists()) {
+        throw new Error('不一致的 batch 不該寫進任何文件');
+      }
+    });
+
+    it('★ 單獨寫入收據而沒有對應的 mesh_reports 被擋', async () => {
+      const t = minutesFromNow(-1);
+      await assertFails(setDoc(receiptRef(dbFor(GATEWAY)), receipt(t)));
+    });
+
+    it('★ 單獨寫入舊的（或較新的）reportTime 到收據被擋', async () => {
+      const current = await seedReportAndReceipt(minutesFromNow(-5));
+      const older = Timestamp.fromMillis(current.toMillis() - 60_000);
+      const newer = Timestamp.fromMillis(current.toMillis() + 60_000);
+      await assertFails(setDoc(receiptRef(dbFor(GATEWAY)), receipt(older)));
+      await assertFails(setDoc(receiptRef(dbFor(GATEWAY)), receipt(newer)));
+    });
+
+    it('★ 用 batch 寫入較舊或相同的 reportTime 整批被擋', async () => {
+      const current = await seedReportAndReceipt(minutesFromNow(-5));
+      const older = Timestamp.fromMillis(current.toMillis() - 60_000);
+      await assertFails(uploadBatch(GATEWAY, meshReport({ reportTime: older }), receipt(older)));
+      await assertFails(uploadBatch(GATEWAY, meshReport({ reportTime: current }), receipt(current)));
+    });
+
+    it('★ 多餘欄位（如 gatewayUid）與缺欄位都被擋', async () => {
+      const t = minutesFromNow(-1);
+      await assertFails(uploadBatch(
+        GATEWAY,
+        meshReport({ reportTime: t }),
+        receipt(t, { gatewayUid: GATEWAY }),
+      ));
+      await assertFails(uploadBatch(
+        GATEWAY,
+        meshReport({ reportTime: t }),
+        { reporterHandle: HANDLE },
+      ));
+      await assertFails(uploadBatch(
+        GATEWAY,
+        meshReport({ reportTime: t }),
+        { reportTime: t },
+      ));
+    });
+
+    it('Handle 格式錯誤或 reporterHandle 不等於文件 ID 被擋', async () => {
+      const t = minutesFromNow(-1);
+      await assertFails(uploadBatch(
+        GATEWAY,
+        meshReport({ reportTime: t }),
+        receipt(t, { reporterHandle: OTHER_HANDLE }),
+      ));
+      const bad = 'A1B2C3D4E5F6';
+      await assertFails(setDoc(receiptRef(dbFor(GATEWAY), bad), { reporterHandle: bad, reportTime: t }));
+    });
+
+    it('未登入不能寫入收據', async () => {
+      const t = await seedReportAndReceipt(minutesFromNow(-5));
+      await assertFails(setDoc(receiptRef(anonDb()), receipt(t)));
     });
   });
 });

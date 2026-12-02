@@ -316,10 +316,11 @@ service cloud.firestore {
       allow read: if isAdmin();
     }
 
-    // mesh_reports/{reporterHandle}：Gateway 代傳上來的 Health Report Broadcast Tier
-    // （docs/MESH_GATEWAY.md 5.2、ADR-0009）。每個 Reporter Handle 一份，只保留 reportTime
-    // 最新的那份。內容只有 Status、SOS、精確座標（ADR-0008）與稽核材料，沒有 Detail／Sensitive
-    // Tier。
+    // mesh_reports/{reporterHandle}：Gateway 代傳上來的 Health Report Broadcast Tier 與
+    // Admin Envelope（docs/MESH_GATEWAY.md 5.2、ADR-0009、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.1）。
+    // 每個 Reporter Handle 一份，只保留 reportTime 最新的那份。明文只有 Status、SOS、精確座標
+    // （ADR-0008）與稽核材料；Detail／Sensitive Tier 只封在 369 bytes 的 adminEnvelope 內，只有
+    // Administrator 解得開。
     //
     // 只有 Administrator 能讀、能刪：這是給管理後台統計的資料，寫入的 Gateway 自己也讀不到
     // （它本來就不先讀再寫）。App 不刪除任何 mesh_reports，災後由 Administrator 清空。
@@ -335,15 +336,15 @@ service cloud.firestore {
         let data = request.resource.data;
         let fields = ['schemaVersion', 'reporterHandle', 'status', 'sos', 'lat', 'lng',
                       'reportTime', 'uploadedAt', 'gatewayUid', 'senderPeerId',
-                      'rawPacket', 'announcement'];
+                      'rawPacket', 'announcement', 'adminEnvelope'];
         return request.auth != null
             && data.gatewayUid == request.auth.uid
             // 欄位一個都不能少：lat、lng 與 announcement 沒有值時也要明確寫 null。
             && data.keys().hasAll(fields)
             && data.keys().hasOnly(fields)
             && data.schemaVersion is int
-            // 2：geohash-6 的 geohash 欄位換成精確的 lat／lng（ADR-0008）。
-            && data.schemaVersion == 2
+            // 3：新增 369 bytes 的 adminEnvelope（ADR-0015）；2 是不含 Admin Envelope 的版本。
+            && data.schemaVersion == 3
             // 文件 ID 就是 Handle，與 reporter_handles 的文件 ID 同一種格式，後台才能對照。
             && handle.matches('^[0-9a-f]{12}$')
             && handle == data.reporterHandle
@@ -374,7 +375,10 @@ service cloud.firestore {
             && data.rawPacket is bytes
             && data.rawPacket.size() <= 1024
             && (data.announcement == null
-                || (data.announcement is bytes && data.announcement.size() <= 1024));
+                || (data.announcement is bytes && data.announcement.size() <= 1024))
+            // 只有 Administrator 解得開的 Admin Envelope，固定 369 bytes（docs/ADMIN_ENVELOPE_V1.md 第 4、9.1 節）。
+            && data.adminEnvelope is bytes
+            && data.adminEnvelope.size() == 369;
       }
 
       allow read, delete: if isAdmin();
@@ -439,6 +443,29 @@ service cloud.firestore {
                                && (curStatus() != 'accepted' || curHelper() == request.auth.uid))
                          );
       }
+    }
+
+    // mesh_report_receipts/{reporterHandle}（#165、docs/ADMIN_ENVELOPE_V1.md 9.2）：
+    // Gateway 寫入 mesh_reports/{handle} 時在同一個 batch 留下的收據，只放 reporterHandle 與
+    // reportTime，讓沒有網路的 Reporter 連回網路後知道已經有人代傳、不必補送。
+    //
+    // 刻意不放 gatewayUid：讀得到這份文件的人，只要冒領了 Handle 就能讀，不能讓他因此知道
+    // 哪些帳號曾在那位 Reporter 附近（ADR-0015）。
+    //
+    // 寫入以 getAfter 核對同一個 batch 寫入後的 mesh_reports/{handle}.reportTime：
+    // mesh_reports 只能往新的方向更新，所以收據也只會往前走，不能單獨寫入較舊或不一致的時間。
+    match /mesh_report_receipts/{handle} {
+      allow read: if isAdmin()
+                  || (request.auth != null
+                      && exists(/databases/$(database)/documents/reporter_handles/$(request.auth.uid)/installations/$(handle)));
+      allow create, update: if request.auth != null
+                  && request.resource.data.keys().hasAll(['reporterHandle', 'reportTime'])
+                  && request.resource.data.keys().hasOnly(['reporterHandle', 'reportTime'])
+                  && handle.matches('^[0-9a-f]{12}$')
+                  && handle == request.resource.data.reporterHandle
+                  && request.resource.data.reportTime
+                       == getAfter(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime;
+      allow delete: if isAdmin();
     }
 
     // admin_notices/{messageId}：Administrator 發出的 Admin Notice（docs/ADMIN_NOTICE_V1.md、

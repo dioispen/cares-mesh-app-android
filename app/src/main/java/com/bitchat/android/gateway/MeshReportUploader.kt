@@ -17,9 +17,11 @@ class GatewayReport(
 ) {
     val reporterHandle: String get() = payload.reporterHandle
     val reportTimeMs: Long get() = payload.reportTimeMillis
+    /** 尾端固定 369 bytes 的 Admin Envelope，原樣代傳、Gateway 不解密（ADR-0015）。 */
+    val adminEnvelope: ByteArray get() = payload.adminEnvelope
 }
 
-/** How one write of `mesh_reports/{reporterHandle}` ended. */
+/** How one batch write of `mesh_reports/{reporterHandle}` and `mesh_report_receipts/{reporterHandle}` ended. */
 enum class UploadResult {
     UPLOADED,
 
