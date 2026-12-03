@@ -13,7 +13,6 @@ import com.google.firebase.firestore.FirebaseFirestoreException.Code
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,10 +21,9 @@ import org.robolectric.annotation.Config
 import java.io.IOException
 
 /**
- * The thin Firestore adapter of the Gateway (#111, #165): the `mesh_reports` and
- * `mesh_report_receipts` documents match what `firestore.rules` accepts, both go out in one batch,
- * and Firestore's errors are sorted into success, PERMISSION_DENIED and transient. The real
- * Firestore write itself is left to the device acceptance tests.
+ * The thin Firestore adapter of the Gateway (#111, #165): the `mesh_reports` document matches what
+ * `firestore.rules` accepts, and Firestore's errors are sorted into success, PERMISSION_DENIED and
+ * transient. The real Firestore write itself is left to the device acceptance tests.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.P], manifest = Config.NONE)
@@ -64,19 +62,6 @@ class FirestoreMeshReportUploaderTest {
     }
 
     @Test
-    fun `the receipt carries exactly reporterHandle and reportTime, with no gatewayUid`() {
-        val report = report()
-        val reportDoc = meshReportDocument(report, "uid-gateway")
-        val receipt = meshReportReceiptDocument(report)
-
-        assertEquals(setOf("reporterHandle", "reportTime"), receipt.keys)
-        assertFalse(receipt.containsKey("gatewayUid"))
-        assertEquals("abcdef012345", receipt["reporterHandle"])
-        assertEquals(Timestamp(1_700_000_000L, 0), receipt["reportTime"])
-        assertEquals(reportDoc["reportTime"], receipt["reportTime"])
-    }
-
-    @Test
     fun `no location and no announcement are written as null`() {
         val document = meshReportDocument(
             report(status = HealthStatus.UNDECLARED, location = null, announcement = null),
@@ -100,11 +85,11 @@ class FirestoreMeshReportUploaderTest {
     }
 
     @Test
-    fun `upload writes mesh_reports and mesh_report_receipts together in one batch`() = runTest {
-        val batches = mutableListOf<List<Pair<String, Map<String, Any?>>>>()
+    fun `upload writes only mesh_reports, keyed by the Reporter Handle`() = runTest {
+        val writes = mutableListOf<Pair<String, Map<String, Any?>>>()
         val uploader = FirestoreMeshReportUploader(
-            commitBatch = { writes ->
-                batches += writes
+            setDocument = { path, document ->
+                writes += path to document
                 TaskCompletionSource<Unit>().apply { setResult(Unit) }.task
             }
         )
@@ -112,24 +97,17 @@ class FirestoreMeshReportUploaderTest {
         val result = uploader.upload(report(), "uid-gateway")
 
         assertEquals(UploadResult.UPLOADED, result)
-        val writes = batches.single()
-        assertEquals(
-            listOf("mesh_reports/abcdef012345", "mesh_report_receipts/abcdef012345"),
-            writes.map { it.first }
-        )
-        val reportDoc = writes[0].second
-        val receiptDoc = writes[1].second
+        val (path, reportDoc) = writes.single()
+        assertEquals("mesh_reports/abcdef012345", path)
         assertEquals(13, reportDoc.size)
         assertEquals(3, reportDoc["schemaVersion"])
         assertArrayEquals(envelope, (reportDoc["adminEnvelope"] as Blob).toBytes())
-        assertEquals(setOf("reporterHandle", "reportTime"), receiptDoc.keys)
-        assertEquals(reportDoc["reportTime"], receiptDoc["reportTime"])
     }
 
     @Test
-    fun `batch PERMISSION_DENIED and transient errors are classified`() = runTest {
+    fun `write PERMISSION_DENIED and transient errors are classified`() = runTest {
         val denied = FirestoreMeshReportUploader(
-            commitBatch = {
+            setDocument = { _, _ ->
                 TaskCompletionSource<Unit>().apply { setException(firestoreError(Code.PERMISSION_DENIED)) }.task
             }
         )
@@ -137,7 +115,7 @@ class FirestoreMeshReportUploaderTest {
 
         for (code in listOf(Code.UNAVAILABLE, Code.DEADLINE_EXCEEDED, Code.UNAUTHENTICATED, Code.INTERNAL, Code.ABORTED)) {
             val failed = FirestoreMeshReportUploader(
-                commitBatch = {
+                setDocument = { _, _ ->
                     TaskCompletionSource<Unit>().apply { setException(firestoreError(code)) }.task
                 }
             )
@@ -145,7 +123,7 @@ class FirestoreMeshReportUploaderTest {
         }
 
         val ioFailed = FirestoreMeshReportUploader(
-            commitBatch = {
+            setDocument = { _, _ ->
                 TaskCompletionSource<Unit>().apply { setException(IOException("offline")) }.task
             }
         )
@@ -153,10 +131,10 @@ class FirestoreMeshReportUploaderTest {
     }
 
     @Test
-    fun `a batch that never completes times out as a transient failure`() = runTest {
+    fun `a write that never completes times out as a transient failure`() = runTest {
         val pending = TaskCompletionSource<Unit>()
         val uploader = FirestoreMeshReportUploader(
-            commitBatch = { pending.task },
+            setDocument = { _, _ -> pending.task },
             timeoutMs = 1_000L
         )
 

@@ -21,7 +21,7 @@ class GatewayReport(
     val adminEnvelope: ByteArray get() = payload.adminEnvelope
 }
 
-/** How one batch write of `mesh_reports/{reporterHandle}` and `mesh_report_receipts/{reporterHandle}` ended. */
+/** How one write of `mesh_reports/{reporterHandle}` ended. */
 enum class UploadResult {
     UPLOADED,
 

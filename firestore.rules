@@ -148,7 +148,7 @@ service cloud.firestore {
                     && sosIsBool()
                     && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
                     && validDetailFieldCapsOnUpdate(request.resource.data, resource.data);
-      // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.5）：Administrator 解開
+      // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）：Administrator 解開
       // Admin Envelope、核對 reporter_handles 與 rawPacket 簽章後，整份寫入對應 uid 的
       // Detail Tier。文件 ID 必須等於 reporterId，欄位、survey 與長度上限檢查同本人建立。
       allow create, update: if isAdmin()
@@ -199,7 +199,7 @@ service cloud.firestore {
     //      Reporter 的互助任務：health_reports/{uid} 的 taskStatus 是 accepted、
     //      helperId 是自己。放棄或完成任務之後就讀不到了。
     // Administrator 仍然不能讀這份文件（回填用不到，相同內容已在 Admin Envelope 裡），
-    // 但可以在回填時整份 create／update（ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.5）。
+    // 但可以在回填時整份 create／update（ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）。
     // NOTE: 規則只能擋之後的讀取，已經讀到協助者手機上的內容收不回來。
     match /health_report_sensitive/{uid} {
       function task() {
@@ -252,7 +252,7 @@ service cloud.firestore {
                     && validSensitiveFieldCaps(request.resource.data);
       allow update: if sensitiveTierBase()
                     && validSensitiveFieldCapsOnUpdate(request.resource.data, resource.data);
-      // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.5）：Administrator 解開
+      // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）：Administrator 解開
       // Admin Envelope 後整份寫入對應 uid 的 Sensitive Tier，套用完整的欄位與長度上限檢查。
       // 仍不開放 Administrator 讀取或刪除。
       allow create, update: if isAdmin()
@@ -467,30 +467,7 @@ service cloud.firestore {
       }
     }
 
-    // mesh_report_receipts/{reporterHandle}（#165、docs/ADMIN_ENVELOPE_V1.md 9.2）：
-    // Gateway 寫入 mesh_reports/{handle} 時在同一個 batch 留下的收據，只放 reporterHandle 與
-    // reportTime，讓沒有網路的 Reporter 連回網路後知道已經有人代傳、不必補送。
-    //
-    // 刻意不放 gatewayUid：讀得到這份文件的人，只要冒領了 Handle 就能讀，不能讓他因此知道
-    // 哪些帳號曾在那位 Reporter 附近（ADR-0015）。
-    //
-    // 寫入以 getAfter 核對同一個 batch 寫入後的 mesh_reports/{handle}.reportTime：
-    // mesh_reports 只能往新的方向更新，所以收據也只會往前走，不能單獨寫入較舊或不一致的時間。
-    match /mesh_report_receipts/{handle} {
-      allow read: if isAdmin()
-                  || (request.auth != null
-                      && exists(/databases/$(database)/documents/reporter_handles/$(request.auth.uid)/installations/$(handle)));
-      allow create, update: if request.auth != null
-                  && request.resource.data.keys().hasAll(['reporterHandle', 'reportTime'])
-                  && request.resource.data.keys().hasOnly(['reporterHandle', 'reportTime'])
-                  && handle.matches('^[0-9a-f]{12}$')
-                  && handle == request.resource.data.reporterHandle
-                  && request.resource.data.reportTime
-                       == getAfter(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime;
-      allow delete: if isAdmin();
-    }
-
-    // mesh_backfills/{reporterHandle}（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）：
+    // mesh_backfills/{reporterHandle}（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.3）：
     // 管理後台處理過哪些 mesh_reports 以及處理結果，避免重複處理並留存稽核紀錄。
     // 只有 Administrator 能讀寫與刪除。
     match /mesh_backfills/{handle} {

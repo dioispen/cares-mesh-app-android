@@ -14,18 +14,18 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * [MeshReportUploader] backed by Firestore (ADR-0009, ADR-0015): one `WriteBatch` per report,
- * overwriting `mesh_reports/{reporterHandle}` (schemaVersion 3, carrying the opaque Admin Envelope)
- * and `mesh_report_receipts/{reporterHandle}` together (never a merge) and never reading first, to
- * spare the Spark plan's read quota. Thin on purpose: [MeshGateway] decides what to upload; this
- * only shapes the documents and sorts Firestore's answer into an [UploadResult].
+ * [MeshReportUploader] backed by Firestore (ADR-0009, ADR-0015): one `set` of
+ * `mesh_reports/{reporterHandle}` per report (schemaVersion 3, carrying the opaque Admin Envelope),
+ * overwriting the whole document (never a merge) and never reading first, to spare the Spark plan's
+ * read quota. Thin on purpose: [MeshGateway] decides what to upload; this only shapes the document
+ * and sorts Firestore's answer into an [UploadResult].
  *
  * Firestore's persistence stays on (Flutter's SOS screen relies on its offline cache), so a write
  * cut off by a lost connection can sit in the SDK's on-disk queue until it is sent; ADR-0009
  * accepts that.
  */
 class FirestoreMeshReportUploader internal constructor(
-    private val commitBatch: (writes: List<Pair<String, Map<String, Any?>>>) -> Task<*>,
+    private val setDocument: (path: String, document: Map<String, Any?>) -> Task<*>,
     private val timeoutMs: Long = UPLOAD_TIMEOUT_MS
 ) : MeshReportUploader {
 
@@ -33,24 +33,12 @@ class FirestoreMeshReportUploader internal constructor(
         firestore: FirebaseFirestore = FirebaseFirestore.getInstance(),
         timeoutMs: Long = UPLOAD_TIMEOUT_MS
     ) : this(
-        commitBatch = { writes ->
-            val batch = firestore.batch()
-            for ((path, document) in writes) {
-                batch.set(firestore.document(path), document)
-            }
-            batch.commit()
-        },
+        setDocument = { path, document -> firestore.document(path).set(document) },
         timeoutMs = timeoutMs
     )
 
     override suspend fun upload(report: GatewayReport, gatewayUid: String): UploadResult = try {
-        val handle = report.reporterHandle
-        val write = commitBatch(
-            listOf(
-                "$MESH_REPORTS/$handle" to meshReportDocument(report, gatewayUid),
-                "$MESH_REPORT_RECEIPTS/$handle" to meshReportReceiptDocument(report)
-            )
-        )
+        val write = setDocument("$MESH_REPORTS/${report.reporterHandle}", meshReportDocument(report, gatewayUid))
         // A write completes only once the server acknowledges it; with the connection gone it
         // would wait for as long as that lasts.
         if (withTimeoutOrNull(timeoutMs) { write.awaitCompletion() } != null) {
@@ -61,7 +49,7 @@ class FirestoreMeshReportUploader internal constructor(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        classifyUploadFailure(e).also { Log.w(TAG, "mesh_reports batch write failed (${errorCode(e)}): $it") }
+        classifyUploadFailure(e).also { Log.w(TAG, "mesh_reports write failed (${errorCode(e)}): $it") }
     }
 
     private companion object {
@@ -73,12 +61,9 @@ class FirestoreMeshReportUploader internal constructor(
 }
 
 internal const val MESH_REPORTS = "mesh_reports"
-internal const val MESH_REPORT_RECEIPTS = "mesh_report_receipts"
 
 /** 3：新增 369 bytes 的 adminEnvelope（ADR-0015）；2 是不含 Admin Envelope 的版本。 */
 internal const val MESH_REPORT_SCHEMA_VERSION = 3
-
-private fun reportTimestamp(report: GatewayReport): Timestamp = Timestamp(report.reportTimeMs / 1000, 0)
 
 /**
  * The `mesh_reports/{reporterHandle}` document: the Broadcast Tier and opaque 369-byte Admin
@@ -94,23 +79,13 @@ internal fun meshReportDocument(report: GatewayReport, gatewayUid: String): Map<
     "sos" to report.payload.sos,
     "lat" to report.payload.location?.lat,
     "lng" to report.payload.location?.lng,
-    "reportTime" to reportTimestamp(report),
+    "reportTime" to Timestamp(report.reportTimeMs / 1000, 0),
     "uploadedAt" to FieldValue.serverTimestamp(),
     "gatewayUid" to gatewayUid,
     "senderPeerId" to report.senderPeerID,
     "rawPacket" to Blob.fromBytes(report.rawPacket),
     "announcement" to report.announcement?.let(Blob::fromBytes),
     "adminEnvelope" to Blob.fromBytes(report.adminEnvelope)
-)
-
-/**
- * The `mesh_report_receipts/{reporterHandle}` document written in the same batch as
- * [meshReportDocument] (ADMIN_ENVELOPE_V1.md §9.2): tells the Reporter which `reportTime` a Gateway
- * has already uploaded so they do not re-upload on reconnect. Deliberately omits `gatewayUid`.
- */
-internal fun meshReportReceiptDocument(report: GatewayReport): Map<String, Any> = mapOf(
-    "reporterHandle" to report.reporterHandle,
-    "reportTime" to reportTimestamp(report)
 )
 
 /**
