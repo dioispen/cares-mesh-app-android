@@ -12,6 +12,7 @@ import 'package:flutter_ui/services/mascot_service.dart';
 import 'package:flutter_ui/services/offline_admin_area_service.dart';
 import 'package:flutter_ui/services/offline_public_facility_service.dart';
 import 'package:flutter_ui/services/offline_shelter_service.dart';
+import 'package:flutter_ui/services/shelter_map_layers.dart';
 import 'package:flutter_ui/services/shelter_query_center.dart';
 import 'package:flutter_ui/widgets/mascot_assistant.dart';
 import 'package:geolocator/geolocator.dart';
@@ -145,8 +146,14 @@ class _CountingShelterList extends ListBase<ShelterLocation> {
 }
 
 void main() {
-  setUp(resetShelterQueryCenter);
-  tearDown(resetShelterQueryCenter);
+  setUp(() {
+    resetShelterQueryCenter();
+    resetShelterMapLayers();
+  });
+  tearDown(() {
+    resetShelterQueryCenter();
+    resetShelterMapLayers();
+  });
 
   testWidgets('shelter map supports dragging and opens its helper', (
     tester,
@@ -184,8 +191,10 @@ void main() {
 
     expect(find.text('防災避難所・離線地圖'), findsOneWidget);
     expect(find.text('開始導航'), findsNothing);
-    expect(find.widgetWithText(ChoiceChip, '醫院'), findsNothing);
-    expect(find.widgetWithText(ChoiceChip, '消防局'), findsOneWidget);
+    expect(find.widgetWithText(FilterChip, '全部'), findsNothing);
+    expect(find.widgetWithText(FilterChip, '醫院'), findsNothing);
+    expect(find.widgetWithText(FilterChip, '避難所'), findsOneWidget);
+    expect(find.widgetWithText(FilterChip, '消防局'), findsOneWidget);
     expect(mascotOptionsNotifier.value, shelterOptions);
 
     // Search box and AppBar 「重新定位」 action are gone.
@@ -536,7 +545,28 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      // Both bus stops and fire stations independently reach the 150 cap.
+      // Default enables only 避難所, so facility markers start hidden.
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.directions_bus_rounded),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.local_fire_department_rounded),
+        ),
+        findsNothing,
+      );
+
+      // Enable both 公車站 and 消防局: each independently reaches the 150 cap.
+      await tester.tap(find.widgetWithText(FilterChip, '公車站'));
+      await tester.pump();
+      await tester.tap(find.widgetWithText(FilterChip, '消防局'));
+      await tester.pump();
+
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('offline-map-drag-layer')),
@@ -552,7 +582,8 @@ void main() {
         findsNWidgets(OfflineTilePreviewScreen.maxVisibleFacilitiesPerType),
       );
 
-      await tester.tap(find.widgetWithText(ChoiceChip, '消防局'));
+      // Turning off 公車站 removes only bus stops while keeping all 150 fire stations.
+      await tester.tap(find.widgetWithText(FilterChip, '公車站'));
       await tester.pump();
 
       expect(
@@ -866,7 +897,7 @@ void main() {
 
       // Facility chip tap and zoom perform zero shelter scans.
       final callsBeforeChip = shelters.iteratorCalls;
-      await tester.tap(find.widgetWithText(ChoiceChip, '消防局'));
+      await tester.tap(find.widgetWithText(FilterChip, '消防局'));
       await tester.pump();
       expect(shelters.iteratorCalls, callsBeforeChip);
 
@@ -1304,10 +1335,14 @@ void main() {
         );
         await tester.pump(const Duration(milliseconds: 600));
         await markerHold.up();
-        await tester.pump();
+        await tester.pumpAndSettle();
         expect(shelterQueryCenterNotifier.value, const QueryCenter.followGps());
+        Navigator.of(tester.element(find.text('中心避難所'))).pop();
+        await tester.pumpAndSettle();
 
         // 4. Holding on a facility marker does NOT trigger long-press.
+        await tester.tap(find.widgetWithText(FilterChip, '消防局'));
+        await tester.pump();
         final facilityMarker = find.descendant(
           of: find.byKey(const ValueKey('offline-map-drag-layer')),
           matching: find.byIcon(Icons.local_fire_department_rounded),
@@ -1442,6 +1477,9 @@ void main() {
           label: '25.0330, 121.5654',
           source: QueryCenterSource.coordinates,
         );
+        await tester.pump();
+
+        await tester.tap(find.widgetWithText(FilterChip, '消防局'));
         await tester.pump();
 
         await tester.tap(
@@ -2344,6 +2382,320 @@ void main() {
         );
         expect(
           find.byKey(const ValueKey('pinned-query-center-marker')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('Multi-select legend (#170)', () {
+    testWidgets(
+      'defaults to only 避難所 in order, toggles layers independently, allows all off, and clears selected marker when layer disabled',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        shelterQueryCenterNotifier.value = const QueryCenter.pinned(
+          latitude: 25.033,
+          longitude: 121.5654,
+          label: '25.0330, 121.5654',
+          source: QueryCenterSource.coordinates,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(
+                  name: '測試避難所',
+                  latitude: 25.0332,
+                  longitude: 121.5654,
+                ),
+              ],
+              loadFacilities: () async => const [
+                PublicFacilityLocation(
+                  id: 'fire-1',
+                  type: PublicFacilityType.fireStation,
+                  name: '測試消防局',
+                  latitude: 25.0326,
+                  longitude: 121.5654,
+                ),
+                PublicFacilityLocation(
+                  id: 'police-1',
+                  type: PublicFacilityType.policeStation,
+                  name: '測試警察局',
+                  latitude: 25.033,
+                  longitude: 121.5662,
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Exact chip order: 避難所, 消防局, 警察局, 車站, 公車站; no 全部 or 醫院.
+        expect(find.widgetWithText(FilterChip, '全部'), findsNothing);
+        expect(find.widgetWithText(FilterChip, '醫院'), findsNothing);
+        final chipFinder = find.byType(FilterChip);
+        expect(chipFinder, findsNWidgets(5));
+        final labels = <String>[];
+        for (var i = 0; i < 5; i++) {
+          final textWidget = tester.widget<Text>(
+            find.descendant(of: chipFinder.at(i), matching: find.byType(Text)),
+          );
+          labels.add(textWidget.data!);
+        }
+        expect(labels, ['避難所', '消防局', '警察局', '車站', '公車站']);
+
+        // 避難所 chip has shelter icon & color and is the only selected chip.
+        final shelterChip = find.widgetWithText(FilterChip, '避難所');
+        final shelterChipIcon = tester.widget<Icon>(
+          find.descendant(
+            of: shelterChip,
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+        );
+        expect(shelterChipIcon.color, const Color(0xFFB45F42));
+        expect(tester.widget<FilterChip>(shelterChip).selected, isTrue);
+        for (final other in const ['消防局', '警察局', '車站', '公車站']) {
+          expect(
+            tester
+                .widget<FilterChip>(find.widgetWithText(FilterChip, other))
+                .selected,
+            isFalse,
+          );
+        }
+
+        // Only shelter marker is rendered initially.
+        final dragLayer = find.byKey(const ValueKey('offline-map-drag-layer'));
+        final shelterMarker = find.descendant(
+          of: dragLayer,
+          matching: find.byIcon(Icons.location_on_rounded),
+        );
+        final fireMarker = find.descendant(
+          of: dragLayer,
+          matching: find.byIcon(Icons.local_fire_department_rounded),
+        );
+        final policeMarker = find.descendant(
+          of: dragLayer,
+          matching: find.byIcon(Icons.local_police_rounded),
+        );
+        expect(shelterMarker, findsOneWidget);
+        expect(fireMarker, findsNothing);
+        expect(policeMarker, findsNothing);
+
+        // Select shelter marker (icon enlarges to 44) then turn off 避難所 and back on:
+        // selection must be cleared (returns to 38).
+        await tester.tap(shelterMarker);
+        await tester.pumpAndSettle();
+        Navigator.of(tester.element(find.text('測試避難所'))).pop();
+        await tester.pumpAndSettle();
+        expect(tester.widget<Icon>(shelterMarker).size, 44);
+
+        await tester.tap(shelterChip);
+        await tester.pump();
+        expect(shelterMarker, findsNothing);
+        // With all layers off, pin and GPS arrow still remain.
+        expect(
+          find.byKey(const ValueKey('pinned-query-center-marker')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('current-location-arrow')),
+          findsOneWidget,
+        );
+
+        await tester.tap(shelterChip);
+        await tester.pump();
+        expect(tester.widget<Icon>(shelterMarker).size, 38);
+
+        // Enable 消防局 and 警察局 simultaneously.
+        await tester.tap(find.widgetWithText(FilterChip, '消防局'));
+        await tester.pump();
+        await tester.tap(find.widgetWithText(FilterChip, '警察局'));
+        await tester.pump();
+        expect(fireMarker, findsOneWidget);
+        expect(policeMarker, findsOneWidget);
+
+        // Select fire station marker (size 36), turn off 消防局 and back on -> reset to 32.
+        await tester.tap(fireMarker);
+        await tester.pumpAndSettle();
+        Navigator.of(tester.element(find.text('測試消防局'))).pop();
+        await tester.pumpAndSettle();
+        expect(tester.widget<Icon>(fireMarker).size, 36);
+
+        await tester.tap(find.widgetWithText(FilterChip, '消防局'));
+        await tester.pump();
+        expect(fireMarker, findsNothing);
+        expect(policeMarker, findsOneWidget);
+
+        await tester.tap(find.widgetWithText(FilterChip, '消防局'));
+        await tester.pump();
+        expect(tester.widget<Icon>(fireMarker).size, 32);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'disabling 避難所 hides count line, cap hint, fallback hint, and skips fallback auto-fit',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        // User at (22.0, 120.5) with nearest shelter > 10 km away.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(22.0, 120.5),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [
+                ShelterLocation(name: '遠方1', latitude: 22.15, longitude: 120.5),
+                ShelterLocation(
+                  name: '遠方2',
+                  latitude: 22.17,
+                  longitude: 120.52,
+                ),
+              ],
+              loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('目前位置 10 公里內避難所 0 處'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+          findsOneWidget,
+        );
+
+        // Turn off 避難所: count line, fallback hint, and shelter markers disappear.
+        await tester.tap(find.widgetWithText(FilterChip, '避難所'));
+        await tester.pump();
+
+        expect(find.textContaining('10 公里內避難所'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+          findsNothing,
+        );
+
+        // Pinning a remote coordinate while 避難所 is off does NOT run fallback auto-fit
+        // (stays at coordinate pin zoom L16 instead of zooming out to fit remote shelters).
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('座標'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '22.0, 120.5',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('L16 /'), findsOneWidget);
+        expect(find.textContaining('10 公里內避難所'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+          findsNothing,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'layer selection survives disposing and re-creating the screen with the same notifier',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+        final layersNotifier = ValueNotifier<Set<ShelterMapLayer>>(
+          defaultShelterMapLayers,
+        );
+        addTearDown(layersNotifier.dispose);
+
+        Widget buildScreen() => MaterialApp(
+          navigatorObservers: [mascotRouteObserver],
+          home: ShelterScreen(
+            getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => const [
+              ShelterLocation(
+                name: '中心避難所',
+                latitude: 25.033,
+                longitude: 121.5654,
+              ),
+            ],
+            loadFacilities: () async => const [
+              PublicFacilityLocation(
+                id: 'fire-1',
+                type: PublicFacilityType.fireStation,
+                name: '中心消防局',
+                latitude: 25.0332,
+                longitude: 121.5654,
+              ),
+            ],
+            mapLayersNotifier: layersNotifier,
+          ),
+        );
+
+        await tester.pumpWidget(buildScreen());
+        await tester.pump();
+        await tester.pump();
+
+        // Turn off 避難所 and turn on 消防局.
+        await tester.tap(find.widgetWithText(FilterChip, '避難所'));
+        await tester.pump();
+        await tester.tap(find.widgetWithText(FilterChip, '消防局'));
+        await tester.pump();
+        expect(layersNotifier.value, {ShelterMapLayer.fireStation});
+
+        // Dispose completely and re-create with the same notifier.
+        await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+        await tester.pump();
+
+        await tester.pumpWidget(buildScreen());
+        await tester.pump();
+        await tester.pump();
+
+        expect(
+          tester
+              .widget<FilterChip>(find.widgetWithText(FilterChip, '避難所'))
+              .selected,
+          isFalse,
+        );
+        expect(
+          tester
+              .widget<FilterChip>(find.widgetWithText(FilterChip, '消防局'))
+              .selected,
+          isTrue,
+        );
+        final dragLayer = find.byKey(const ValueKey('offline-map-drag-layer'));
+        expect(
+          find.descendant(
+            of: dragLayer,
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: dragLayer,
+            matching: find.byIcon(Icons.local_fire_department_rounded),
+          ),
           findsOneWidget,
         );
         expect(tester.takeException(), isNull);

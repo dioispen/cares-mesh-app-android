@@ -14,6 +14,7 @@ import '../services/map_viewport_selector.dart';
 import '../services/offline_admin_area_service.dart';
 import '../services/offline_public_facility_service.dart';
 import '../services/offline_shelter_service.dart';
+import '../services/shelter_map_layers.dart';
 import '../services/shelter_query_center.dart';
 import '../services/taiwan_mbtiles_source.dart';
 import '../widgets/query_center_sheet.dart';
@@ -27,6 +28,7 @@ class OfflineTilePreviewScreen extends StatefulWidget {
     this.loadFacilities,
     this.loadAdminAreas,
     this.queryCenterNotifier,
+    this.mapLayersNotifier,
   });
 
   static const int maxVisibleShelters = ViewportMarkerSelector.maxShelters;
@@ -39,6 +41,7 @@ class OfflineTilePreviewScreen extends StatefulWidget {
   final Future<List<PublicFacilityLocation>> Function()? loadFacilities;
   final Future<AdminAreaCatalog> Function()? loadAdminAreas;
   final ValueNotifier<QueryCenter>? queryCenterNotifier;
+  final ValueNotifier<Set<ShelterMapLayer>>? mapLayersNotifier;
 
   @override
   State<OfflineTilePreviewScreen> createState() =>
@@ -55,12 +58,6 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   static const _longPressDuration = Duration(milliseconds: 500);
   static const _longPressMoveSlop = 10.0;
   static const _gpsRecomputeThresholdMeters = 100.0;
-  static const List<PublicFacilityType> _supportedFacilityTypes = [
-    PublicFacilityType.fireStation,
-    PublicFacilityType.policeStation,
-    PublicFacilityType.station,
-    PublicFacilityType.busStop,
-  ];
 
   final Map<int, Offset> _activePointers = {};
   final ValueNotifier<Offset> _dragOffset = ValueNotifier(Offset.zero);
@@ -81,16 +78,18 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   bool _pinchZoomChanged = false;
   bool _pickMode = false;
   bool _updatingQueryCenter = false;
+  bool _updatingMapLayers = false;
   Timer? _longPressTimer;
   int? _longPressPointer;
   Offset? _longPressPosition;
   double _longPressTotalMovement = 0;
   int? _markerPointerDownId;
   bool _longPressTriggered = false;
-  PublicFacilityType? _facilityTypeFilter;
   List<ShelterLocation> _allShelters = const [];
   Map<PublicFacilityType, List<PublicFacilityLocation>> _facilitiesByType =
       const {};
+  final Map<PublicFacilityType, List<NearbyPublicFacility>>
+  _visibleFacilitiesByType = {};
   bool _sheltersLoaded = false;
   bool _pendingFallbackFit = true;
   bool _pendingAdminAreaFit = false;
@@ -110,6 +109,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   QueryCenter get _queryCenter => _queryCenterNotifier.value;
 
+  ValueNotifier<Set<ShelterMapLayer>> get _mapLayersNotifier =>
+      widget.mapLayersNotifier ?? shelterMapLayersNotifier;
+
+  Set<ShelterMapLayer> get _enabledLayers => _mapLayersNotifier.value;
+
+  bool get _isShelterLayerEnabled =>
+      _enabledLayers.contains(ShelterMapLayer.shelter);
+
   bool get _hasValidPosition => _position != null && _locationError == null;
 
   bool get _showInitialLocationOverlay =>
@@ -122,6 +129,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   void initState() {
     super.initState();
     _queryCenterNotifier.addListener(_onExternalQueryCenterChanged);
+    _mapLayersNotifier.addListener(_onExternalMapLayersChanged);
     if (_queryCenter case PinnedQueryCenter(
       :final latitude,
       :final longitude,
@@ -147,10 +155,23 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     final oldNotifier =
         oldWidget.queryCenterNotifier ?? shelterQueryCenterNotifier;
     final nextNotifier = _queryCenterNotifier;
+    var needsRecompute = false;
     if (oldNotifier != nextNotifier) {
       oldNotifier.removeListener(_onExternalQueryCenterChanged);
       nextNotifier.addListener(_onExternalQueryCenterChanged);
       _lastComputedGpsReference = null;
+      needsRecompute = true;
+    }
+    final oldLayersNotifier =
+        oldWidget.mapLayersNotifier ?? shelterMapLayersNotifier;
+    final nextLayersNotifier = _mapLayersNotifier;
+    if (oldLayersNotifier != nextLayersNotifier) {
+      oldLayersNotifier.removeListener(_onExternalMapLayersChanged);
+      nextLayersNotifier.addListener(_onExternalMapLayersChanged);
+      _pruneSelectedMarkersForEnabledLayers();
+      needsRecompute = true;
+    }
+    if (needsRecompute) {
       _recomputeAllMarkers();
     }
   }
@@ -160,6 +181,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     _locationRequestId++;
     _cancelLongPress();
     _queryCenterNotifier.removeListener(_onExternalQueryCenterChanged);
+    _mapLayersNotifier.removeListener(_onExternalMapLayersChanged);
     _dragOffset.dispose();
     unawaited(_positionSubscription?.cancel());
     _positionSubscription = null;
@@ -174,6 +196,39 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     } finally {
       _updatingQueryCenter = false;
     }
+  }
+
+  void _setMapLayersValue(Set<ShelterMapLayer> next) {
+    _updatingMapLayers = true;
+    try {
+      _mapLayersNotifier.value = Set<ShelterMapLayer>.unmodifiable(next);
+    } finally {
+      _updatingMapLayers = false;
+    }
+  }
+
+  void _pruneSelectedMarkersForEnabledLayers() {
+    if (!_isShelterLayerEnabled) {
+      _selectedShelter = null;
+    }
+    final selectedFacilityType = _selectedFacility?.location.type;
+    if (selectedFacilityType != null) {
+      final stillEnabled = _enabledLayers.any(
+        (layer) => layer.facilityType == selectedFacilityType,
+      );
+      if (!stillEnabled) {
+        _selectedFacility = null;
+      }
+    }
+  }
+
+  void _onExternalMapLayersChanged() {
+    if (_updatingMapLayers || !mounted) return;
+    setState(() {
+      _pruneSelectedMarkersForEnabledLayers();
+      _recomputeShelters(allowFallbackAutoFit: false);
+      _recomputeFacilities();
+    });
   }
 
   void _onExternalQueryCenterChanged() {
@@ -426,6 +481,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   void _clearAllMarkers({bool clearPendingFallbackFit = true}) {
     _clearShelterState(clearPendingFallbackFit: clearPendingFallbackFit);
+    _visibleFacilitiesByType.clear();
     _visibleFacilities = const [];
     _lastComputedGpsReference = null;
   }
@@ -458,6 +514,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     }
 
     if (_pendingFallbackFit &&
+        _isShelterLayerEnabled &&
         _sheltersLoaded &&
         _referencePoint != null &&
         _fallbackNearestDistanceMeters != null &&
@@ -490,6 +547,10 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   }
 
   void _recomputeShelters({bool allowFallbackAutoFit = false}) {
+    if (!_isShelterLayerEnabled) {
+      _clearShelterState(clearPendingFallbackFit: true);
+      return;
+    }
     final ref = _referencePoint;
     if (ref == null) {
       _clearShelterState(clearPendingFallbackFit: false);
@@ -542,7 +603,35 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     }
   }
 
+  void _rebuildVisibleFacilitiesList() {
+    final selected = <NearbyPublicFacility>[];
+    for (final layer in ShelterMapLayer.values) {
+      final type = layer.facilityType;
+      if (type == null || !_enabledLayers.contains(layer)) continue;
+      final items = _visibleFacilitiesByType[type];
+      if (items != null) selected.addAll(items);
+    }
+    _visibleFacilities = selected;
+  }
+
+  void _recomputeFacilityType(PublicFacilityType type, double refLat, double refLon) {
+    final candidates = _facilitiesByType[type];
+    if (candidates == null || candidates.isEmpty) {
+      _visibleFacilitiesByType.remove(type);
+      return;
+    }
+    final result = ViewportMarkerSelector.selectFacilitiesWithinRadius(
+      candidates,
+      referenceLatitude: refLat,
+      referenceLongitude: refLon,
+      radiusMeters: ViewportMarkerSelector.fallbackRadiusMeters,
+      maxCount: OfflineTilePreviewScreen.maxVisibleFacilitiesPerType,
+    );
+    _visibleFacilitiesByType[type] = result.items;
+  }
+
   void _recomputeFacilities() {
+    _visibleFacilitiesByType.clear();
     final ref = _referencePoint;
     if (ref == null) {
       _visibleFacilities = const [];
@@ -552,23 +641,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     if (_queryCenter is FollowGpsQueryCenter) {
       _lastComputedGpsReference = ref;
     }
-    final types = _facilityTypeFilter == null
-        ? _supportedFacilityTypes
-        : [_facilityTypeFilter!];
-    final selected = <NearbyPublicFacility>[];
-    for (final type in types) {
-      final candidates = _facilitiesByType[type];
-      if (candidates == null || candidates.isEmpty) continue;
-      final result = ViewportMarkerSelector.selectFacilitiesWithinRadius(
-        candidates,
-        referenceLatitude: refLat,
-        referenceLongitude: refLon,
-        radiusMeters: ViewportMarkerSelector.fallbackRadiusMeters,
-        maxCount: OfflineTilePreviewScreen.maxVisibleFacilitiesPerType,
-      );
-      selected.addAll(result.items);
+    for (final layer in ShelterMapLayer.values) {
+      final type = layer.facilityType;
+      if (type == null || !_enabledLayers.contains(layer)) continue;
+      _recomputeFacilityType(type, refLat, refLon);
     }
-    _visibleFacilities = selected;
+    _rebuildVisibleFacilitiesList();
   }
 
   int get _sourceZoom => sourceZoomFor(_zoom);
@@ -944,13 +1022,61 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     });
   }
 
-  void _selectFacilityType(PublicFacilityType? type) {
+  void _toggleMapLayer(ShelterMapLayer layer, bool selected) {
+    final next = Set<ShelterMapLayer>.of(_enabledLayers);
+    if (selected) {
+      next.add(layer);
+    } else {
+      next.remove(layer);
+    }
+    _setMapLayersValue(next);
     setState(() {
-      _facilityTypeFilter = type;
-      _selectedFacility = null;
-      _recomputeFacilities();
+      if (!selected) {
+        if (layer == ShelterMapLayer.shelter) {
+          _selectedShelter = null;
+        } else if (_selectedFacility?.location.type == layer.facilityType) {
+          _selectedFacility = null;
+        }
+      }
+      if (layer == ShelterMapLayer.shelter) {
+        _recomputeShelters(allowFallbackAutoFit: false);
+      } else {
+        final type = layer.facilityType!;
+        if (!selected) {
+          _visibleFacilitiesByType.remove(type);
+          _rebuildVisibleFacilitiesList();
+        } else {
+          final ref = _referencePoint;
+          if (ref == null) {
+            _visibleFacilitiesByType.remove(type);
+            _rebuildVisibleFacilitiesList();
+          } else {
+            final (refLat, refLon) = ref;
+            if (_queryCenter is FollowGpsQueryCenter) {
+              _lastComputedGpsReference = ref;
+            }
+            _recomputeFacilityType(type, refLat, refLon);
+            _rebuildVisibleFacilitiesList();
+          }
+        }
+      }
     });
   }
+
+  IconData _layerIcon(ShelterMapLayer layer) => switch (layer) {
+    ShelterMapLayer.shelter => Icons.location_on_rounded,
+    final other => _facilityIcon(other.facilityType!),
+  };
+
+  Color _layerColor(ShelterMapLayer layer) => switch (layer) {
+    ShelterMapLayer.shelter => const Color(0xFFB45F42),
+    final other => _facilityColor(other.facilityType!),
+  };
+
+  String _layerLabel(ShelterMapLayer layer) => switch (layer) {
+    ShelterMapLayer.shelter => '避難所',
+    final other => _facilityTypeLabel(other.facilityType!),
+  };
 
   IconData _facilityIcon(PublicFacilityType type) => switch (type) {
     PublicFacilityType.hospital => Icons.local_hospital_rounded,
@@ -1375,7 +1501,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   }
 
   Widget _buildControlPanel() {
-    final showShelterSummary = _referencePoint != null;
+    final showShelterSummary = _isShelterLayerEnabled && _referencePoint != null;
     final shelterCountLabel = _queryCenter.isPinned
         ? '查詢點 10 公里內避難所 $_sheltersWithinRadiusCount 處'
         : '目前位置 10 公里內避難所 $_sheltersWithinRadiusCount 處';
@@ -1436,27 +1562,23 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 children: [
-                  ChoiceChip(
-                    label: const Text('全部'),
-                    selected: _facilityTypeFilter == null,
-                    onSelected: (_) => _selectFacilityType(null),
-                  ),
-                  const SizedBox(width: 6),
-                  for (final type in const [
-                    PublicFacilityType.fireStation,
-                    PublicFacilityType.policeStation,
-                    PublicFacilityType.station,
-                    PublicFacilityType.busStop,
-                  ]) ...[
-                    ChoiceChip(
-                      avatar: Icon(
-                        _facilityIcon(type),
-                        size: 16,
-                        color: _facilityColor(type),
+                  for (final layer in ShelterMapLayer.values) ...[
+                    FilterChip(
+                      label: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _layerIcon(layer),
+                            size: 16,
+                            color: _layerColor(layer),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(_layerLabel(layer)),
+                        ],
                       ),
-                      label: Text(_facilityTypeLabel(type)),
-                      selected: _facilityTypeFilter == type,
-                      onSelected: (_) => _selectFacilityType(type),
+                      selected: _enabledLayers.contains(layer),
+                      onSelected: (selected) =>
+                          _toggleMapLayer(layer, selected),
                     ),
                     const SizedBox(width: 6),
                   ],
