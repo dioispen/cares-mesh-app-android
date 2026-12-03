@@ -83,6 +83,20 @@ class RadiusSelectionResult<T> {
   bool get isTruncated => totalWithinRadius > items.length;
 }
 
+class ShelterSiteSelectionResult {
+  const ShelterSiteSelectionResult({
+    required this.items,
+    required this.totalSitesWithinRadius,
+    required this.totalMembersWithinRadius,
+  });
+
+  final List<NearbyShelterSite> items;
+  final int totalSitesWithinRadius;
+  final int totalMembersWithinRadius;
+
+  bool get isTruncated => totalSitesWithinRadius > items.length;
+}
+
 class ViewportCameraTarget {
   const ViewportCameraTarget({
     required this.latitude,
@@ -98,30 +112,37 @@ class ViewportCameraTarget {
 class ViewportMarkerSelector {
   const ViewportMarkerSelector._();
 
-  static const int maxShelters = 150;
+  static const int maxShelterSites = 150;
   static const int maxFacilitiesPerType = 150;
   static const double fallbackRadiusMeters = 10000;
   static const int fallbackNearestCount = 3;
 
-  static RadiusSelectionResult<NearbyShelter> selectSheltersWithinRadius(
-    Iterable<ShelterLocation> shelters, {
+  static ShelterSiteSelectionResult selectShelterSitesWithinRadius(
+    Iterable<ShelterSite> sites, {
     required double referenceLatitude,
     required double referenceLongitude,
     double radiusMeters = fallbackRadiusMeters,
-    int maxCount = maxShelters,
-    bool Function(ShelterLocation shelter)? where,
+    int maxCount = maxShelterSites,
+    bool Function(ShelterSite site)? where,
   }) {
-    return selectWithinRadius<ShelterLocation, NearbyShelter>(
-      shelters,
+    var totalMembersWithinRadius = 0;
+    final result = selectWithinRadius<ShelterSite, NearbyShelterSite>(
+      sites,
       referenceLatitude: referenceLatitude,
       referenceLongitude: referenceLongitude,
       radiusMeters: radiusMeters,
       maxCount: maxCount,
-      latitudeOf: (shelter) => shelter.latitude,
-      longitudeOf: (shelter) => shelter.longitude,
+      latitudeOf: (site) => site.latitude,
+      longitudeOf: (site) => site.longitude,
       where: where,
-      buildResult: (shelter, distanceMeters) =>
-          NearbyShelter(location: shelter, distanceMeters: distanceMeters),
+      onIncluded: (site) => totalMembersWithinRadius += site.members.length,
+      buildResult: (site, distanceMeters) =>
+          NearbyShelterSite(site: site, distanceMeters: distanceMeters),
+    );
+    return ShelterSiteSelectionResult(
+      items: result.items,
+      totalSitesWithinRadius: result.totalWithinRadius,
+      totalMembersWithinRadius: totalMembersWithinRadius,
     );
   }
 
@@ -160,6 +181,7 @@ class ViewportMarkerSelector {
     required double Function(T item) longitudeOf,
     required R Function(T item, double distanceMeters) buildResult,
     bool Function(T item)? where,
+    void Function(T item)? onIncluded,
   }) {
     validateCoordinates(referenceLatitude, referenceLongitude);
     if (!radiusMeters.isFinite) {
@@ -248,6 +270,7 @@ class ViewportMarkerSelector {
       if (score > maxScore) continue;
 
       totalWithinRadius++;
+      onIncluded?.call(item);
       if (maxCount == 0) continue;
 
       if (heap.length < maxCount) {
@@ -271,8 +294,8 @@ class ViewportMarkerSelector {
     );
   }
 
-  static bool hasShelterWithinRadius(
-    Iterable<ShelterLocation> shelters, {
+  static bool hasShelterSiteWithinRadius(
+    Iterable<ShelterSite> sites, {
     required double latitude,
     required double longitude,
     double radiusMeters = fallbackRadiusMeters,
@@ -292,21 +315,21 @@ class ViewportMarkerSelector {
     final sinHalfArc = math.sin(halfArc);
     final maxScore = sinHalfArc * sinHalfArc;
 
-    for (final shelter in shelters) {
+    for (final site in sites) {
       final score = _haversineScore(
         refLatRad,
         cosRefLat,
         refLonRad,
-        shelter.latitude,
-        shelter.longitude,
+        site.latitude,
+        site.longitude,
       );
       if (score <= maxScore) return true;
     }
     return false;
   }
 
-  static List<NearbyShelter> selectNearestShelters(
-    Iterable<ShelterLocation> shelters, {
+  static List<NearbyShelterSite> selectNearestShelterSites(
+    Iterable<ShelterSite> sites, {
     required double latitude,
     required double longitude,
     int count = fallbackNearestCount,
@@ -321,50 +344,50 @@ class ViewportMarkerSelector {
     final refLatRad = latitude * degToRad;
     final refLonRad = longitude * degToRad;
     final cosRefLat = math.cos(refLatRad);
-    final heap = <_ScoredItem<ShelterLocation>>[];
+    final heap = <_ScoredItem<ShelterSite>>[];
 
-    for (final shelter in shelters) {
+    for (final site in sites) {
       final score = _haversineScore(
         refLatRad,
         cosRefLat,
         refLonRad,
-        shelter.latitude,
-        shelter.longitude,
+        site.latitude,
+        site.longitude,
       );
       if (heap.length < count) {
-        _heapPush(heap, _ScoredItem(shelter, score));
+        _heapPush(heap, _ScoredItem(site, score));
       } else if (score < heap[0].score) {
-        _heapReplaceRoot(heap, _ScoredItem(shelter, score));
+        _heapReplaceRoot(heap, _ScoredItem(site, score));
       }
     }
 
     heap.sort((a, b) => a.score.compareTo(b.score));
     return heap
         .map(
-          (entry) => NearbyShelter(
-            location: entry.item,
+          (entry) => NearbyShelterSite(
+            site: entry.item,
             distanceMeters: _metersFromHaversineScore(entry.score),
           ),
         )
         .toList(growable: false);
   }
 
-  static ViewportCameraTarget fitCameraToShelters(
-    List<NearbyShelter> shelters, {
+  static ViewportCameraTarget fitCameraToShelterSites(
+    List<NearbyShelterSite> sites, {
     required double viewportWidth,
     required double viewportHeight,
     double minZoom = 10.0,
     double maxZoom = 15.0,
     List<(double latitude, double longitude)> extraPoints = const [],
   }) {
-    if (shelters.isEmpty) {
-      throw ArgumentError.value(shelters, 'shelters', 'Must not be empty');
+    if (sites.isEmpty) {
+      throw ArgumentError.value(sites, 'sites', 'Must not be empty');
     }
     for (final (lat, lon) in extraPoints) {
       validateCoordinates(lat, lon);
     }
 
-    final nearest = shelters.first.location;
+    final nearest = sites.first.site;
     final (fallbackLat, fallbackLon) = extraPoints.isNotEmpty
         ? extraPoints.first
         : (nearest.latitude, nearest.longitude);
@@ -381,8 +404,7 @@ class ViewportMarkerSelector {
 
     final allPoints = <(double, double)>[
       ...extraPoints,
-      for (final shelter in shelters)
-        (shelter.location.latitude, shelter.location.longitude),
+      for (final entry in sites) (entry.site.latitude, entry.site.longitude),
     ];
     final fitAll = _fitPointsToViewport(
       allPoints,
@@ -393,7 +415,7 @@ class ViewportMarkerSelector {
     );
     if (fitAll != null) return fitAll;
 
-    if (extraPoints.isNotEmpty && shelters.length > 1) {
+    if (extraPoints.isNotEmpty && sites.length > 1) {
       final fitNearest = _fitPointsToViewport(
         [...extraPoints, (nearest.latitude, nearest.longitude)],
         viewportWidth: viewportWidth,

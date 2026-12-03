@@ -59,6 +59,22 @@ GeoBounds _viewportBounds({
   return (lat2 * radToDeg, normalizeLongitude(lon2 * radToDeg));
 }
 
+ShelterSite _site(String name, double latitude, double longitude) => ShelterSite(
+  members: [
+    ShelterLocation(name: name, latitude: latitude, longitude: longitude),
+  ],
+);
+
+NearbyShelterSite _nearbySite(
+  String name,
+  double latitude,
+  double longitude,
+  double distanceMeters,
+) => NearbyShelterSite(
+  site: _site(name, latitude, longitude),
+  distanceMeters: distanceMeters,
+);
+
 void main() {
   group('GeoBounds', () {
     test('checks normal latitude and longitude containment', () {
@@ -130,26 +146,23 @@ void main() {
         bearingDegrees: 45,
       );
 
-      final shelters = [
-        ShelterLocation(name: '界外', latitude: outside.$1, longitude: outside.$2),
-        ShelterLocation(
-          name: '邊緣內',
-          latitude: edgeInside.$1,
-          longitude: edgeInside.$2,
-        ),
-        ShelterLocation(name: '最近', latitude: near.$1, longitude: near.$2),
-        ShelterLocation(name: '中距離', latitude: mid.$1, longitude: mid.$2),
+      final sites = [
+        _site('界外', outside.$1, outside.$2),
+        _site('邊緣內', edgeInside.$1, edgeInside.$2),
+        _site('最近', near.$1, near.$2),
+        _site('中距離', mid.$1, mid.$2),
       ];
 
-      final result = ViewportMarkerSelector.selectSheltersWithinRadius(
-        shelters,
+      final result = ViewportMarkerSelector.selectShelterSitesWithinRadius(
+        sites,
         referenceLatitude: refLat,
         referenceLongitude: refLon,
       );
 
-      expect(result.totalWithinRadius, 3);
+      expect(result.totalSitesWithinRadius, 3);
+      expect(result.totalMembersWithinRadius, 3);
       expect(result.isTruncated, isFalse);
-      expect(result.items.map((item) => item.location.name), [
+      expect(result.items.map((item) => item.site.members.first.name), [
         '最近',
         '中距離',
         '邊緣內',
@@ -160,36 +173,33 @@ void main() {
       );
     });
 
-    test('caps results at 150 while preserving totalWithinRadius and nearest order', () {
+    test('caps results at 150 sites while preserving totalSitesWithinRadius, totalMembersWithinRadius, and nearest order', () {
       const refLat = 25.033;
       const refLon = 121.5654;
-      final shelters = [
+      final sites = [
         for (var i = 0; i < 200; i++)
-          ShelterLocation(
-            name: 'S$i',
+          _site(
+            'S$i',
             // Spread from 0 m to ~8.9 km north (all within 10 km).
-            latitude: refLat + (i / 200) * 0.08,
-            longitude: refLon,
+            refLat + (i / 200) * 0.08,
+            refLon,
           ),
-        // Add an item > 10 km away to ensure it is excluded from totalWithinRadius.
-        const ShelterLocation(
-          name: 'FAR',
-          latitude: 25.2,
-          longitude: refLon,
-        ),
+        // Add an item > 10 km away to ensure it is excluded from counts.
+        _site('FAR', 25.2, refLon),
       ];
 
-      final result = ViewportMarkerSelector.selectSheltersWithinRadius(
-        shelters,
+      final result = ViewportMarkerSelector.selectShelterSitesWithinRadius(
+        sites,
         referenceLatitude: refLat,
         referenceLongitude: refLon,
       );
 
-      expect(result.totalWithinRadius, 200);
-      expect(result.items, hasLength(ViewportMarkerSelector.maxShelters));
+      expect(result.totalSitesWithinRadius, 200);
+      expect(result.totalMembersWithinRadius, 200);
+      expect(result.items, hasLength(ViewportMarkerSelector.maxShelterSites));
       expect(result.isTruncated, isTrue);
-      expect(result.items.first.location.name, 'S0');
-      expect(result.items.last.location.name, 'S149');
+      expect(result.items.first.site.members.first.name, 'S0');
+      expect(result.items.last.site.members.first.name, 'S149');
       for (var i = 1; i < result.items.length; i++) {
         expect(
           result.items[i].distanceMeters,
@@ -198,37 +208,98 @@ void main() {
       }
     });
 
+    test('150 cap counts sites rather than rows while summing all members within 10 km', () {
+      const refLat = 25.033;
+      const refLon = 121.5654;
+
+      // 200 rows stacked at one point -> 1 site; plus 149 single sites -> 150 sites total.
+      final stackedRows = [
+        for (var i = 0; i < 200; i++)
+          ShelterLocation(
+            name: '同點-$i',
+            latitude: refLat,
+            longitude: refLon,
+          ),
+      ];
+      final singleRows = [
+        for (var i = 1; i <= 149; i++)
+          ShelterLocation(
+            name: '單點-$i',
+            latitude: refLat + i * 0.0005,
+            longitude: refLon,
+          ),
+      ];
+      final sitesAtCap = groupSheltersIntoSites([...stackedRows, ...singleRows]);
+      expect(sitesAtCap, hasLength(150));
+
+      final atCapResult = ViewportMarkerSelector.selectShelterSitesWithinRadius(
+        sitesAtCap,
+        referenceLatitude: refLat,
+        referenceLongitude: refLon,
+      );
+      expect(atCapResult.items, hasLength(150));
+      expect(atCapResult.totalSitesWithinRadius, 150);
+      expect(atCapResult.totalMembersWithinRadius, 349);
+      expect(atCapResult.isTruncated, isFalse);
+      expect(atCapResult.items.first.site.members, hasLength(200));
+
+      // Adding one more multi-member site within 10 km (151 sites, 354 members)
+      // triggers truncation at 150 sites while totalMembersWithinRadius includes all 354.
+      final extraSite = ShelterSite(
+        members: [
+          for (var i = 0; i < 5; i++)
+            ShelterLocation(
+              name: '第151點-$i',
+              latitude: refLat + 0.08,
+              longitude: refLon,
+            ),
+        ],
+      );
+      final overCapResult =
+          ViewportMarkerSelector.selectShelterSitesWithinRadius(
+            [...sitesAtCap, extraSite],
+            referenceLatitude: refLat,
+            referenceLongitude: refLon,
+          );
+      expect(overCapResult.items, hasLength(150));
+      expect(overCapResult.totalSitesWithinRadius, 151);
+      expect(overCapResult.totalMembersWithinRadius, 354);
+      expect(overCapResult.isTruncated, isTrue);
+    });
+
     test('handles empty input, maxCount 0, and negative radius cleanly', () {
-      final empty = ViewportMarkerSelector.selectSheltersWithinRadius(
+      final empty = ViewportMarkerSelector.selectShelterSitesWithinRadius(
         const [],
         referenceLatitude: 25.033,
         referenceLongitude: 121.5654,
       );
       expect(empty.items, isEmpty);
-      expect(empty.totalWithinRadius, 0);
+      expect(empty.totalSitesWithinRadius, 0);
+      expect(empty.totalMembersWithinRadius, 0);
       expect(empty.isTruncated, isFalse);
 
-      const single = [
-        ShelterLocation(name: 'A', latitude: 25.033, longitude: 121.5654),
-      ];
-      final zeroCap = ViewportMarkerSelector.selectSheltersWithinRadius(
+      final single = [_site('A', 25.033, 121.5654)];
+      final zeroCap = ViewportMarkerSelector.selectShelterSitesWithinRadius(
         single,
         referenceLatitude: 25.033,
         referenceLongitude: 121.5654,
         maxCount: 0,
       );
       expect(zeroCap.items, isEmpty);
-      expect(zeroCap.totalWithinRadius, 1);
+      expect(zeroCap.totalSitesWithinRadius, 1);
+      expect(zeroCap.totalMembersWithinRadius, 1);
       expect(zeroCap.isTruncated, isTrue);
 
-      final negativeRadius = ViewportMarkerSelector.selectSheltersWithinRadius(
-        single,
-        referenceLatitude: 25.033,
-        referenceLongitude: 121.5654,
-        radiusMeters: -1,
-      );
+      final negativeRadius =
+          ViewportMarkerSelector.selectShelterSitesWithinRadius(
+            single,
+            referenceLatitude: 25.033,
+            referenceLongitude: 121.5654,
+            radiusMeters: -1,
+          );
       expect(negativeRadius.items, isEmpty);
-      expect(negativeRadius.totalWithinRadius, 0);
+      expect(negativeRadius.totalSitesWithinRadius, 0);
+      expect(negativeRadius.totalMembersWithinRadius, 0);
     });
 
     test('bounding-box prefilter does not drop items near 10 km edge at Taiwan latitudes', () {
@@ -237,7 +308,7 @@ void main() {
         (22.6273, 120.3014), // Kaohsiung
         (24.432, 118.317), // Kinmen
       ]) {
-        final candidates = <ShelterLocation>[];
+        final candidates = <ShelterSite>[];
         for (var bearing = 0; bearing < 360; bearing += 15) {
           final inside = _offsetPoint(
             refLat,
@@ -251,31 +322,22 @@ void main() {
             distanceMeters: 10005,
             bearingDegrees: bearing.toDouble(),
           );
-          candidates.add(
-            ShelterLocation(
-              name: 'in-$bearing',
-              latitude: inside.$1,
-              longitude: inside.$2,
-            ),
-          );
-          candidates.add(
-            ShelterLocation(
-              name: 'out-$bearing',
-              latitude: outside.$1,
-              longitude: outside.$2,
-            ),
-          );
+          candidates.add(_site('in-$bearing', inside.$1, inside.$2));
+          candidates.add(_site('out-$bearing', outside.$1, outside.$2));
         }
 
-        final result = ViewportMarkerSelector.selectSheltersWithinRadius(
+        final result = ViewportMarkerSelector.selectShelterSitesWithinRadius(
           candidates,
           referenceLatitude: refLat,
           referenceLongitude: refLon,
         );
 
-        expect(result.totalWithinRadius, 24);
+        expect(result.totalSitesWithinRadius, 24);
+        expect(result.totalMembersWithinRadius, 24);
         expect(
-          result.items.every((item) => item.location.name.startsWith('in-')),
+          result.items.every(
+            (item) => item.site.members.first.name.startsWith('in-'),
+          ),
           isTrue,
         );
       }
@@ -284,20 +346,20 @@ void main() {
     test('handles antimeridian wrap without dropping items across +/-180', () {
       const refLat = 0.0;
       const refLon = 179.98;
-      const shelters = [
-        ShelterLocation(name: '遠方', latitude: 0.0, longitude: 0.0),
-        ShelterLocation(name: '跨日界線東側', latitude: 0.0, longitude: -179.98),
-        ShelterLocation(name: '西側最近', latitude: 0.0, longitude: 179.99),
+      final sites = [
+        _site('遠方', 0.0, 0.0),
+        _site('跨日界線東側', 0.0, -179.98),
+        _site('西側最近', 0.0, 179.99),
       ];
 
-      final result = ViewportMarkerSelector.selectSheltersWithinRadius(
-        shelters,
+      final result = ViewportMarkerSelector.selectShelterSitesWithinRadius(
+        sites,
         referenceLatitude: refLat,
         referenceLongitude: refLon,
       );
 
-      expect(result.totalWithinRadius, 2);
-      expect(result.items.map((item) => item.location.name), [
+      expect(result.totalSitesWithinRadius, 2);
+      expect(result.items.map((item) => item.site.members.first.name), [
         '西側最近',
         '跨日界線東側',
       ]);
@@ -357,12 +419,10 @@ void main() {
   });
 
   group('ViewportMarkerSelector fallback', () {
-    test('hasShelterWithinRadius checks 10 km threshold accurately', () {
-      const farOnly = [
-        ShelterLocation(name: '15km外', latitude: 25.15, longitude: 121.5),
-      ];
+    test('hasShelterSiteWithinRadius checks 10 km threshold accurately', () {
+      final farOnly = [_site('15km外', 25.15, 121.5)];
       expect(
-        ViewportMarkerSelector.hasShelterWithinRadius(
+        ViewportMarkerSelector.hasShelterSiteWithinRadius(
           farOnly,
           latitude: 25.0,
           longitude: 121.5,
@@ -370,12 +430,9 @@ void main() {
         isFalse,
       );
 
-      const withClose = [
-        ...farOnly,
-        ShelterLocation(name: '5km內', latitude: 25.04, longitude: 121.5),
-      ];
+      final withClose = [...farOnly, _site('5km內', 25.04, 121.5)];
       expect(
-        ViewportMarkerSelector.hasShelterWithinRadius(
+        ViewportMarkerSelector.hasShelterSiteWithinRadius(
           withClose,
           latitude: 25.0,
           longitude: 121.5,
@@ -384,31 +441,62 @@ void main() {
       );
     });
 
-    test('selectNearestShelters picks nearest 3 ordered by distance', () {
-      const shelters = [
-        ShelterLocation(name: '第4近', latitude: 25.4, longitude: 121.5),
-        ShelterLocation(name: '第2近', latitude: 25.2, longitude: 121.5),
-        ShelterLocation(name: '第5近', latitude: 25.5, longitude: 121.5),
-        ShelterLocation(name: '最近', latitude: 25.15, longitude: 121.5),
-        ShelterLocation(name: '第3近', latitude: 25.3, longitude: 121.5),
+    test('selectNearestShelterSites picks nearest 3 sites ordered by distance', () {
+      final sites = [
+        _site('第4近', 25.4, 121.5),
+        _site('第2近', 25.2, 121.5),
+        _site('第5近', 25.5, 121.5),
+        _site('最近', 25.15, 121.5),
+        _site('第3近', 25.3, 121.5),
       ];
 
-      final nearest = ViewportMarkerSelector.selectNearestShelters(
-        shelters,
+      final nearest = ViewportMarkerSelector.selectNearestShelterSites(
+        sites,
         latitude: 25.0,
         longitude: 121.5,
       );
 
-      expect(nearest.map((item) => item.location.name), ['最近', '第2近', '第3近']);
+      expect(nearest.map((item) => item.site.members.first.name), [
+        '最近',
+        '第2近',
+        '第3近',
+      ]);
       expect(
         nearest.first.distanceMeters,
         closeTo(distanceMetersBetween(25.0, 121.5, 25.15, 121.5), 0.01),
       );
     });
 
-    test('selectNearestShelters handles fewer than 3 or empty lists', () {
+    test('selectNearestShelterSites counts stacked rows as one site', () {
+      final sites = groupSheltersIntoSites([
+        for (var i = 0; i < 10; i++)
+          ShelterLocation(name: '最近棟-$i', latitude: 25.15, longitude: 121.5),
+        for (var i = 0; i < 4; i++)
+          ShelterLocation(name: '第二棟-$i', latitude: 25.2, longitude: 121.5),
+        const ShelterLocation(name: '第三點', latitude: 25.3, longitude: 121.5),
+        const ShelterLocation(name: '第四點', latitude: 25.4, longitude: 121.5),
+      ]);
+
+      final nearest = ViewportMarkerSelector.selectNearestShelterSites(
+        sites,
+        latitude: 25.0,
+        longitude: 121.5,
+      );
+
+      expect(nearest, hasLength(3));
+      expect(nearest.map((item) => item.site.members.first.name), [
+        '最近棟-0',
+        '第二棟-0',
+        '第三點',
+      ]);
+      expect(nearest[0].site.members, hasLength(10));
+      expect(nearest[1].site.members, hasLength(4));
+      expect(nearest[2].site.members, hasLength(1));
+    });
+
+    test('selectNearestShelterSites handles fewer than 3 or empty lists', () {
       expect(
-        ViewportMarkerSelector.selectNearestShelters(
+        ViewportMarkerSelector.selectNearestShelterSites(
           const [],
           latitude: 25.0,
           longitude: 121.5,
@@ -416,35 +504,23 @@ void main() {
         isEmpty,
       );
 
-      final two = ViewportMarkerSelector.selectNearestShelters(
-        const [
-          ShelterLocation(name: 'B', latitude: 25.3, longitude: 121.5),
-          ShelterLocation(name: 'A', latitude: 25.2, longitude: 121.5),
-        ],
+      final two = ViewportMarkerSelector.selectNearestShelterSites(
+        [_site('B', 25.3, 121.5), _site('A', 25.2, 121.5)],
         latitude: 25.0,
         longitude: 121.5,
       );
-      expect(two.map((item) => item.location.name), ['A', 'B']);
+      expect(two.map((item) => item.site.members.first.name), ['A', 'B']);
     });
 
-    test('fitCameraToShelters fits nearest 3 inside viewport within zoom range', () {
-      const shelters = [
-        NearbyShelter(
-          location: ShelterLocation(name: 'S1', latitude: 22.15, longitude: 120.5),
-          distanceMeters: 15000,
-        ),
-        NearbyShelter(
-          location: ShelterLocation(name: 'S2', latitude: 22.22, longitude: 120.56),
-          distanceMeters: 18000,
-        ),
-        NearbyShelter(
-          location: ShelterLocation(name: 'S3', latitude: 22.12, longitude: 120.46),
-          distanceMeters: 19000,
-        ),
+    test('fitCameraToShelterSites fits nearest 3 inside viewport within zoom range', () {
+      final sites = [
+        _nearbySite('S1', 22.15, 120.5, 15000),
+        _nearbySite('S2', 22.22, 120.56, 18000),
+        _nearbySite('S3', 22.12, 120.46, 19000),
       ];
 
-      final target = ViewportMarkerSelector.fitCameraToShelters(
-        shelters,
+      final target = ViewportMarkerSelector.fitCameraToShelterSites(
+        sites,
         viewportWidth: 400,
         viewportHeight: 600,
         minZoom: 10,
@@ -461,46 +537,25 @@ void main() {
         viewportWidth: 400,
         viewportHeight: 600,
       );
-      for (final shelter in shelters) {
+      for (final entry in sites) {
         expect(
-          bounds.contains(shelter.location.latitude, shelter.location.longitude),
+          bounds.contains(entry.site.latitude, entry.site.longitude),
           isTrue,
         );
       }
     });
 
     test(
-      'fitCameraToShelters centers on nearest shelter at minZoom when spread exceeds zoom 10',
+      'fitCameraToShelterSites centers on nearest site at minZoom when spread exceeds zoom 10',
       () {
-        const shelters = [
-          NearbyShelter(
-            location: ShelterLocation(
-              name: '最近',
-              latitude: 22.2,
-              longitude: 120.5,
-            ),
-            distanceMeters: 15000,
-          ),
-          NearbyShelter(
-            location: ShelterLocation(
-              name: '極遠北',
-              latitude: 25.1,
-              longitude: 121.5,
-            ),
-            distanceMeters: 330000,
-          ),
-          NearbyShelter(
-            location: ShelterLocation(
-              name: '極遠東',
-              latitude: 23.9,
-              longitude: 121.6,
-            ),
-            distanceMeters: 220000,
-          ),
+        final sites = [
+          _nearbySite('最近', 22.2, 120.5, 15000),
+          _nearbySite('極遠北', 25.1, 121.5, 330000),
+          _nearbySite('極遠東', 23.9, 121.6, 220000),
         ];
 
-        final target = ViewportMarkerSelector.fitCameraToShelters(
-          shelters,
+        final target = ViewportMarkerSelector.fitCameraToShelterSites(
+          sites,
           viewportWidth: 400,
           viewportHeight: 600,
           minZoom: 10,
@@ -513,20 +568,14 @@ void main() {
       },
     );
 
-    test('fitCameraToShelters wraps correctly across the antimeridian', () {
-      const shelters = [
-        NearbyShelter(
-          location: ShelterLocation(name: '西', latitude: 0.0, longitude: 179.98),
-          distanceMeters: 15000,
-        ),
-        NearbyShelter(
-          location: ShelterLocation(name: '東', latitude: 0.0, longitude: -179.98),
-          distanceMeters: 16000,
-        ),
+    test('fitCameraToShelterSites wraps correctly across the antimeridian', () {
+      final sites = [
+        _nearbySite('西', 0.0, 179.98, 15000),
+        _nearbySite('東', 0.0, -179.98, 16000),
       ];
 
-      final target = ViewportMarkerSelector.fitCameraToShelters(
-        shelters,
+      final target = ViewportMarkerSelector.fitCameraToShelterSites(
+        sites,
         viewportWidth: 400,
         viewportHeight: 600,
         minZoom: 10,
@@ -546,38 +595,17 @@ void main() {
     });
 
     test(
-      'fitCameraToShelters with extraPoints fits pin together with nearest 3 shelters',
+      'fitCameraToShelterSites with extraPoints fits pin together with nearest 3 sites',
       () {
         const pin = (22.0, 120.5);
-        const shelters = [
-          NearbyShelter(
-            location: ShelterLocation(
-              name: 'S1',
-              latitude: 22.15,
-              longitude: 120.5,
-            ),
-            distanceMeters: 16700,
-          ),
-          NearbyShelter(
-            location: ShelterLocation(
-              name: 'S2',
-              latitude: 22.18,
-              longitude: 120.54,
-            ),
-            distanceMeters: 20400,
-          ),
-          NearbyShelter(
-            location: ShelterLocation(
-              name: 'S3',
-              latitude: 22.13,
-              longitude: 120.46,
-            ),
-            distanceMeters: 15000,
-          ),
+        final sites = [
+          _nearbySite('S1', 22.15, 120.5, 16700),
+          _nearbySite('S2', 22.18, 120.54, 20400),
+          _nearbySite('S3', 22.13, 120.46, 15000),
         ];
 
-        final target = ViewportMarkerSelector.fitCameraToShelters(
-          shelters,
+        final target = ViewportMarkerSelector.fitCameraToShelterSites(
+          sites,
           viewportWidth: 400,
           viewportHeight: 600,
           minZoom: 10,
@@ -596,12 +624,9 @@ void main() {
           viewportHeight: 600,
         );
         expect(bounds.contains(pin.$1, pin.$2), isTrue);
-        for (final shelter in shelters) {
+        for (final entry in sites) {
           expect(
-            bounds.contains(
-              shelter.location.latitude,
-              shelter.location.longitude,
-            ),
+            bounds.contains(entry.site.latitude, entry.site.longitude),
             isTrue,
           );
         }
@@ -609,38 +634,17 @@ void main() {
     );
 
     test(
-      'fitCameraToShelters with extraPoints falls back to pin plus nearest 1 when all 3 do not fit',
+      'fitCameraToShelterSites with extraPoints falls back to pin plus nearest 1 when all 3 do not fit',
       () {
         const pin = (22.0, 120.5);
-        const shelters = [
-          NearbyShelter(
-            location: ShelterLocation(
-              name: '最近',
-              latitude: 22.15,
-              longitude: 120.5,
-            ),
-            distanceMeters: 16700,
-          ),
-          NearbyShelter(
-            location: ShelterLocation(
-              name: '極遠北',
-              latitude: 25.1,
-              longitude: 121.5,
-            ),
-            distanceMeters: 350000,
-          ),
-          NearbyShelter(
-            location: ShelterLocation(
-              name: '極遠東北',
-              latitude: 24.8,
-              longitude: 121.7,
-            ),
-            distanceMeters: 330000,
-          ),
+        final sites = [
+          _nearbySite('最近', 22.15, 120.5, 16700),
+          _nearbySite('極遠北', 25.1, 121.5, 350000),
+          _nearbySite('極遠東北', 24.8, 121.7, 330000),
         ];
 
-        final target = ViewportMarkerSelector.fitCameraToShelters(
-          shelters,
+        final target = ViewportMarkerSelector.fitCameraToShelterSites(
+          sites,
           viewportWidth: 400,
           viewportHeight: 600,
           minZoom: 10,
@@ -663,30 +667,16 @@ void main() {
     );
 
     test(
-      'fitCameraToShelters with extraPoints centers on pin at minZoom when even nearest 1 cannot fit',
+      'fitCameraToShelterSites with extraPoints centers on pin at minZoom when even nearest 1 cannot fit',
       () {
         const pin = (22.0, 120.5);
-        const shelters = [
-          NearbyShelter(
-            location: ShelterLocation(
-              name: '極遠1',
-              latitude: 25.1,
-              longitude: 121.5,
-            ),
-            distanceMeters: 350000,
-          ),
-          NearbyShelter(
-            location: ShelterLocation(
-              name: '極遠2',
-              latitude: 25.2,
-              longitude: 121.6,
-            ),
-            distanceMeters: 365000,
-          ),
+        final sites = [
+          _nearbySite('極遠1', 25.1, 121.5, 350000),
+          _nearbySite('極遠2', 25.2, 121.6, 365000),
         ];
 
-        final target = ViewportMarkerSelector.fitCameraToShelters(
-          shelters,
+        final target = ViewportMarkerSelector.fitCameraToShelterSites(
+          sites,
           viewportWidth: 400,
           viewportHeight: 600,
           minZoom: 10,
