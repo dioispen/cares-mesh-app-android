@@ -886,25 +886,25 @@ class _HealthScreenState extends State<HealthScreen>
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Row(
+                              // 名字與標籤（SOS、Status、協助中、BLE 圖示）一行放不下時，標籤換到
+                              // 下一行，不要整列溢出；名字太長時自己截斷。
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
-                                  // 標籤變多（SOS、協助中），窄螢幕時讓名字截斷，不要整列溢出。
-                                  Flexible(
-                                    child: Text(
-                                      task.name,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w700,
-                                        color: isDone ? _textSecondary : _textPrimary,
-                                      ),
+                                  Text(
+                                    task.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
+                                      color: isDone ? _textSecondary : _textPrimary,
                                     ),
                                   ),
-                                  const SizedBox(width: 8),
-                                  if (task.sos) ...[
-                                    _SosChip(faded: isDone),
-                                    const SizedBox(width: 6),
-                                  ],
+                                  // 傷勢不明時左邊的圖示已經是 SOS，不再重複放 SOS 標籤。
+                                  if (task.sos && task.injury != statusUndeclared) _SosChip(faded: isDone),
                                   Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                                     decoration: BoxDecoration(
@@ -920,8 +920,7 @@ class _HealthScreenState extends State<HealthScreen>
                                       ),
                                     ),
                                   ),
-                                  if (isAccepted) ...[
-                                    const SizedBox(width: 6),
+                                  if (isAccepted)
                                     Container(
                                       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                                       decoration: BoxDecoration(
@@ -933,11 +932,8 @@ class _HealthScreenState extends State<HealthScreen>
                                         style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.white),
                                       ),
                                     ),
-                                  ],
-                                  if (task.isBle) ...[
-                                    const SizedBox(width: 6),
+                                  if (task.isBle)
                                     const Icon(Icons.bluetooth_audio_rounded, size: 14, color: Colors.blue),
-                                  ],
                                 ],
                               ),
                               const SizedBox(height: 3),
