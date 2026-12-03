@@ -306,7 +306,7 @@ App 內：個人檔案與健康回報頁說明「你的聯絡與醫療資訊會�
 | 頻寬約加倍 | 每份 Health Report 補齊後 512 bytes | 由實驗量測（ADR-0015） |
 | 既有的長資料被截斷 | 截斷後的值寫進 mesh 與後端 | 使用者編輯個人檔案時縮短 |
 | 離線時接下同一筆 mesh 任務 | 後到的那位寫入失敗 | — |
-| 回填之後才送到的 mesh 任務進度 | 回填只在當下讀一次 `task/current`。離線的 Rescuer 連回網路前回填已經發生時，他接下或完成的進度只留在 `task/current`，`health_reports` 停在 `waiting`；他自己的 App 合併後也改列後端那筆，不再用本機進度 | Rescuer 的 App 在合併時，把自己在 BLE 任務上的進度寫回 `health_reports`（第 14 節第 6 項） |
+| 回填之後才送到的 mesh 任務進度 | 回填只在當下讀一次 `task/current`。離線的 Rescuer 連回網路前回填已經發生時，他接下或完成的進度只留在 `task/current`，`health_reports` 停在 `waiting`；他自己的 App 合併後也改列後端那筆，不再用本機進度 | Rescuer 的 App 在合併時，把自己在 BLE 任務上的進度寫回 `health_reports`（第 14 節第 6 項，#176） |
 | 本人的寫入蓋掉或略過 mesh 任務進度 | 本人離線時的寫入在送出當下就決定要不要重置為 `waiting`。回填已帶入 `task/current` 的進度時，本人的寫入後到會蓋回 `waiting`；本人的寫入先到時，回填記為 `backend_newer`，`task/current` 的進度不會帶入 | 同上 |
 
 ## 14. 實作順序
@@ -316,7 +316,7 @@ App 內：個人檔案與健康回報頁說明「你的聯絡與醫療資訊會�
 3. **Gateway**：`schemaVersion` 3、`adminEnvelope`，`mesh_reports` 的規則與測試。
 4. **救援進度**：`task/current` 的寫入與規則。
 5. **回填的規則**：Administrator 寫 `health_reports`／`health_report_sensitive`、`mesh_backfills`。合併後通知管理後台那組依第 10 節開工。
-6. **合併時寫回 Rescuer 的進度**（第 13 節）：Rescuer 的 App 把自己在 BLE 任務上的進度存到本機，合併到後端那筆時，若後端落後就以自己的身分寫回 `health_reports`。尚未開 ticket。
+6. **合併時寫回 Rescuer 的進度**（第 13 節）：Rescuer 的 App 把自己在 BLE 任務上的進度存到本機，合併到後端那筆時，若後端落後就以自己的身分寫回 `health_reports`。見 #176。
 
 原本的第 6 項「本人不補送」（#167）已取消，改為本人連回網路照常上傳（第 7.3 節、ADR-0015）。
 

@@ -500,7 +500,7 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 | 頻寬約加倍 | 每份 Health Report 補齊後從 256 變 512 bytes | 由實驗量測（ADR-0015） |
 | 既有的長資料被截斷 | 超過 UTF-8 上限的個人檔案／補充說明在字元邊界截斷後寫進 mesh 與後端 | 使用者編輯個人檔案時縮短（ADR-0015） |
 | 離線時接下同一筆 mesh 任務 | 兩位 Rescuer 都在離線時寫 `task/current`，後到者被規則擋下 | — |
-| 回填之後才送到的 mesh 任務進度 | 回填只在當下讀一次 `task/current`。離線的 Rescuer 連回網路前回填已經發生時，他的進度只留在 `task/current`，`health_reports` 停在 `waiting` | Rescuer 的 App 在合併時把自己的進度寫回 `health_reports`（ADMIN_ENVELOPE_V1.md 第 14 節第 6 項） |
+| 回填之後才送到的 mesh 任務進度 | 回填只在當下讀一次 `task/current`。離線的 Rescuer 連回網路前回填已經發生時，他的進度只留在 `task/current`，`health_reports` 停在 `waiting` | Rescuer 的 App 在合併時把自己的進度寫回 `health_reports`（ADMIN_ENVELOPE_V1.md 第 14 節第 6 項，#176） |
 | Reporter 的寫入蓋掉或略過 mesh 任務進度 | Reporter 離線時的寫入在送出當下就決定要不要重置為 `waiting`：回填已帶入進度時，後到的本人寫入會蓋回 `waiting`；本人寫入先到時，回填記為 `backend_newer`，`task/current` 的進度不會帶入 | 同上 |
 | Handle 冒領 | 攻擊者把聽到的 Handle 登記在自己 uid 底下（回填驗簽會擋下冒領者拿假資料寫進他人文件） | 比對 `signingPublicKey`；長期改用自我認證的 Reporter Handle（ADR-0006） |
 | 管理員可推得 gateway 的大略位置 | 即時 flood 收到的回報，`gatewayUid` 代表該帳號當時在附近 | 預設開啟、可關閉、隱私政策揭露 |
