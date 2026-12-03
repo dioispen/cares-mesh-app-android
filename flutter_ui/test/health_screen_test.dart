@@ -328,7 +328,7 @@ void main() {
       'type': 'packet',
       'packetType': BlePacketType.healthReport,
       // Status 3（未宣告）、flags bit0（SOS），沒有位置。
-      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x03, 0x01, 0x65, 0x53, 0xF1, 0x00],
+      'payload': _v4Payload(0xBB, 0x03, sos: true),
     });
     await settle(tester);
 
@@ -356,7 +356,7 @@ void main() {
       'type': 'packet',
       'packetType': BlePacketType.healthReport,
       // Status 2（重傷）、flags bit0（SOS），沒有位置。
-      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02, 0x01, 0x65, 0x53, 0xF1, 0x00],
+      'payload': _v4Payload(0xBB, 0x02, sos: true),
     });
     await settle(tester);
 
