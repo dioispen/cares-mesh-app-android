@@ -1,8 +1,63 @@
+import 'dart:math' as math;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/services/geo_distance.dart';
 import 'package:flutter_ui/services/map_viewport_selector.dart';
 import 'package:flutter_ui/services/offline_public_facility_service.dart';
 import 'package:flutter_ui/services/offline_shelter_service.dart';
+
+GeoBounds _viewportBounds({
+  required double centerLatitude,
+  required double centerLongitude,
+  required double zoom,
+  required double viewportWidth,
+  required double viewportHeight,
+}) {
+  final worldPixels = worldPixelsForZoom(zoom);
+  final halfHeight = math.max(0.0, viewportHeight) / 2;
+  final centerY = mercatorY(centerLatitude) * worldPixels;
+  final north = inverseMercatorY((centerY - halfHeight) / worldPixels);
+  final south = inverseMercatorY((centerY + halfHeight) / worldPixels);
+  final lonSpan = math.max(0.0, viewportWidth) / worldPixels * 360.0;
+  if (lonSpan >= 360.0) {
+    return GeoBounds(south: south, north: north, west: -180.0, east: 180.0);
+  }
+  return GeoBounds(
+    south: south,
+    north: north,
+    west: normalizeLongitude(centerLongitude - lonSpan / 2),
+    east: normalizeLongitude(centerLongitude + lonSpan / 2),
+  );
+}
+
+/// Returns a point at [distanceMeters] and [bearingDegrees] (0 = N, 90 = E)
+/// from ([latitude], [longitude]) on the spherical Earth (R = 6371000 m).
+(double, double) _offsetPoint(
+  double latitude,
+  double longitude, {
+  required double distanceMeters,
+  required double bearingDegrees,
+}) {
+  const earthRadiusMeters = 6371000.0;
+  const degToRad = math.pi / 180.0;
+  const radToDeg = 180.0 / math.pi;
+  final angular = distanceMeters / earthRadiusMeters;
+  final bearing = bearingDegrees * degToRad;
+  final lat1 = latitude * degToRad;
+  final lon1 = longitude * degToRad;
+
+  final sinLat2 =
+      math.sin(lat1) * math.cos(angular) +
+      math.cos(lat1) * math.sin(angular) * math.cos(bearing);
+  final lat2 = math.asin(sinLat2.clamp(-1.0, 1.0));
+  final lon2 =
+      lon1 +
+      math.atan2(
+        math.sin(bearing) * math.sin(angular) * math.cos(lat1),
+        math.cos(angular) - math.sin(lat1) * math.sin(lat2),
+      );
+  return (lat2 * radToDeg, normalizeLongitude(lon2 * radToDeg));
+}
 
 void main() {
   group('GeoBounds', () {
@@ -44,116 +99,93 @@ void main() {
       expect(bounds.contains(0.0, 0.0), isFalse);
       expect(bounds.contains(10.1, 180.0), isFalse);
     });
-
-    test('fromViewport computes bounds around center and wraps at +/-180', () {
-      final taipei = GeoBounds.fromViewport(
-        centerLatitude: 25.033,
-        centerLongitude: 121.5654,
-        zoom: 15,
-        viewportWidth: 400,
-        viewportHeight: 800,
-      );
-
-      expect(taipei.wrapsAntimeridian, isFalse);
-      expect(taipei.contains(25.033, 121.5654), isTrue);
-      expect(taipei.south, lessThan(25.033));
-      expect(taipei.north, greaterThan(25.033));
-      expect(taipei.west, lessThan(121.5654));
-      expect(taipei.east, greaterThan(121.5654));
-      expect(taipei.contains(24.0, 121.5654), isFalse);
-
-      final wrapped = GeoBounds.fromViewport(
-        centerLatitude: 0.0,
-        centerLongitude: 179.95,
-        zoom: 10,
-        viewportWidth: 400,
-        viewportHeight: 400,
-      );
-
-      expect(wrapped.wrapsAntimeridian, isTrue);
-      expect(wrapped.contains(0.0, 179.95), isTrue);
-      expect(wrapped.contains(0.0, -179.95), isTrue);
-      expect(wrapped.contains(0.0, 0.0), isFalse);
-    });
-
-    test('fromViewport clamps to full longitude range when wider than world', () {
-      final fullWorld = GeoBounds.fromViewport(
-        centerLatitude: 0.0,
-        centerLongitude: 121.5,
-        zoom: 1,
-        viewportWidth: 2000,
-        viewportHeight: 500,
-      );
-
-      expect(fullWorld.west, -180.0);
-      expect(fullWorld.east, 180.0);
-      expect(fullWorld.contains(0.0, -179.9), isTrue);
-      expect(fullWorld.contains(0.0, 0.0), isTrue);
-      expect(fullWorld.contains(0.0, 179.9), isTrue);
-    });
   });
 
-  group('ViewportMarkerSelector.selectSheltersInViewport', () {
-    test('filters by bounds and orders by distance to reference point', () {
-      const bounds = GeoBounds(
-        south: 25.0,
-        north: 25.1,
-        west: 121.5,
-        east: 121.6,
+  group('ViewportMarkerSelector.selectWithinRadius', () {
+    test('filters by 10 km radius and orders nearest first', () {
+      const refLat = 25.033;
+      const refLon = 121.5654;
+      final near = _offsetPoint(
+        refLat,
+        refLon,
+        distanceMeters: 800,
+        bearingDegrees: 30,
       );
-      const shelters = [
-        ShelterLocation(name: '界外', latitude: 25.2, longitude: 121.55),
-        ShelterLocation(name: '較遠', latitude: 25.09, longitude: 121.59),
-        ShelterLocation(name: '最近參考點', latitude: 25.01, longitude: 121.51),
-        ShelterLocation(name: '次近', latitude: 25.04, longitude: 121.54),
+      final mid = _offsetPoint(
+        refLat,
+        refLon,
+        distanceMeters: 4500,
+        bearingDegrees: 140,
+      );
+      final edgeInside = _offsetPoint(
+        refLat,
+        refLon,
+        distanceMeters: 9900,
+        bearingDegrees: 260,
+      );
+      final outside = _offsetPoint(
+        refLat,
+        refLon,
+        distanceMeters: 10100,
+        bearingDegrees: 45,
+      );
+
+      final shelters = [
+        ShelterLocation(name: '界外', latitude: outside.$1, longitude: outside.$2),
+        ShelterLocation(
+          name: '邊緣內',
+          latitude: edgeInside.$1,
+          longitude: edgeInside.$2,
+        ),
+        ShelterLocation(name: '最近', latitude: near.$1, longitude: near.$2),
+        ShelterLocation(name: '中距離', latitude: mid.$1, longitude: mid.$2),
       ];
 
-      // Reference point is near the south-west corner (e.g. GPS away from center).
-      final result = ViewportMarkerSelector.selectSheltersInViewport(
+      final result = ViewportMarkerSelector.selectSheltersWithinRadius(
         shelters,
-        bounds: bounds,
-        referenceLatitude: 25.0,
-        referenceLongitude: 121.5,
-        maxCount: 10,
+        referenceLatitude: refLat,
+        referenceLongitude: refLon,
       );
 
-      expect(result.totalInBounds, 3);
+      expect(result.totalWithinRadius, 3);
       expect(result.isTruncated, isFalse);
       expect(result.items.map((item) => item.location.name), [
-        '最近參考點',
-        '次近',
-        '較遠',
+        '最近',
+        '中距離',
+        '邊緣內',
       ]);
       expect(
         result.items.first.distanceMeters,
-        closeTo(distanceMetersBetween(25.0, 121.5, 25.01, 121.51), 0.01),
+        closeTo(distanceMetersBetween(refLat, refLon, near.$1, near.$2), 0.01),
       );
     });
 
-    test('caps results and marks truncated while keeping nearest to reference', () {
-      const bounds = GeoBounds(
-        south: 25.0,
-        north: 25.1,
-        west: 121.5,
-        east: 121.6,
-      );
+    test('caps results at 150 while preserving totalWithinRadius and nearest order', () {
+      const refLat = 25.033;
+      const refLon = 121.5654;
       final shelters = [
         for (var i = 0; i < 200; i++)
           ShelterLocation(
             name: 'S$i',
-            latitude: 25.0 + (i / 200) * 0.09,
-            longitude: 121.55,
+            // Spread from 0 m to ~8.9 km north (all within 10 km).
+            latitude: refLat + (i / 200) * 0.08,
+            longitude: refLon,
           ),
+        // Add an item > 10 km away to ensure it is excluded from totalWithinRadius.
+        const ShelterLocation(
+          name: 'FAR',
+          latitude: 25.2,
+          longitude: refLon,
+        ),
       ];
 
-      final result = ViewportMarkerSelector.selectSheltersInViewport(
+      final result = ViewportMarkerSelector.selectSheltersWithinRadius(
         shelters,
-        bounds: bounds,
-        referenceLatitude: 25.0,
-        referenceLongitude: 121.55,
+        referenceLatitude: refLat,
+        referenceLongitude: refLon,
       );
 
-      expect(result.totalInBounds, 200);
+      expect(result.totalWithinRadius, 200);
       expect(result.items, hasLength(ViewportMarkerSelector.maxShelters));
       expect(result.isTruncated, isTrue);
       expect(result.items.first.location.name, 'S0');
@@ -166,70 +198,161 @@ void main() {
       }
     });
 
-    test('handles antimeridian wrap for both filtering and distance priority', () {
-      const bounds = GeoBounds(
-        south: -1.0,
-        north: 1.0,
-        west: 179.5,
-        east: -179.5,
+    test('handles empty input, maxCount 0, and negative radius cleanly', () {
+      final empty = ViewportMarkerSelector.selectSheltersWithinRadius(
+        const [],
+        referenceLatitude: 25.033,
+        referenceLongitude: 121.5654,
       );
-      const shelters = [
-        ShelterLocation(name: '遠方', latitude: 0.0, longitude: 0.0),
-        ShelterLocation(name: '東側近', latitude: 0.0, longitude: -179.9),
-        ShelterLocation(name: '西側較遠', latitude: 0.0, longitude: 179.6),
-        ShelterLocation(name: '西側最近', latitude: 0.0, longitude: 179.95),
+      expect(empty.items, isEmpty);
+      expect(empty.totalWithinRadius, 0);
+      expect(empty.isTruncated, isFalse);
+
+      const single = [
+        ShelterLocation(name: 'A', latitude: 25.033, longitude: 121.5654),
       ];
-
-      final result = ViewportMarkerSelector.selectSheltersInViewport(
-        shelters,
-        bounds: bounds,
-        referenceLatitude: 0.0,
-        referenceLongitude: 179.99,
-        maxCount: 2,
+      final zeroCap = ViewportMarkerSelector.selectSheltersWithinRadius(
+        single,
+        referenceLatitude: 25.033,
+        referenceLongitude: 121.5654,
+        maxCount: 0,
       );
+      expect(zeroCap.items, isEmpty);
+      expect(zeroCap.totalWithinRadius, 1);
+      expect(zeroCap.isTruncated, isTrue);
 
-      expect(result.totalInBounds, 3);
-      expect(result.isTruncated, isTrue);
-      expect(result.items.map((item) => item.location.name), ['西側最近', '東側近']);
+      final negativeRadius = ViewportMarkerSelector.selectSheltersWithinRadius(
+        single,
+        referenceLatitude: 25.033,
+        referenceLongitude: 121.5654,
+        radiusMeters: -1,
+      );
+      expect(negativeRadius.items, isEmpty);
+      expect(negativeRadius.totalWithinRadius, 0);
     });
 
-    test('respects where predicate before applying cap', () {
-      const bounds = GeoBounds(
-        south: 25.0,
-        north: 25.1,
-        west: 121.5,
-        east: 121.6,
+    test('bounding-box prefilter does not drop items near 10 km edge at Taiwan latitudes', () {
+      for (final (refLat, refLon) in const [
+        (25.033, 121.5654), // Taipei
+        (22.6273, 120.3014), // Kaohsiung
+        (24.432, 118.317), // Kinmen
+      ]) {
+        final candidates = <ShelterLocation>[];
+        for (var bearing = 0; bearing < 360; bearing += 15) {
+          final inside = _offsetPoint(
+            refLat,
+            refLon,
+            distanceMeters: 9995,
+            bearingDegrees: bearing.toDouble(),
+          );
+          final outside = _offsetPoint(
+            refLat,
+            refLon,
+            distanceMeters: 10005,
+            bearingDegrees: bearing.toDouble(),
+          );
+          candidates.add(
+            ShelterLocation(
+              name: 'in-$bearing',
+              latitude: inside.$1,
+              longitude: inside.$2,
+            ),
+          );
+          candidates.add(
+            ShelterLocation(
+              name: 'out-$bearing',
+              latitude: outside.$1,
+              longitude: outside.$2,
+            ),
+          );
+        }
+
+        final result = ViewportMarkerSelector.selectSheltersWithinRadius(
+          candidates,
+          referenceLatitude: refLat,
+          referenceLongitude: refLon,
+        );
+
+        expect(result.totalWithinRadius, 24);
+        expect(
+          result.items.every((item) => item.location.name.startsWith('in-')),
+          isTrue,
+        );
+      }
+    });
+
+    test('handles antimeridian wrap without dropping items across +/-180', () {
+      const refLat = 0.0;
+      const refLon = 179.98;
+      const shelters = [
+        ShelterLocation(name: '遠方', latitude: 0.0, longitude: 0.0),
+        ShelterLocation(name: '跨日界線東側', latitude: 0.0, longitude: -179.98),
+        ShelterLocation(name: '西側最近', latitude: 0.0, longitude: 179.99),
+      ];
+
+      final result = ViewportMarkerSelector.selectSheltersWithinRadius(
+        shelters,
+        referenceLatitude: refLat,
+        referenceLongitude: refLon,
       );
+
+      expect(result.totalWithinRadius, 2);
+      expect(result.items.map((item) => item.location.name), [
+        '西側最近',
+        '跨日界線東側',
+      ]);
+    });
+
+    test('enforces per-type independence so dense bus stops do not crowd out fire stations', () {
+      const refLat = 25.033;
+      const refLon = 121.5654;
       final facilities = [
-        for (var i = 0; i < 20; i++)
+        for (var i = 0; i < 160; i++)
           PublicFacilityLocation(
             id: 'bus-$i',
             type: PublicFacilityType.busStop,
             name: '公車站 $i',
-            latitude: 25.001 + i * 0.0001,
-            longitude: 121.55,
+            latitude: refLat + i * 0.00002,
+            longitude: refLon,
           ),
-        const PublicFacilityLocation(
-          id: 'fire-1',
-          type: PublicFacilityType.fireStation,
-          name: '信義分隊',
-          latitude: 25.05,
-          longitude: 121.55,
-        ),
+        for (var i = 0; i < 160; i++)
+          PublicFacilityLocation(
+            id: 'fire-$i',
+            type: PublicFacilityType.fireStation,
+            name: '消防局 $i',
+            latitude: refLat + 0.01 + i * 0.00002,
+            longitude: refLon,
+          ),
       ];
 
-      final result = ViewportMarkerSelector.selectFacilitiesInViewport(
+      final busResult = ViewportMarkerSelector.selectFacilitiesWithinRadius(
         facilities,
-        bounds: bounds,
-        referenceLatitude: 25.0,
-        referenceLongitude: 121.55,
-        maxCount: 5,
+        referenceLatitude: refLat,
+        referenceLongitude: refLon,
+        where: (facility) => facility.type == PublicFacilityType.busStop,
+      );
+      final fireResult = ViewportMarkerSelector.selectFacilitiesWithinRadius(
+        facilities,
+        referenceLatitude: refLat,
+        referenceLongitude: refLon,
         where: (facility) => facility.type == PublicFacilityType.fireStation,
       );
 
-      expect(result.totalInBounds, 1);
-      expect(result.isTruncated, isFalse);
-      expect(result.items.map((f) => f.location.id), ['fire-1']);
+      expect(busResult.totalWithinRadius, 160);
+      expect(
+        busResult.items,
+        hasLength(ViewportMarkerSelector.maxFacilitiesPerType),
+      );
+      expect(busResult.items.first.location.id, 'bus-0');
+      expect(busResult.items.last.location.id, 'bus-149');
+
+      expect(fireResult.totalWithinRadius, 160);
+      expect(
+        fireResult.items,
+        hasLength(ViewportMarkerSelector.maxFacilitiesPerType),
+      );
+      expect(fireResult.items.first.location.id, 'fire-0');
+      expect(fireResult.items.last.location.id, 'fire-149');
     });
   });
 
@@ -331,7 +454,7 @@ void main() {
       expect(target.zoom, greaterThanOrEqualTo(10));
       expect(target.zoom, lessThanOrEqualTo(15));
 
-      final bounds = GeoBounds.fromViewport(
+      final bounds = _viewportBounds(
         centerLatitude: target.latitude,
         centerLongitude: target.longitude,
         zoom: target.zoom,
@@ -411,7 +534,7 @@ void main() {
       );
 
       expect(target.zoom, greaterThan(10));
-      final bounds = GeoBounds.fromViewport(
+      final bounds = _viewportBounds(
         centerLatitude: target.latitude,
         centerLongitude: target.longitude,
         zoom: target.zoom,
@@ -465,7 +588,7 @@ void main() {
         expect(target.zoom, greaterThanOrEqualTo(10));
         expect(target.zoom, lessThanOrEqualTo(16));
 
-        final bounds = GeoBounds.fromViewport(
+        final bounds = _viewportBounds(
           centerLatitude: target.latitude,
           centerLongitude: target.longitude,
           zoom: target.zoom,
@@ -526,7 +649,7 @@ void main() {
         );
 
         expect(target.zoom, greaterThanOrEqualTo(10));
-        final bounds = GeoBounds.fromViewport(
+        final bounds = _viewportBounds(
           centerLatitude: target.latitude,
           centerLongitude: target.longitude,
           zoom: target.zoom,
@@ -601,7 +724,7 @@ void main() {
       expect(target.zoom, greaterThan(10));
       expect(target.zoom, lessThan(16));
 
-      final viewport = GeoBounds.fromViewport(
+      final viewport = _viewportBounds(
         centerLatitude: target.latitude,
         centerLongitude: target.longitude,
         zoom: target.zoom,
@@ -704,7 +827,7 @@ void main() {
       );
 
       expect(target.zoom, greaterThan(10));
-      final viewport = GeoBounds.fromViewport(
+      final viewport = _viewportBounds(
         centerLatitude: target.latitude,
         centerLongitude: target.longitude,
         zoom: target.zoom,

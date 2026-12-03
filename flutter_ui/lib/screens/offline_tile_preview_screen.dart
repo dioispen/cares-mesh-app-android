@@ -30,7 +30,8 @@ class OfflineTilePreviewScreen extends StatefulWidget {
   });
 
   static const int maxVisibleShelters = ViewportMarkerSelector.maxShelters;
-  static const int maxVisibleFacilities = ViewportMarkerSelector.maxFacilities;
+  static const int maxVisibleFacilitiesPerType =
+      ViewportMarkerSelector.maxFacilitiesPerType;
 
   final Future<Position> Function()? getCurrentPosition;
   final Stream<Position> Function()? positionStream;
@@ -53,6 +54,13 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   static const _initialLongitude = 121.5654;
   static const _longPressDuration = Duration(milliseconds: 500);
   static const _longPressMoveSlop = 10.0;
+  static const _gpsRecomputeThresholdMeters = 100.0;
+  static const List<PublicFacilityType> _supportedFacilityTypes = [
+    PublicFacilityType.fireStation,
+    PublicFacilityType.policeStation,
+    PublicFacilityType.station,
+    PublicFacilityType.busStop,
+  ];
 
   final Map<int, Offset> _activePointers = {};
   final ValueNotifier<Offset> _dragOffset = ValueNotifier(Offset.zero);
@@ -81,7 +89,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   bool _longPressTriggered = false;
   PublicFacilityType? _facilityTypeFilter;
   List<ShelterLocation> _allShelters = const [];
-  List<PublicFacilityLocation> _allFacilities = const [];
+  Map<PublicFacilityType, List<PublicFacilityLocation>> _facilitiesByType =
+      const {};
   bool _sheltersLoaded = false;
   bool _pendingFallbackFit = true;
   bool _pendingAdminAreaFit = false;
@@ -89,10 +98,10 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   String? _facilityLoadError;
   List<NearbyShelter> _visibleShelters = const [];
   List<NearbyPublicFacility> _visibleFacilities = const [];
-  int _sheltersTotalInBounds = 0;
+  int _sheltersWithinRadiusCount = 0;
   bool _sheltersTruncated = false;
   double? _fallbackNearestDistanceMeters;
-  _ShelterFallbackCache? _fallbackCache;
+  (double, double)? _lastComputedGpsReference;
   NearbyShelter? _selectedShelter;
   NearbyPublicFacility? _selectedFacility;
 
@@ -141,7 +150,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     if (oldNotifier != nextNotifier) {
       oldNotifier.removeListener(_onExternalQueryCenterChanged);
       nextNotifier.addListener(_onExternalQueryCenterChanged);
-      _recomputeVisibleMarkers();
+      _lastComputedGpsReference = null;
+      _recomputeAllMarkers();
     }
   }
 
@@ -170,6 +180,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     if (_updatingQueryCenter || !mounted) return;
     setState(() {
       final isPinned = _queryCenter.isPinned;
+      _lastComputedGpsReference = null;
       if (_queryCenter case PinnedQueryCenter(
         :final latitude,
         :final longitude,
@@ -181,7 +192,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       } else {
         _pendingAdminAreaFit = false;
       }
-      _recomputeVisibleMarkers(allowFallbackAutoFit: isPinned);
+      _recomputeAllMarkers(allowFallbackAutoFit: isPinned);
     });
   }
 
@@ -199,7 +210,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
         _allShelters = shelters;
         _sheltersLoaded = true;
         _shelterLoadError = null;
-        _recomputeVisibleMarkers(allowFallbackAutoFit: _pendingFallbackFit);
+        _recomputeShelters(allowFallbackAutoFit: _pendingFallbackFit);
       });
     } catch (error) {
       if (!mounted) return;
@@ -209,6 +220,16 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     }
   }
 
+  Map<PublicFacilityType, List<PublicFacilityLocation>> _groupFacilitiesByType(
+    List<PublicFacilityLocation> facilities,
+  ) {
+    final grouped = <PublicFacilityType, List<PublicFacilityLocation>>{};
+    for (final facility in facilities) {
+      (grouped[facility.type] ??= <PublicFacilityLocation>[]).add(facility);
+    }
+    return grouped;
+  }
+
   Future<void> _loadFacilitiesData() async {
     try {
       final facilities =
@@ -216,9 +237,9 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
               OfflinePublicFacilityService.instance.loadAll());
       if (!mounted) return;
       setState(() {
-        _allFacilities = facilities;
+        _facilitiesByType = _groupFacilitiesByType(facilities);
         _facilityLoadError = null;
-        _recomputeVisibleMarkers();
+        _recomputeFacilities();
       });
     } catch (error) {
       if (!mounted) return;
@@ -284,6 +305,11 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           setState(() {
             _locationLoading = false;
             _locationError = _formatLocationStreamError(error);
+            if (!_queryCenter.isPinned) {
+              _selectedShelter = null;
+              _selectedFacility = null;
+              _clearAllMarkers();
+            }
           });
         },
         onDone: () {
@@ -298,12 +324,22 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       setState(() {
         _locationLoading = false;
         _locationError = error.message;
+        if (!_queryCenter.isPinned) {
+          _selectedShelter = null;
+          _selectedFacility = null;
+          _clearAllMarkers();
+        }
       });
     } catch (error) {
       if (!mounted || requestId != _locationRequestId) return;
       setState(() {
         _locationLoading = false;
         _locationError = '無法取得目前定位：$error';
+        if (!_queryCenter.isPinned) {
+          _selectedShelter = null;
+          _selectedFacility = null;
+          _clearAllMarkers();
+        }
       });
     }
   }
@@ -316,6 +352,11 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       setState(() {
         _locationLoading = false;
         _locationError = '定位更新失敗：$error';
+        if (!_queryCenter.isPinned) {
+          _selectedShelter = null;
+          _selectedFacility = null;
+          _clearAllMarkers();
+        }
       });
     }
   }
@@ -347,56 +388,50 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           _centerLongitude = position.longitude;
           _zoom = _defaultZoom;
         }
-        _recomputeVisibleMarkers(allowFallbackAutoFit: recenter);
+        final lastRef = _lastComputedGpsReference;
+        final shouldRecompute =
+            lastRef == null ||
+            distanceMetersBetween(
+                  lastRef.$1,
+                  lastRef.$2,
+                  position.latitude,
+                  position.longitude,
+                ) >=
+                _gpsRecomputeThresholdMeters;
+        if (shouldRecompute) {
+          _recomputeAllMarkers(allowFallbackAutoFit: recenter);
+        }
       }
     });
   }
 
-  (double, double) get _referencePoint => switch (_queryCenter) {
+  (double, double)? get _referencePoint => switch (_queryCenter) {
     PinnedQueryCenter(:final latitude, :final longitude) => (
       latitude,
       longitude,
     ),
     FollowGpsQueryCenter() =>
-      _hasValidPosition
-          ? (_position!.latitude, _position!.longitude)
-          : (_centerLatitude, _centerLongitude),
+      _hasValidPosition ? (_position!.latitude, _position!.longitude) : null,
   };
 
-  List<NearbyShelter>? _resolveFallbackNearestShelters(
-    double refLat,
-    double refLon,
-  ) {
-    final cached = _fallbackCache;
-    if (cached != null && cached.matches(_allShelters, refLat, refLon)) {
-      return cached.nearestShelters;
+  void _clearShelterState({bool clearPendingFallbackFit = true}) {
+    _visibleShelters = const [];
+    _sheltersWithinRadiusCount = 0;
+    _sheltersTruncated = false;
+    _fallbackNearestDistanceMeters = null;
+    if (clearPendingFallbackFit) {
+      _pendingFallbackFit = false;
     }
-
-    List<NearbyShelter>? nearest;
-    if (!ViewportMarkerSelector.hasShelterWithinRadius(
-      _allShelters,
-      latitude: refLat,
-      longitude: refLon,
-    )) {
-      nearest = ViewportMarkerSelector.selectNearestShelters(
-        _allShelters,
-        latitude: refLat,
-        longitude: refLon,
-      );
-    }
-
-    _fallbackCache = _ShelterFallbackCache(
-      shelters: _allShelters,
-      referenceLatitude: refLat,
-      referenceLongitude: refLon,
-      nearestShelters: nearest,
-    );
-    return nearest;
   }
 
-  void _recomputeVisibleMarkers({bool allowFallbackAutoFit = false}) {
+  void _clearAllMarkers({bool clearPendingFallbackFit = true}) {
+    _clearShelterState(clearPendingFallbackFit: clearPendingFallbackFit);
+    _visibleFacilities = const [];
+    _lastComputedGpsReference = null;
+  }
+
+  void _applyPendingCameraFits() {
     if (_mapViewportSize.width <= 0 || _mapViewportSize.height <= 0) {
-      if (allowFallbackAutoFit) _pendingFallbackFit = true;
       return;
     }
 
@@ -422,77 +457,118 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       }
     }
 
-    final (refLat, refLon) = _referencePoint;
+    if (_pendingFallbackFit &&
+        _sheltersLoaded &&
+        _referencePoint != null &&
+        _fallbackNearestDistanceMeters != null &&
+        _visibleShelters.isNotEmpty) {
+      _pendingFallbackFit = false;
+      final extraPoints = switch (_queryCenter) {
+        PinnedQueryCenter(:final latitude, :final longitude) => [
+          (latitude, longitude),
+        ],
+        FollowGpsQueryCenter() => const <(double, double)>[],
+      };
+      final target = ViewportMarkerSelector.fitCameraToShelters(
+        _visibleShelters,
+        viewportWidth: _mapViewportSize.width,
+        viewportHeight: _mapViewportSize.height,
+        minZoom: _minZoom,
+        maxZoom: _queryCenter.isPinned ? _zoom : _defaultZoom,
+        extraPoints: extraPoints,
+      );
+      _centerLatitude = target.latitude;
+      _centerLongitude = target.longitude;
+      _zoom = target.zoom;
+    }
+  }
 
+  void _recomputeAllMarkers({bool allowFallbackAutoFit = false}) {
+    _applyPendingCameraFits();
+    _recomputeShelters(allowFallbackAutoFit: allowFallbackAutoFit);
+    _recomputeFacilities();
+  }
+
+  void _recomputeShelters({bool allowFallbackAutoFit = false}) {
+    final ref = _referencePoint;
+    if (ref == null) {
+      _clearShelterState(clearPendingFallbackFit: false);
+      if (allowFallbackAutoFit) _pendingFallbackFit = true;
+      return;
+    }
+    final (refLat, refLon) = ref;
+    if (_queryCenter is FollowGpsQueryCenter) {
+      _lastComputedGpsReference = ref;
+    }
     if (!_sheltersLoaded) {
       if (allowFallbackAutoFit) _pendingFallbackFit = true;
-    } else if (_allShelters.isEmpty) {
-      _pendingFallbackFit = false;
-      _fallbackNearestDistanceMeters = null;
-      _fallbackCache = null;
-    } else {
-      final nearest = _resolveFallbackNearestShelters(refLat, refLon);
-      if (nearest == null) {
-        _pendingFallbackFit = false;
-        _fallbackNearestDistanceMeters = null;
-      } else {
-        _fallbackNearestDistanceMeters = nearest.first.distanceMeters;
-        if (allowFallbackAutoFit) {
-          _pendingFallbackFit = false;
-          final extraPoints = switch (_queryCenter) {
-            PinnedQueryCenter(:final latitude, :final longitude) => [
-              (latitude, longitude),
-            ],
-            FollowGpsQueryCenter() => const <(double, double)>[],
-          };
-          final target = ViewportMarkerSelector.fitCameraToShelters(
-            nearest,
-            viewportWidth: _mapViewportSize.width,
-            viewportHeight: _mapViewportSize.height,
-            minZoom: _minZoom,
-            maxZoom: _queryCenter.isPinned ? _zoom : _defaultZoom,
-            extraPoints: extraPoints,
-          );
-          _centerLatitude = target.latitude;
-          _centerLongitude = target.longitude;
-          _zoom = target.zoom;
-        }
-      }
+      return;
+    }
+    if (_allShelters.isEmpty) {
+      _clearShelterState(clearPendingFallbackFit: true);
+      return;
     }
 
-    final bounds = GeoBounds.fromViewport(
-      centerLatitude: _centerLatitude,
-      centerLongitude: _centerLongitude,
-      zoom: _zoom,
-      viewportWidth: _mapViewportSize.width,
-      viewportHeight: _mapViewportSize.height,
-    );
-
-    final (effectiveRefLat, effectiveRefLon) = _referencePoint;
-
-    final shelterResult = ViewportMarkerSelector.selectSheltersInViewport(
+    final result = ViewportMarkerSelector.selectSheltersWithinRadius(
       _allShelters,
-      bounds: bounds,
-      referenceLatitude: effectiveRefLat,
-      referenceLongitude: effectiveRefLon,
+      referenceLatitude: refLat,
+      referenceLongitude: refLon,
+      radiusMeters: ViewportMarkerSelector.fallbackRadiusMeters,
       maxCount: OfflineTilePreviewScreen.maxVisibleShelters,
     );
-    _visibleShelters = shelterResult.items;
-    _sheltersTotalInBounds = shelterResult.totalInBounds;
-    _sheltersTruncated = shelterResult.isTruncated;
+    _sheltersWithinRadiusCount = result.totalWithinRadius;
+    _sheltersTruncated = result.isTruncated;
+    if (result.totalWithinRadius > 0) {
+      _visibleShelters = result.items;
+      _fallbackNearestDistanceMeters = null;
+      _pendingFallbackFit = false;
+      return;
+    }
 
-    final typeFilter = _facilityTypeFilter;
-    final facilityResult = ViewportMarkerSelector.selectFacilitiesInViewport(
-      _allFacilities,
-      bounds: bounds,
-      referenceLatitude: effectiveRefLat,
-      referenceLongitude: effectiveRefLon,
-      maxCount: OfflineTilePreviewScreen.maxVisibleFacilities,
-      where: typeFilter == null
-          ? null
-          : (facility) => facility.type == typeFilter,
+    final nearest = ViewportMarkerSelector.selectNearestShelters(
+      _allShelters,
+      latitude: refLat,
+      longitude: refLon,
     );
-    _visibleFacilities = facilityResult.items;
+    _visibleShelters = nearest;
+    _fallbackNearestDistanceMeters = nearest.isEmpty
+        ? null
+        : nearest.first.distanceMeters;
+    if (allowFallbackAutoFit && nearest.isNotEmpty) {
+      _pendingFallbackFit = true;
+      _applyPendingCameraFits();
+    } else if (!allowFallbackAutoFit) {
+      _pendingFallbackFit = false;
+    }
+  }
+
+  void _recomputeFacilities() {
+    final ref = _referencePoint;
+    if (ref == null) {
+      _visibleFacilities = const [];
+      return;
+    }
+    final (refLat, refLon) = ref;
+    if (_queryCenter is FollowGpsQueryCenter) {
+      _lastComputedGpsReference = ref;
+    }
+    final types = _facilityTypeFilter == null
+        ? _supportedFacilityTypes
+        : [_facilityTypeFilter!];
+    final selected = <NearbyPublicFacility>[];
+    for (final type in types) {
+      final candidates = _facilitiesByType[type];
+      if (candidates == null || candidates.isEmpty) continue;
+      final result = ViewportMarkerSelector.selectFacilitiesWithinRadius(
+        candidates,
+        referenceLatitude: refLat,
+        referenceLongitude: refLon,
+        radiusMeters: ViewportMarkerSelector.fallbackRadiusMeters,
+        maxCount: OfflineTilePreviewScreen.maxVisibleFacilitiesPerType,
+      );
+      selected.addAll(result.items);
+    }
+    _visibleFacilities = selected;
   }
 
   int get _sourceZoom => sourceZoomFor(_zoom);
@@ -503,19 +579,6 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     return Offset(
       (longitude + 180) / 360 * worldPixels,
       mercatorY(latitude) * worldPixels,
-    );
-  }
-
-  Offset _projectLocation(double latitude, double longitude) {
-    final point = _worldPosition(latitude, longitude);
-    final center = _worldPosition(_centerLatitude, _centerLongitude);
-    var deltaX = point.dx - center.dx;
-    final worldWidth = (1 << _sourceZoom) * 256.0 * _sourceScale;
-    if (deltaX > worldWidth / 2) deltaX -= worldWidth;
-    if (deltaX < -worldWidth / 2) deltaX += worldWidth;
-    return Offset(
-      _mapViewportSize.width / 2 + deltaX,
-      _mapViewportSize.height / 2 + point.dy - center.dy,
     );
   }
 
@@ -640,11 +703,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     _dragOffset.value = Offset.zero;
     _setQueryCenterValue(pinned);
     setState(() {
+      _lastComputedGpsReference = null;
       _pendingFallbackFit = false;
       _pendingAdminAreaFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
-      _recomputeVisibleMarkers(allowFallbackAutoFit: true);
+      _recomputeAllMarkers(allowFallbackAutoFit: true);
     });
     unawaited(HapticFeedback.mediumImpact());
 
@@ -665,10 +729,11 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     if (!mounted) return;
     _setQueryCenterValue(previous);
     setState(() {
+      _lastComputedGpsReference = null;
       _pendingAdminAreaFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
-      _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+      _recomputeAllMarkers(allowFallbackAutoFit: false);
     });
   }
 
@@ -754,9 +819,6 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   void _commitPinchZoom() {
     _pinchZoomChanged = false;
-    setState(() {
-      _recomputeVisibleMarkers();
-    });
   }
 
   void _commitDrag() {
@@ -774,7 +836,6 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _centerLongitude = normalizeLongitude(_centerLongitude + longitudeDelta);
       _centerLatitude = latitude;
       _dragOffset.value = Offset.zero;
-      _recomputeVisibleMarkers();
     });
   }
 
@@ -783,7 +844,6 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       _pendingFallbackFit = false;
       _pendingAdminAreaFit = false;
       _zoom = (_zoom.round() + delta).clamp(_minZoom, _maxZoom).toDouble();
-      _recomputeVisibleMarkers();
     });
   }
 
@@ -791,10 +851,11 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     final position = _position;
     if (position == null || _locationError != null) return;
     setState(() {
+      _pendingFallbackFit = false;
+      _pendingAdminAreaFit = false;
       _centerLatitude = position.latitude;
       _centerLongitude = position.longitude;
       _zoom = _defaultZoom;
-      _recomputeVisibleMarkers(allowFallbackAutoFit: !_queryCenter.isPinned);
     });
   }
 
@@ -815,6 +876,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   void _applyPinnedFromSheet(PinnedQueryCenter center) {
     _setQueryCenterValue(center);
     setState(() {
+      _lastComputedGpsReference = null;
       _pickMode = false;
       _pendingFallbackFit = false;
       _selectedShelter = null;
@@ -827,13 +889,14 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
         _pendingAdminAreaFit = false;
         _zoom = _coordinatePinZoom;
       }
-      _recomputeVisibleMarkers(allowFallbackAutoFit: true);
+      _recomputeAllMarkers(allowFallbackAutoFit: true);
     });
   }
 
   void _clearQueryCenter() {
     _setQueryCenterValue(const QueryCenter.followGps());
     setState(() {
+      _lastComputedGpsReference = null;
       _pendingAdminAreaFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
@@ -841,9 +904,9 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
         _centerLatitude = _position!.latitude;
         _centerLongitude = _position!.longitude;
         _zoom = _defaultZoom;
-        _recomputeVisibleMarkers(allowFallbackAutoFit: true);
+        _recomputeAllMarkers(allowFallbackAutoFit: true);
       } else {
-        _recomputeVisibleMarkers(allowFallbackAutoFit: false);
+        _clearAllMarkers();
       }
     });
   }
@@ -871,12 +934,13 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     );
     _setQueryCenterValue(pinned);
     setState(() {
+      _lastComputedGpsReference = null;
       _pickMode = false;
       _pendingFallbackFit = false;
       _pendingAdminAreaFit = false;
       _selectedShelter = null;
       _selectedFacility = null;
-      _recomputeVisibleMarkers(allowFallbackAutoFit: true);
+      _recomputeAllMarkers(allowFallbackAutoFit: true);
     });
   }
 
@@ -884,7 +948,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     setState(() {
       _facilityTypeFilter = type;
       _selectedFacility = null;
-      _recomputeVisibleMarkers();
+      _recomputeFacilities();
     });
   }
 
@@ -913,12 +977,17 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   };
 
   List<Widget> _buildDistanceLines({
-    required double primaryDistanceMeters,
     required double targetLatitude,
     required double targetLongitude,
   }) {
     if (_queryCenter case final PinnedQueryCenter pinned) {
-      final distanceText = formatDistanceMeters(primaryDistanceMeters);
+      final pinnedDistanceMeters = distanceMetersBetween(
+        pinned.latitude,
+        pinned.longitude,
+        targetLatitude,
+        targetLongitude,
+      );
+      final distanceText = formatDistanceMeters(pinnedDistanceMeters);
       final areaName = pinned.effectiveRepresentativeAreaName;
       final primaryLine =
           pinned.isAdminAreaRepresentative && areaName != null
@@ -936,13 +1005,23 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       }
       return lines;
     }
-    final referenceLabel = _hasValidPosition ? '目前位置' : '地圖中心';
-    return [
-      Text('距離$referenceLabel ${formatDistanceMeters(primaryDistanceMeters)}'),
-    ];
+    if (_hasValidPosition) {
+      final gpsDistanceMeters = distanceMetersBetween(
+        _position!.latitude,
+        _position!.longitude,
+        targetLatitude,
+        targetLongitude,
+      );
+      return [Text('距離目前位置 ${formatDistanceMeters(gpsDistanceMeters)}')];
+    }
+    return const [];
   }
 
   Future<void> _showShelterDetails(NearbyShelter shelter) async {
+    final distanceLines = _buildDistanceLines(
+      targetLatitude: shelter.location.latitude,
+      targetLongitude: shelter.location.longitude,
+    );
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -960,11 +1039,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 8),
-              ..._buildDistanceLines(
-                primaryDistanceMeters: shelter.distanceMeters,
-                targetLatitude: shelter.location.latitude,
-                targetLongitude: shelter.location.longitude,
-              ),
+              ...distanceLines,
               const SizedBox(height: 6),
               Text('緯度 ${shelter.location.latitude.toStringAsFixed(6)}'),
               Text('經度 ${shelter.location.longitude.toStringAsFixed(6)}'),
@@ -976,6 +1051,10 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   }
 
   Future<void> _showFacilityDetails(NearbyPublicFacility facility) async {
+    final distanceLines = _buildDistanceLines(
+      targetLatitude: facility.location.latitude,
+      targetLongitude: facility.location.longitude,
+    );
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -1008,11 +1087,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
                 Text(facility.location.address),
               ],
               const SizedBox(height: 8),
-              ..._buildDistanceLines(
-                primaryDistanceMeters: facility.distanceMeters,
-                targetLatitude: facility.location.latitude,
-                targetLongitude: facility.location.longitude,
-              ),
+              ...distanceLines,
             ],
           ),
         ),
@@ -1300,6 +1375,10 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   }
 
   Widget _buildControlPanel() {
+    final showShelterSummary = _referencePoint != null;
+    final shelterCountLabel = _queryCenter.isPinned
+        ? '查詢點 10 公里內避難所 $_sheltersWithinRadiusCount 處'
+        : '目前位置 10 公里內避難所 $_sheltersWithinRadiusCount 處';
     return Material(
       color: Colors.white.withValues(alpha: 0.96),
       elevation: 4,
@@ -1311,44 +1390,46 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _buildQueryCenterField(),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                const Icon(
-                  Icons.health_and_safety_rounded,
-                  size: 18,
-                  color: Color(0xFFB45F42),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
+            if (showShelterSummary) ...[
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  const Icon(
+                    Icons.health_and_safety_rounded,
+                    size: 18,
+                    color: Color(0xFFB45F42),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      shelterCountLabel,
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+              if (_sheltersTruncated)
+                const Padding(
+                  padding: EdgeInsets.only(top: 2),
                   child: Text(
-                    '畫面內避難所 $_sheltersTotalInBounds 處',
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                    '顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處',
+                    key: ValueKey('shelter-cap-hint'),
+                    style: TextStyle(color: Color(0xFF9A6700), fontSize: 12),
                   ),
                 ),
-              ],
-            ),
-            if (_sheltersTruncated)
-              const Padding(
-                padding: EdgeInsets.only(top: 2),
-                child: Text(
-                  '僅顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處，放大地圖以顯示更多避難所',
-                  key: ValueKey('shelter-zoom-in-hint'),
-                  style: TextStyle(color: Color(0xFF9A6700), fontSize: 12),
-                ),
-              ),
-            if (_fallbackNearestDistanceMeters != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Text(
-                  '最近的避難所在 ${(_fallbackNearestDistanceMeters! / 1000).toStringAsFixed(1)} 公里外',
-                  key: const ValueKey('shelter-fallback-distance-hint'),
-                  style: const TextStyle(
-                    color: Color(0xFF9A6700),
-                    fontSize: 12,
+              if (_fallbackNearestDistanceMeters != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    '最近的避難所在 ${(_fallbackNearestDistanceMeters! / 1000).toStringAsFixed(1)} 公里外',
+                    key: const ValueKey('shelter-fallback-distance-hint'),
+                    style: const TextStyle(
+                      color: Color(0xFF9A6700),
+                      fontSize: 12,
+                    ),
                   ),
                 ),
-              ),
+            ],
             const SizedBox(height: 6),
             SizedBox(
               height: 38,
@@ -1563,215 +1644,206 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   Widget _buildMap(Size size) {
     final shelters = _visibleShelters;
     final facilities = _visibleFacilities;
-    final mapLayer = RepaintBoundary(
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          for (final tile in _visibleTiles())
-            Positioned(
-              key: ValueKey('tile-${tile.zoom}-${tile.column}-${tile.row}'),
-              left: tile.left,
-              top: tile.top,
-              width: tile.size,
-              height: tile.size,
-              child: RepaintBoundary(
-                child: FutureBuilder<Uint8List?>(
-                  key: ValueKey(
-                    'tile-future-${tile.zoom}-${tile.column}-${tile.row}',
-                  ),
-                  future: _tileData(tile.zoom, tile.column, tile.row),
-                  builder: (context, snapshot) {
-                    final data = snapshot.data;
-                    if (snapshot.hasError) {
-                      return const ColoredBox(color: Color(0xFFFFE6E6));
-                    }
-                    if (data == null) {
-                      return const ColoredBox(color: Color(0xFFE7E9E7));
-                    }
-                    return Image.memory(
-                      data,
-                      fit: BoxFit.fill,
-                      filterQuality: FilterQuality.low,
-                      gaplessPlayback: true,
-                    );
-                  },
-                ),
+    final worldPixels = worldPixelsForZoom(_zoom);
+    final halfWorldPixels = worldPixels / 2;
+    final centerX = (_centerLongitude + 180) / 360 * worldPixels;
+    final centerY = mercatorY(_centerLatitude) * worldPixels;
+    final halfWidth = size.width / 2;
+    final halfHeight = size.height / 2;
+    final maxX = size.width + 30;
+    final maxY = size.height + 30;
+
+    Offset project(double latitude, double longitude) {
+      var deltaX = (longitude + 180) / 360 * worldPixels - centerX;
+      if (deltaX > halfWorldPixels) deltaX -= worldPixels;
+      if (deltaX < -halfWorldPixels) deltaX += worldPixels;
+      return Offset(
+        halfWidth + deltaX,
+        halfHeight + mercatorY(latitude) * worldPixels - centerY,
+      );
+    }
+
+    bool isOnScreen(Offset point) =>
+        point.dx >= -30 &&
+        point.dx <= maxX &&
+        point.dy >= -30 &&
+        point.dy <= maxY;
+
+    final stackChildren = <Widget>[
+      for (final tile in _visibleTiles())
+        Positioned(
+          key: ValueKey('tile-${tile.zoom}-${tile.column}-${tile.row}'),
+          left: tile.left,
+          top: tile.top,
+          width: tile.size,
+          height: tile.size,
+          child: RepaintBoundary(
+            child: FutureBuilder<Uint8List?>(
+              key: ValueKey(
+                'tile-future-${tile.zoom}-${tile.column}-${tile.row}',
+              ),
+              future: _tileData(tile.zoom, tile.column, tile.row),
+              builder: (context, snapshot) {
+                final data = snapshot.data;
+                if (snapshot.hasError) {
+                  return const ColoredBox(color: Color(0xFFFFE6E6));
+                }
+                if (data == null) {
+                  return const ColoredBox(color: Color(0xFFE7E9E7));
+                }
+                return Image.memory(
+                  data,
+                  fit: BoxFit.fill,
+                  filterQuality: FilterQuality.low,
+                  gaplessPlayback: true,
+                );
+              },
+            ),
+          ),
+        ),
+    ];
+
+    if (_hasValidPosition) {
+      final point = project(_position!.latitude, _position!.longitude);
+      if (isOnScreen(point)) {
+        stackChildren.add(
+          Positioned(
+            key: const ValueKey('current-location-arrow'),
+            left: point.dx - 18,
+            top: point.dy - 18,
+            width: 36,
+            height: 36,
+            child: Transform.rotate(
+              angle:
+                  ((_position!.heading.isFinite && _position!.heading >= 0
+                      ? _position!.heading
+                      : 0) *
+                  math.pi /
+                  180),
+              child: const Icon(
+                Icons.navigation_rounded,
+                size: 36,
+                color: Color(0xFF1976D2),
+                shadows: [Shadow(color: Colors.white, blurRadius: 5)],
               ),
             ),
-          if (_hasValidPosition)
-            Builder(
-              builder: (context) {
-                final point = _projectLocation(
-                  _position!.latitude,
-                  _position!.longitude,
-                );
-                if (point.dx < -30 ||
-                    point.dx > size.width + 30 ||
-                    point.dy < -30 ||
-                    point.dy > size.height + 30) {
-                  return const SizedBox.shrink();
-                }
-                return Positioned(
-                  key: const ValueKey('current-location-arrow'),
-                  left: point.dx - 18,
-                  top: point.dy - 18,
-                  width: 36,
-                  height: 36,
-                  child: Transform.rotate(
-                    angle:
-                        ((_position!.heading.isFinite && _position!.heading >= 0
-                            ? _position!.heading
-                            : 0) *
-                        math.pi /
-                        180),
-                    child: const Icon(
-                      Icons.navigation_rounded,
-                      size: 36,
-                      color: Color(0xFF1976D2),
-                      shadows: [Shadow(color: Colors.white, blurRadius: 5)],
-                    ),
-                  ),
-                );
-              },
+          ),
+        );
+      }
+    }
+
+    for (final shelter in shelters) {
+      final point = project(
+        shelter.location.latitude,
+        shelter.location.longitude,
+      );
+      if (!isOnScreen(point)) continue;
+      final selected = identical(_selectedShelter?.location, shelter.location);
+      stackChildren.add(
+        Positioned(
+          left: point.dx - 20,
+          top: point.dy - 40,
+          width: 40,
+          height: 44,
+          child: Listener(
+            onPointerDown: (event) => _markerPointerDownId = event.pointer,
+            child: GestureDetector(
+              onTap: _pickMode
+                  ? null
+                  : () {
+                      setState(() {
+                        _pendingFallbackFit = false;
+                        _pendingAdminAreaFit = false;
+                        _selectedShelter = shelter;
+                        _centerLatitude = shelter.location.latitude;
+                        _centerLongitude = shelter.location.longitude;
+                        _zoom = 17;
+                      });
+                      unawaited(_showShelterDetails(shelter));
+                    },
+              child: Icon(
+                Icons.location_on_rounded,
+                size: selected ? 44 : 38,
+                color: selected
+                    ? const Color(0xFFD84315)
+                    : const Color(0xFFB45F42),
+                shadows: const [Shadow(color: Colors.white, blurRadius: 4)],
+              ),
             ),
-          for (final shelter in shelters)
-            Builder(
-              builder: (context) {
-                final point = _projectLocation(
-                  shelter.location.latitude,
-                  shelter.location.longitude,
-                );
-                if (point.dx < -30 ||
-                    point.dx > size.width + 30 ||
-                    point.dy < -30 ||
-                    point.dy > size.height + 30) {
-                  return const SizedBox.shrink();
-                }
-                final selected = identical(
-                  _selectedShelter?.location,
-                  shelter.location,
-                );
-                return Positioned(
-                  left: point.dx - 20,
-                  top: point.dy - 40,
-                  width: 40,
-                  height: 44,
-                  child: Listener(
-                    onPointerDown: (event) =>
-                        _markerPointerDownId = event.pointer,
-                    child: GestureDetector(
-                      onTap: _pickMode
-                          ? null
-                          : () {
-                              setState(() {
-                                _pendingFallbackFit = false;
-                                _pendingAdminAreaFit = false;
-                                _selectedShelter = shelter;
-                                _centerLatitude = shelter.location.latitude;
-                                _centerLongitude = shelter.location.longitude;
-                                _zoom = 17;
-                                _recomputeVisibleMarkers();
-                              });
-                              unawaited(_showShelterDetails(shelter));
-                            },
-                      child: Icon(
-                        Icons.location_on_rounded,
-                        size: selected ? 44 : 38,
-                        color: selected
-                            ? const Color(0xFFD84315)
-                            : const Color(0xFFB45F42),
-                        shadows: const [
-                          Shadow(color: Colors.white, blurRadius: 4),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
+          ),
+        ),
+      );
+    }
+
+    for (final facility in facilities) {
+      final point = project(
+        facility.location.latitude,
+        facility.location.longitude,
+      );
+      if (!isOnScreen(point)) continue;
+      final selected = _selectedFacility?.location.id == facility.location.id;
+      stackChildren.add(
+        Positioned(
+          left: point.dx - 18,
+          top: point.dy - 20,
+          width: 36,
+          height: 40,
+          child: Listener(
+            onPointerDown: (event) => _markerPointerDownId = event.pointer,
+            child: GestureDetector(
+              onTap: _pickMode
+                  ? null
+                  : () {
+                      setState(() {
+                        _pendingFallbackFit = false;
+                        _pendingAdminAreaFit = false;
+                        _selectedFacility = facility;
+                        _centerLatitude = facility.location.latitude;
+                        _centerLongitude = facility.location.longitude;
+                        _zoom = 17;
+                      });
+                      unawaited(_showFacilityDetails(facility));
+                    },
+              child: Icon(
+                _facilityIcon(facility.location.type),
+                size: selected ? 36 : 32,
+                color: _facilityColor(facility.location.type),
+                shadows: const [Shadow(color: Colors.white, blurRadius: 4)],
+              ),
             ),
-          for (final facility in facilities)
-            Builder(
-              builder: (context) {
-                final point = _projectLocation(
-                  facility.location.latitude,
-                  facility.location.longitude,
-                );
-                if (point.dx < -30 ||
-                    point.dx > size.width + 30 ||
-                    point.dy < -30 ||
-                    point.dy > size.height + 30) {
-                  return const SizedBox.shrink();
-                }
-                final selected =
-                    _selectedFacility?.location.id == facility.location.id;
-                return Positioned(
-                  left: point.dx - 18,
-                  top: point.dy - 20,
-                  width: 36,
-                  height: 40,
-                  child: Listener(
-                    onPointerDown: (event) =>
-                        _markerPointerDownId = event.pointer,
-                    child: GestureDetector(
-                      onTap: _pickMode
-                          ? null
-                          : () {
-                              setState(() {
-                                _pendingFallbackFit = false;
-                                _pendingAdminAreaFit = false;
-                                _selectedFacility = facility;
-                                _centerLatitude = facility.location.latitude;
-                                _centerLongitude = facility.location.longitude;
-                                _zoom = 17;
-                                _recomputeVisibleMarkers();
-                              });
-                              unawaited(_showFacilityDetails(facility));
-                            },
-                      child: Icon(
-                        _facilityIcon(facility.location.type),
-                        size: selected ? 36 : 32,
-                        color: _facilityColor(facility.location.type),
-                        shadows: const [
-                          Shadow(color: Colors.white, blurRadius: 4),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
+          ),
+        ),
+      );
+    }
+
+    if (_queryCenter case PinnedQueryCenter(
+      :final latitude,
+      :final longitude,
+    )) {
+      final point = project(latitude, longitude);
+      if (isOnScreen(point)) {
+        stackChildren.add(
+          Positioned(
+            key: const ValueKey('pinned-query-center-marker'),
+            left: point.dx - 18,
+            top: point.dy - 34,
+            width: 36,
+            height: 36,
+            child: const IgnorePointer(
+              child: Icon(
+                Icons.push_pin,
+                size: 34,
+                color: Color(0xFF7B1FA2),
+                shadows: [Shadow(color: Colors.white, blurRadius: 5)],
+              ),
             ),
-          if (_queryCenter case PinnedQueryCenter(
-            :final latitude,
-            :final longitude,
-          ))
-            Builder(
-              builder: (context) {
-                final point = _projectLocation(latitude, longitude);
-                if (point.dx < -30 ||
-                    point.dx > size.width + 30 ||
-                    point.dy < -30 ||
-                    point.dy > size.height + 30) {
-                  return const SizedBox.shrink();
-                }
-                return Positioned(
-                  key: const ValueKey('pinned-query-center-marker'),
-                  left: point.dx - 18,
-                  top: point.dy - 34,
-                  width: 36,
-                  height: 36,
-                  child: const IgnorePointer(
-                    child: Icon(
-                      Icons.push_pin,
-                      size: 34,
-                      color: Color(0xFF7B1FA2),
-                      shadows: [Shadow(color: Colors.white, blurRadius: 5)],
-                    ),
-                  ),
-                );
-              },
-            ),
-        ],
-      ),
+          ),
+        );
+      }
+    }
+
+    final mapLayer = RepaintBoundary(
+      child: Stack(clipBehavior: Clip.none, children: stackChildren),
     );
     return Stack(
       clipBehavior: Clip.hardEdge,
@@ -1825,7 +1897,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
           final size = constraints.biggest;
           if (_mapViewportSize != size) {
             _mapViewportSize = size;
-            _recomputeVisibleMarkers(allowFallbackAutoFit: _pendingFallbackFit);
+            _applyPendingCameraFits();
           }
           return Stack(
             fit: StackFit.expand,
@@ -1897,29 +1969,6 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       ),
     );
   }
-}
-
-class _ShelterFallbackCache {
-  const _ShelterFallbackCache({
-    required this.shelters,
-    required this.referenceLatitude,
-    required this.referenceLongitude,
-    required this.nearestShelters,
-  });
-
-  final List<ShelterLocation> shelters;
-  final double referenceLatitude;
-  final double referenceLongitude;
-  final List<NearbyShelter>? nearestShelters;
-
-  bool matches(
-    List<ShelterLocation> currentShelters,
-    double latitude,
-    double longitude,
-  ) =>
-      identical(shelters, currentShelters) &&
-      referenceLatitude == latitude &&
-      referenceLongitude == longitude;
 }
 
 class _VisibleTile {

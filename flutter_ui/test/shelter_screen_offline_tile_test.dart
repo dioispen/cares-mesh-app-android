@@ -348,71 +348,99 @@ void main() {
     },
   );
 
-  testWidgets('dragging map updates visible shelters after drag ends', (
-    tester,
-  ) async {
-    final streamController = StreamController<Position>();
-    addTearDown(streamController.close);
+  testWidgets(
+    'dragging, pinch zoom, zoom buttons, and recenter FAB do not recompute markers',
+    (tester) async {
+      final streamController = StreamController<Position>();
+      addTearDown(streamController.close);
 
-    // At zoom 15 on an 800x600 viewport, longitude span is ~0.034 deg (~3.5 km).
-    // Place one shelter at center and another ~0.025 deg west (outside initially).
-    await tester.pumpWidget(
-      MaterialApp(
-        home: OfflineTilePreviewScreen(
-          getCurrentPosition: () async => _testPosition(25.033, 121.5654),
-          positionStream: () => streamController.stream,
-          loadShelters: () async => const [
-            ShelterLocation(
-              name: '中心避難所',
-              latitude: 25.033,
-              longitude: 121.5654,
-            ),
-            ShelterLocation(
-              name: '西側避難所',
-              latitude: 25.033,
-              longitude: 121.5354,
-            ),
-          ],
-          loadFacilities: () async => const [],
+      // Both shelters are within 10 km of GPS (25.033, 121.5654); west shelter
+      // (~3 km west) starts off-screen at zoom 15 and enters view when panned.
+      final shelters = _CountingShelterList(const [
+        ShelterLocation(
+          name: '中心避難所',
+          latitude: 25.033,
+          longitude: 121.5654,
         ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
+        ShelterLocation(
+          name: '西側避難所',
+          latitude: 25.033,
+          longitude: 121.5354,
+        ),
+      ]);
 
-    expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => shelters,
+            loadFacilities: () async => const [],
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
 
-    final mapRect = tester.getRect(
-      find.byKey(const ValueKey('offline-map-viewport')),
-    );
-    final dragStart = Offset(
-      mapRect.center.dx,
-      mapRect.top + mapRect.height * 0.75,
-    );
-    // Drag right (+700px) to pan west by ~0.03 deg so the west shelter enters view.
-    final drag = await tester.startGesture(dragStart);
-    await drag.moveBy(const Offset(700, 0));
-    await tester.pump();
-    // Before pointer up, visible markers are not recomputed during drag move.
-    expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+      expect(find.text('目前位置 10 公里內避難所 2 處'), findsOneWidget);
+      final scansAfterInit = shelters.iteratorCalls;
 
-    await drag.up();
-    await tester.pump();
-    expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+      final mapRect = tester.getRect(
+        find.byKey(const ValueKey('offline-map-viewport')),
+      );
+      final dragStart = Offset(
+        mapRect.center.dx,
+        mapRect.top + mapRect.height * 0.75,
+      );
+      // Drag right (+700px) to pan west so the west shelter enters view.
+      final drag = await tester.startGesture(dragStart);
+      await drag.moveBy(const Offset(700, 0));
+      await tester.pump();
+      await drag.up();
+      await tester.pump();
 
-    // Tap the visible shelter marker and verify it is the west shelter.
-    await tester.tap(
-      find.descendant(
-        of: find.byKey(const ValueKey('offline-map-drag-layer')),
-        matching: find.byIcon(Icons.location_on_rounded),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('西側避難所'), findsOneWidget);
-    expect(tester.takeException(), isNull);
-  });
+      expect(shelters.iteratorCalls, scansAfterInit);
+      expect(find.text('目前位置 10 公里內避難所 2 處'), findsOneWidget);
 
-  testWidgets('caps visible shelters at 150 and shows zoom-in hint', (
+      // Pinch zoom does not recompute markers.
+      final p1 = await tester.startGesture(dragStart);
+      final p2 = await tester.startGesture(dragStart + const Offset(80, 0));
+      await p2.moveBy(const Offset(40, 0));
+      await tester.pump();
+      await p2.up();
+      await p1.up();
+      await tester.pump();
+      expect(shelters.iteratorCalls, scansAfterInit);
+
+      // +/- zoom buttons do not recompute markers.
+      await tester.tap(find.byTooltip('放大'));
+      await tester.pump();
+      await tester.tap(find.byTooltip('縮小'));
+      await tester.pump();
+      expect(shelters.iteratorCalls, scansAfterInit);
+
+      // Tap the visible west shelter marker (tapping marker also does not recompute).
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(shelters.iteratorCalls, scansAfterInit);
+      expect(find.text('西側避難所'), findsOneWidget);
+      Navigator.of(tester.element(find.text('西側避難所'))).pop();
+      await tester.pumpAndSettle();
+
+      // 「回到目前位置」 FAB moves camera without recomputing markers.
+      await tester.tap(find.byKey(const ValueKey('map-location-fab')));
+      await tester.pump();
+      expect(shelters.iteratorCalls, scansAfterInit);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('caps shelters within 10 km at 150 and shows cap hint', (
     tester,
   ) async {
     final streamController = StreamController<Position>();
@@ -425,6 +453,12 @@ void main() {
           latitude: 25.033 + ((i % 15) - 7) * 0.0002,
           longitude: 121.5654 + ((i ~/ 15) - 5) * 0.0002,
         ),
+      // Beyond 10 km: excluded from total count and markers.
+      const ShelterLocation(
+        name: '遠方避難所',
+        latitude: 25.2,
+        longitude: 121.5654,
+      ),
     ];
 
     await tester.pumpWidget(
@@ -440,11 +474,10 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    expect(find.text('畫面內避難所 165 處'), findsOneWidget);
+    expect(find.text('目前位置 10 公里內避難所 165 處'), findsOneWidget);
+    expect(find.byKey(const ValueKey('shelter-cap-hint')), findsOneWidget);
     expect(
-      find.text(
-        '僅顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處，放大地圖以顯示更多避難所',
-      ),
+      find.text('顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處'),
       findsOneWidget,
     );
     expect(
@@ -455,91 +488,251 @@ void main() {
       findsNWidgets(OfflineTilePreviewScreen.maxVisibleShelters),
     );
 
-    // Zoom in so fewer than 150 shelters remain in view; hint disappears.
+    // Zooming in does not change the 10 km count or cap hint.
     for (var i = 0; i < 3; i++) {
       await tester.tap(find.byTooltip('放大'));
       await tester.pump();
     }
-    expect(
-      find.text(
-        '僅顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處，放大地圖以顯示更多避難所',
-      ),
-      findsNothing,
-    );
+    expect(find.text('目前位置 10 公里內避難所 165 處'), findsOneWidget);
+    expect(find.byKey(const ValueKey('shelter-cap-hint')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('caps public facilities and keeps type chips working', (
-    tester,
-  ) async {
-    final streamController = StreamController<Position>();
-    addTearDown(streamController.close);
+  testWidgets(
+    'caps each public facility type independently at 150 and keeps type chips working',
+    (tester) async {
+      final streamController = StreamController<Position>();
+      addTearDown(streamController.close);
 
-    final facilities = [
-      for (var i = 0; i < 160; i++)
-        PublicFacilityLocation(
-          id: 'bus-$i',
-          type: PublicFacilityType.busStop,
-          name: '公車站-$i',
-          latitude: 25.033 + (i % 10) * 0.00005,
-          longitude: 121.5654 + (i ~/ 10) * 0.00005,
+      final facilities = [
+        for (var i = 0; i < 160; i++)
+          PublicFacilityLocation(
+            id: 'bus-$i',
+            type: PublicFacilityType.busStop,
+            name: '公車站-$i',
+            latitude: 25.033 + (i % 10) * 0.00005,
+            longitude: 121.5654 + (i ~/ 10) * 0.00005,
+          ),
+        for (var i = 0; i < 155; i++)
+          PublicFacilityLocation(
+            id: 'fire-$i',
+            type: PublicFacilityType.fireStation,
+            name: '消防局-$i',
+            latitude: 25.0332 + (i % 10) * 0.00005,
+            longitude: 121.5652 - (i ~/ 10) * 0.00005,
+          ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => const [],
+            loadFacilities: () async => facilities,
+          ),
         ),
-      const PublicFacilityLocation(
-        id: 'fire-1',
-        type: PublicFacilityType.fireStation,
-        name: '信義分隊',
-        latitude: 25.034,
-        longitude: 121.566,
-      ),
-      const PublicFacilityLocation(
-        id: 'fire-2',
-        type: PublicFacilityType.fireStation,
-        name: '大安分隊',
-        latitude: 25.032,
-        longitude: 121.564,
-      ),
-    ];
+      );
+      await tester.pump();
+      await tester.pump();
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: OfflineTilePreviewScreen(
-          getCurrentPosition: () async => _testPosition(25.033, 121.5654),
-          positionStream: () => streamController.stream,
-          loadShelters: () async => const [],
-          loadFacilities: () async => facilities,
+      // Both bus stops and fire stations independently reach the 150 cap.
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.directions_bus_rounded),
         ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
+        findsNWidgets(OfflineTilePreviewScreen.maxVisibleFacilitiesPerType),
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.local_fire_department_rounded),
+        ),
+        findsNWidgets(OfflineTilePreviewScreen.maxVisibleFacilitiesPerType),
+      );
 
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('offline-map-drag-layer')),
-        matching: find.byIcon(Icons.directions_bus_rounded),
-      ),
-      findsNWidgets(OfflineTilePreviewScreen.maxVisibleFacilities),
-    );
+      await tester.tap(find.widgetWithText(ChoiceChip, '消防局'));
+      await tester.pump();
 
-    await tester.tap(find.widgetWithText(ChoiceChip, '消防局'));
-    await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.local_fire_department_rounded),
+        ),
+        findsNWidgets(OfflineTilePreviewScreen.maxVisibleFacilitiesPerType),
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.directions_bus_rounded),
+        ),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('offline-map-drag-layer')),
-        matching: find.byIcon(Icons.local_fire_department_rounded),
-      ),
-      findsNWidgets(2),
-    );
-    expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('offline-map-drag-layer')),
-        matching: find.byIcon(Icons.directions_bus_rounded),
-      ),
-      findsNothing,
-    );
-    expect(tester.takeException(), isNull);
-  });
+  testWidgets(
+    'items beyond 10 km are excluded and far-away pin keeps markers around pin even when viewport is elsewhere',
+    (tester) async {
+      final streamController = StreamController<Position>();
+      addTearDown(streamController.close);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+            positionStream: () => streamController.stream,
+            loadShelters: () async => const [
+              ShelterLocation(
+                name: '台北近處',
+                latitude: 25.033,
+                longitude: 121.5654,
+              ),
+              // ~13 km north of Taipei: fits in L10 viewport, must still be excluded.
+              ShelterLocation(
+                name: '台北13公里外',
+                latitude: 25.15,
+                longitude: 121.5654,
+              ),
+              ShelterLocation(
+                name: '高雄近處',
+                latitude: 22.6273,
+                longitude: 120.3014,
+              ),
+            ],
+            loadFacilities: () async => const [],
+            loadAdminAreas: () async => _fakeAdminAreas(),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('目前位置 10 公里內避難所 1 處'), findsOneWidget);
+      // Zoom out to L10 so 13 km shelter is inside viewport: still only 1 marker.
+      for (var i = 0; i < 5; i++) {
+        await tester.tap(find.byTooltip('縮小'));
+        await tester.pump();
+      }
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        ),
+        findsOneWidget,
+      );
+
+      // Pin Kaohsiung, then tap 「回到目前位置」 FAB to move viewport back to Taipei.
+      shelterQueryCenterNotifier.value = const QueryCenter.pinned(
+        latitude: 22.6273,
+        longitude: 120.3014,
+        label: '22.6273, 120.3014',
+        source: QueryCenterSource.coordinates,
+      );
+      await tester.pump();
+      expect(find.text('查詢點 10 公里內避難所 1 處'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        ),
+        findsOneWidget,
+      );
+
+      // Move viewport to Taipei via FAB: Taipei shelter is NOT shown because
+      // the marker set belongs to the Kaohsiung pin, not the viewport.
+      await tester.tap(find.byKey(const ValueKey('map-location-fab')));
+      await tester.pump();
+      expect(find.text('查詢點 10 公里內避難所 1 處'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        ),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'shows no markers, count line, or fallback when follow-GPS has no valid position',
+    (tester) async {
+      final pendingLocation = Completer<Position>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: OfflineTilePreviewScreen(
+            getCurrentPosition: () => pendingLocation.future,
+            loadShelters: () async => const [
+              ShelterLocation(
+                name: '台北避難所',
+                latitude: 25.033,
+                longitude: 121.5654,
+              ),
+            ],
+            loadFacilities: () async => const [
+              PublicFacilityLocation(
+                id: 'fire-1',
+                type: PublicFacilityType.fireStation,
+                name: '信義分隊',
+                latitude: 25.033,
+                longitude: 121.5654,
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      // Loading: no markers, no count line, no fallback.
+      expect(find.textContaining('10 公里內避難所'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('shelter-fallback-distance-hint')),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.local_fire_department_rounded),
+        ),
+        findsNothing,
+      );
+
+      // Location error: still no markers, no count line, error block shown.
+      pendingLocation.completeError(const LocationServiceException('GPS 失敗'));
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.text('⚠ 無法取得定位'), findsOneWidget);
+      expect(find.textContaining('10 公里內避難所'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.location_on_rounded),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('offline-map-drag-layer')),
+          matching: find.byIcon(Icons.local_fire_department_rounded),
+        ),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'falls back to nearest 3 shelters and shows distance hint when none within 10 km',
@@ -566,7 +759,7 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      expect(find.text('畫面內避難所 3 處'), findsOneWidget);
+      expect(find.text('目前位置 10 公里內避難所 0 處'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('shelter-fallback-distance-hint')),
         findsOneWidget,
@@ -609,7 +802,7 @@ void main() {
       await tester.pump();
 
       expect(find.textContaining('L10 /'), findsOneWidget);
-      expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+      expect(find.text('目前位置 10 公里內避難所 0 處'), findsOneWidget);
       expect(find.text('最近的避難所在 16.7 公里外'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
@@ -644,7 +837,7 @@ void main() {
   });
 
   testWidgets(
-    'caches fallback shelter scans across chip and zoom until reference changes',
+    'follow-GPS recomputes markers only when moving at least 100 m and skips scans on chip/zoom',
     (tester) async {
       final streamController = StreamController<Position>();
       addTearDown(streamController.close);
@@ -668,27 +861,28 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      expect(find.text('畫面內避難所 3 處'), findsOneWidget);
+      expect(find.text('目前位置 10 公里內避難所 0 處'), findsOneWidget);
       expect(find.text('最近的避難所在 16.7 公里外'), findsOneWidget);
 
-      // With fallback cached, a chip tap and zoom each only iterate the shelter
-      // list once (for viewport selection), not 3 times.
+      // Facility chip tap and zoom perform zero shelter scans.
       final callsBeforeChip = shelters.iteratorCalls;
       await tester.tap(find.widgetWithText(ChoiceChip, '消防局'));
       await tester.pump();
-      expect(shelters.iteratorCalls - callsBeforeChip, 1);
+      expect(shelters.iteratorCalls, callsBeforeChip);
 
-      final callsBeforeZoom = shelters.iteratorCalls;
       await tester.tap(find.byTooltip('放大'));
       await tester.pump();
-      expect(shelters.iteratorCalls - callsBeforeZoom, 1);
+      expect(shelters.iteratorCalls, callsBeforeChip);
 
-      // Moving GPS to a new reference point invalidates the fallback cache
-      // (runs hasShelterWithinRadius + selectNearestShelters + viewport scan = 3).
-      final callsBeforeMove = shelters.iteratorCalls;
+      // GPS move of ~55 m (< 100 m) does NOT recompute markers.
+      streamController.add(_testPosition(22.0005, 120.5));
+      await tester.pump();
+      expect(shelters.iteratorCalls, callsBeforeChip);
+
+      // GPS move of ~1.1 km (>= 100 m) DOES recompute markers and updates fallback distance.
       streamController.add(_testPosition(22.01, 120.5));
       await tester.pump();
-      expect(shelters.iteratorCalls - callsBeforeMove, 3);
+      expect(shelters.iteratorCalls, greaterThan(callsBeforeChip));
       expect(find.text('最近的避難所在 15.6 公里外'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
@@ -783,7 +977,7 @@ void main() {
         // Pinned label, purple push_pin marker, zoom 16, and Kaohsiung shelter.
         expect(find.text('📌 22.6273, 120.3014'), findsOneWidget);
         expect(find.textContaining('L16 /'), findsOneWidget);
-        expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+        expect(find.text('查詢點 10 公里內避難所 1 處'), findsOneWidget);
         final pinMarker = find.byKey(
           const ValueKey('pinned-query-center-marker'),
         );
@@ -1190,7 +1384,7 @@ void main() {
     );
 
     testWidgets(
-      'detail sheets show distance labels for following GPS, no GPS, pinned with GPS, and pinned without GPS',
+      'detail sheets compute fresh distances for following GPS (even < 100 m move), pinned with GPS, pinned without GPS, and clear hides markers without GPS',
       (tester) async {
         final streamController = StreamController<Position>.broadcast();
         addTearDown(streamController.close);
@@ -1224,6 +1418,10 @@ void main() {
         await tester.pump();
         await tester.pump();
 
+        // Move GPS ~55 m north (below 100 m recompute threshold) toward shelter.
+        streamController.add(_testPosition(25.0335, 121.5654));
+        await tester.pump();
+
         await tester.tap(
           find.descendant(
             of: find.byKey(const ValueKey('offline-map-drag-layer')),
@@ -1231,7 +1429,8 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.textContaining('距離目前位置 '), findsOneWidget);
+        // Distance from 25.0335 to 25.035 is ~167 m (not the stale ~222 m from 25.033).
+        expect(find.text('距離目前位置 167 公尺'), findsOneWidget);
         expect(find.textContaining('距離查詢點 '), findsNothing);
         Navigator.of(tester.element(find.text('測試避難所'))).pop();
         await tester.pumpAndSettle();
@@ -1290,18 +1489,18 @@ void main() {
         Navigator.of(tester.element(find.text('無定位避難所'))).pop();
         await tester.pumpAndSettle();
 
-        // 4. Following GPS WITHOUT GPS -> shows 「距離地圖中心 ...」
+        // 4. Clearing pin WITHOUT GPS -> no reference point, markers and count line hidden.
         resetShelterQueryCenter();
         await tester.pump();
 
-        await tester.tap(
+        expect(
           find.descendant(
             of: find.byKey(const ValueKey('offline-map-drag-layer')),
             matching: find.byIcon(Icons.location_on_rounded),
           ),
+          findsNothing,
         );
-        await tester.pumpAndSettle();
-        expect(find.textContaining('距離地圖中心 '), findsOneWidget);
+        expect(find.textContaining('10 公里內避難所'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1551,7 +1750,7 @@ void main() {
           find.byKey(const ValueKey('shelter-fallback-distance-hint')),
           findsOneWidget,
         );
-        expect(find.text('畫面內避難所 3 處'), findsOneWidget);
+        expect(find.text('查詢點 10 公里內避難所 0 處'), findsOneWidget);
 
         // Both purple pin and all 3 nearest shelters project inside the viewport.
         final mapRect = tester.getRect(
@@ -1595,7 +1794,7 @@ void main() {
           find.byKey(const ValueKey('shelter-fallback-distance-hint')),
           findsNothing,
         );
-        expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+        expect(find.text('查詢點 10 公里內避難所 1 處'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1787,7 +1986,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('📌 高雄市 苓雅區'), findsOneWidget);
-        expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+        expect(find.text('查詢點 10 公里內避難所 1 處'), findsOneWidget);
         final pinned = shelterQueryCenterNotifier.value as PinnedQueryCenter;
         expect(pinned.source, QueryCenterSource.adminArea);
         expect(pinned.label, '高雄市 苓雅區');
@@ -1827,7 +2026,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('📌 臺北市 大安區 錦安里'), findsOneWidget);
-        expect(find.text('畫面內避難所 1 處'), findsOneWidget);
+        expect(find.text('查詢點 10 公里內避難所 1 處'), findsOneWidget);
         // Village bounds (~420 m x 475 m) fit tightly at L16.
         expect(find.textContaining('L16 /'), findsOneWidget);
         final villagePinned =
@@ -2135,7 +2334,14 @@ void main() {
           find.byKey(const ValueKey('shelter-fallback-distance-hint')),
           findsOneWidget,
         );
-        expect(find.text('畫面內避難所 2 處'), findsOneWidget);
+        expect(find.text('查詢點 10 公里內避難所 0 處'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+          findsNWidgets(2),
+        );
         expect(
           find.byKey(const ValueKey('pinned-query-center-marker')),
           findsOneWidget,

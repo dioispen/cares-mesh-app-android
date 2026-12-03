@@ -59,32 +59,6 @@ class GeoBounds {
     return lon >= west || lon <= east;
   }
 
-  factory GeoBounds.fromViewport({
-    required double centerLatitude,
-    required double centerLongitude,
-    required double zoom,
-    required double viewportWidth,
-    required double viewportHeight,
-  }) {
-    validateCoordinates(centerLatitude, centerLongitude);
-    final worldPixels = worldPixelsForZoom(zoom);
-    final safeWidth = math.max(0.0, viewportWidth);
-    final safeHeight = math.max(0.0, viewportHeight);
-    final halfHeight = safeHeight / 2;
-
-    final centerY = mercatorY(centerLatitude) * worldPixels;
-    final north = inverseMercatorY((centerY - halfHeight) / worldPixels);
-    final south = inverseMercatorY((centerY + halfHeight) / worldPixels);
-
-    final lonSpan = safeWidth / worldPixels * 360.0;
-    if (lonSpan >= 360.0) {
-      return GeoBounds(south: south, north: north, west: -180.0, east: 180.0);
-    }
-    final west = normalizeLongitude(centerLongitude - lonSpan / 2);
-    final east = normalizeLongitude(centerLongitude + lonSpan / 2);
-    return GeoBounds(south: south, north: north, west: west, east: east);
-  }
-
   @override
   bool operator ==(Object other) =>
       other is GeoBounds &&
@@ -97,16 +71,16 @@ class GeoBounds {
   int get hashCode => Object.hash(south, north, west, east);
 }
 
-class ViewportSelectionResult<T> {
-  const ViewportSelectionResult({
+class RadiusSelectionResult<T> {
+  const RadiusSelectionResult({
     required this.items,
-    required this.totalInBounds,
+    required this.totalWithinRadius,
   });
 
   final List<T> items;
-  final int totalInBounds;
+  final int totalWithinRadius;
 
-  bool get isTruncated => totalInBounds > items.length;
+  bool get isTruncated => totalWithinRadius > items.length;
 }
 
 class ViewportCameraTarget {
@@ -125,23 +99,23 @@ class ViewportMarkerSelector {
   const ViewportMarkerSelector._();
 
   static const int maxShelters = 150;
-  static const int maxFacilities = 150;
+  static const int maxFacilitiesPerType = 150;
   static const double fallbackRadiusMeters = 10000;
   static const int fallbackNearestCount = 3;
 
-  static ViewportSelectionResult<NearbyShelter> selectSheltersInViewport(
+  static RadiusSelectionResult<NearbyShelter> selectSheltersWithinRadius(
     Iterable<ShelterLocation> shelters, {
-    required GeoBounds bounds,
     required double referenceLatitude,
     required double referenceLongitude,
+    double radiusMeters = fallbackRadiusMeters,
     int maxCount = maxShelters,
     bool Function(ShelterLocation shelter)? where,
   }) {
-    return selectInViewport<ShelterLocation, NearbyShelter>(
+    return selectWithinRadius<ShelterLocation, NearbyShelter>(
       shelters,
-      bounds: bounds,
       referenceLatitude: referenceLatitude,
       referenceLongitude: referenceLongitude,
+      radiusMeters: radiusMeters,
       maxCount: maxCount,
       latitudeOf: (shelter) => shelter.latitude,
       longitudeOf: (shelter) => shelter.longitude,
@@ -151,20 +125,20 @@ class ViewportMarkerSelector {
     );
   }
 
-  static ViewportSelectionResult<NearbyPublicFacility>
-  selectFacilitiesInViewport(
+  static RadiusSelectionResult<NearbyPublicFacility>
+  selectFacilitiesWithinRadius(
     Iterable<PublicFacilityLocation> facilities, {
-    required GeoBounds bounds,
     required double referenceLatitude,
     required double referenceLongitude,
-    int maxCount = maxFacilities,
+    double radiusMeters = fallbackRadiusMeters,
+    int maxCount = maxFacilitiesPerType,
     bool Function(PublicFacilityLocation facility)? where,
   }) {
-    return selectInViewport<PublicFacilityLocation, NearbyPublicFacility>(
+    return selectWithinRadius<PublicFacilityLocation, NearbyPublicFacility>(
       facilities,
-      bounds: bounds,
       referenceLatitude: referenceLatitude,
       referenceLongitude: referenceLongitude,
+      radiusMeters: radiusMeters,
       maxCount: maxCount,
       latitudeOf: (facility) => facility.latitude,
       longitudeOf: (facility) => facility.longitude,
@@ -176,11 +150,11 @@ class ViewportMarkerSelector {
     );
   }
 
-  static ViewportSelectionResult<R> selectInViewport<T, R>(
+  static RadiusSelectionResult<R> selectWithinRadius<T, R>(
     Iterable<T> items, {
-    required GeoBounds bounds,
     required double referenceLatitude,
     required double referenceLongitude,
+    required double radiusMeters,
     required int maxCount,
     required double Function(T item) latitudeOf,
     required double Function(T item) longitudeOf,
@@ -188,28 +162,94 @@ class ViewportMarkerSelector {
     bool Function(T item)? where,
   }) {
     validateCoordinates(referenceLatitude, referenceLongitude);
+    if (!radiusMeters.isFinite) {
+      throw ArgumentError.value(radiusMeters, 'radiusMeters', 'Must be finite');
+    }
     if (maxCount < 0) {
       throw ArgumentError.value(maxCount, 'maxCount', 'Must be non-negative');
     }
+    if (radiusMeters < 0) {
+      return const RadiusSelectionResult(items: [], totalWithinRadius: 0);
+    }
 
+    const earthRadiusMeters = 6371000.0;
     const degToRad = math.pi / 180.0;
+    const radToDeg = 180.0 / math.pi;
     final refLatRad = referenceLatitude * degToRad;
     final refLonRad = referenceLongitude * degToRad;
     final cosRefLat = math.cos(refLatRad);
 
-    var totalInBounds = 0;
+    final angularRadius = radiusMeters / earthRadiusMeters;
+    final halfArc = (angularRadius * 0.5).clamp(0.0, math.pi / 2);
+    final sinHalfArc = math.sin(halfArc);
+    final maxScore = sinHalfArc * sinHalfArc;
+
+    // Exact spherical bounding-box prefilter with a tiny margin (~1 cm) so no
+    // item within radiusMeters is ever dropped due to floating-point rounding.
+    final bool checkLat = angularRadius < math.pi;
+    final latDeltaDeg = angularRadius * radToDeg + 1e-7;
+    final minLat = referenceLatitude - latDeltaDeg;
+    final maxLat = referenceLatitude + latDeltaDeg;
+
+    var checkLon = false;
+    var wrapsAntimeridian = false;
+    var minLon = -180.0;
+    var maxLon = 180.0;
+    if (angularRadius < math.pi / 2 && minLat > -90.0 && maxLat < 90.0) {
+      final ratio = math.sin(angularRadius) / cosRefLat;
+      if (ratio < 1.0) {
+        final lonDeltaDeg = math.asin(ratio) * radToDeg + 1e-7;
+        if (lonDeltaDeg < 180.0) {
+          checkLon = true;
+          final rawMin = referenceLongitude - lonDeltaDeg;
+          final rawMax = referenceLongitude + lonDeltaDeg;
+          if (rawMin < -180.0) {
+            minLon = rawMin + 360.0;
+            maxLon = rawMax;
+            wrapsAntimeridian = true;
+          } else if (rawMax > 180.0) {
+            minLon = rawMin;
+            maxLon = rawMax - 360.0;
+            wrapsAntimeridian = true;
+          } else {
+            minLon = rawMin;
+            maxLon = rawMax;
+          }
+        }
+      }
+    }
+
+    var totalWithinRadius = 0;
     final heap = <_ScoredItem<T>>[];
 
     for (final item in items) {
       final lat = latitudeOf(item);
-      final lon = longitudeOf(item);
-      if (!bounds.contains(lat, lon)) continue;
+      if (checkLat && (lat < minLat || lat > maxLat)) continue;
+      final rawLon = longitudeOf(item);
+      if (checkLon) {
+        final lon = (rawLon >= -180.0 && rawLon <= 180.0)
+            ? rawLon
+            : normalizeLongitude(rawLon);
+        if (wrapsAntimeridian) {
+          if (lon < minLon && lon > maxLon) continue;
+        } else {
+          if (lon < minLon || lon > maxLon) continue;
+        }
+      }
       if (where != null && !where(item)) continue;
 
-      totalInBounds++;
+      final score = _haversineScore(
+        refLatRad,
+        cosRefLat,
+        refLonRad,
+        lat,
+        rawLon,
+      );
+      if (score > maxScore) continue;
+
+      totalWithinRadius++;
       if (maxCount == 0) continue;
 
-      final score = _haversineScore(refLatRad, cosRefLat, refLonRad, lat, lon);
       if (heap.length < maxCount) {
         _heapPush(heap, _ScoredItem(item, score));
       } else if (score < heap[0].score) {
@@ -225,9 +265,9 @@ class ViewportMarkerSelector {
         )
         .toList(growable: false);
 
-    return ViewportSelectionResult(
+    return RadiusSelectionResult(
       items: selected,
-      totalInBounds: totalInBounds,
+      totalWithinRadius: totalWithinRadius,
     );
   }
 
