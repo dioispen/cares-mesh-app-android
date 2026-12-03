@@ -14,7 +14,7 @@ class ShelterScreen extends StatefulWidget {
     super.key,
     this.getCurrentPosition,
     this.positionStream,
-    this.loadShelters,
+    this.loadShelterSites,
     this.loadFacilities,
     this.loadAdminAreas,
     this.queryCenterNotifier,
@@ -23,7 +23,7 @@ class ShelterScreen extends StatefulWidget {
 
   final Future<Position> Function()? getCurrentPosition;
   final Stream<Position> Function()? positionStream;
-  final Future<List<ShelterLocation>> Function()? loadShelters;
+  final Future<List<ShelterSite>> Function()? loadShelterSites;
   final Future<List<PublicFacilityLocation>> Function()? loadFacilities;
   final Future<AdminAreaCatalog> Function()? loadAdminAreas;
   final ValueNotifier<QueryCenter>? queryCenterNotifier;
@@ -66,7 +66,7 @@ class _ShelterScreenState extends State<ShelterScreen> with RouteAware {
   Widget build(BuildContext context) => OfflineTilePreviewScreen(
     getCurrentPosition: widget.getCurrentPosition,
     positionStream: widget.positionStream,
-    loadShelters: widget.loadShelters,
+    loadShelterSites: widget.loadShelterSites,
     loadFacilities: widget.loadFacilities,
     loadAdminAreas: widget.loadAdminAreas,
     queryCenterNotifier: widget.queryCenterNotifier,

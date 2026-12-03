@@ -9,7 +9,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: OfflineTilePreviewScreen(
-          loadShelters: () async => const [],
+          loadShelterSites: () async => const [],
           loadFacilities: () async => const [],
         ),
       ),

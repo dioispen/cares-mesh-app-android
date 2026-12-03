@@ -120,10 +120,13 @@ Position _testPosition(double latitude, double longitude) => Position(
   speedAccuracy: 0,
 );
 
-class _CountingShelterList extends ListBase<ShelterLocation> {
-  _CountingShelterList(this._inner);
+List<ShelterSite> _sites(List<ShelterLocation> shelters) =>
+    groupSheltersIntoSites(shelters);
 
-  final List<ShelterLocation> _inner;
+class _CountingShelterSiteList extends ListBase<ShelterSite> {
+  _CountingShelterSiteList(this._inner);
+
+  final List<ShelterSite> _inner;
   int iteratorCalls = 0;
 
   @override
@@ -133,13 +136,13 @@ class _CountingShelterList extends ListBase<ShelterLocation> {
   set length(int newLength) => _inner.length = newLength;
 
   @override
-  ShelterLocation operator [](int index) => _inner[index];
+  ShelterSite operator [](int index) => _inner[index];
 
   @override
-  void operator []=(int index, ShelterLocation value) => _inner[index] = value;
+  void operator []=(int index, ShelterSite value) => _inner[index] = value;
 
   @override
-  Iterator<ShelterLocation> get iterator {
+  Iterator<ShelterSite> get iterator {
     iteratorCalls++;
     return _inner.iterator;
   }
@@ -175,7 +178,7 @@ void main() {
       MaterialApp(
         navigatorObservers: [mascotRouteObserver],
         home: ShelterScreen(
-          loadShelters: () async => const [],
+          loadShelterSites: () async => const [],
           loadFacilities: () async => const [],
         ),
         builder: (context, child) => Stack(
@@ -264,7 +267,7 @@ void main() {
         home: OfflineTilePreviewScreen(
           getCurrentPosition: () async => _testPosition(25.033, 121.5654),
           positionStream: () => streamController.stream,
-          loadShelters: () async => const [],
+          loadShelterSites: () async => const [],
           loadFacilities: () async => const [],
         ),
       ),
@@ -313,7 +316,7 @@ void main() {
                   ? firstStream.stream
                   : secondStream.stream;
             },
-            loadShelters: () async => const [],
+            loadShelterSites: () async => const [],
             loadFacilities: () async => const [],
           ),
         ),
@@ -365,25 +368,27 @@ void main() {
 
       // Both shelters are within 10 km of GPS (25.033, 121.5654); west shelter
       // (~3 km west) starts off-screen at zoom 15 and enters view when panned.
-      final shelters = _CountingShelterList(const [
-        ShelterLocation(
-          name: '中心避難所',
-          latitude: 25.033,
-          longitude: 121.5654,
-        ),
-        ShelterLocation(
-          name: '西側避難所',
-          latitude: 25.033,
-          longitude: 121.5354,
-        ),
-      ]);
+      final shelters = _CountingShelterSiteList(
+        _sites(const [
+          ShelterLocation(
+            name: '中心避難所',
+            latitude: 25.033,
+            longitude: 121.5654,
+          ),
+          ShelterLocation(
+            name: '西側避難所',
+            latitude: 25.033,
+            longitude: 121.5354,
+          ),
+        ]),
+      );
 
       await tester.pumpWidget(
         MaterialApp(
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () async => _testPosition(25.033, 121.5654),
             positionStream: () => streamController.stream,
-            loadShelters: () async => shelters,
+            loadShelterSites: () async => shelters,
             loadFacilities: () async => const [],
           ),
         ),
@@ -475,7 +480,7 @@ void main() {
         home: OfflineTilePreviewScreen(
           getCurrentPosition: () async => _testPosition(25.033, 121.5654),
           positionStream: () => streamController.stream,
-          loadShelters: () async => shelters,
+          loadShelterSites: () async => _sites(shelters),
           loadFacilities: () async => const [],
         ),
       ),
@@ -486,7 +491,7 @@ void main() {
     expect(find.text('目前位置 10 公里內避難所 165 處'), findsOneWidget);
     expect(find.byKey(const ValueKey('shelter-cap-hint')), findsOneWidget);
     expect(
-      find.text('顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelters} 處'),
+      find.text('顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelterSites} 個地點'),
       findsOneWidget,
     );
     expect(
@@ -494,7 +499,7 @@ void main() {
         of: find.byKey(const ValueKey('offline-map-drag-layer')),
         matching: find.byIcon(Icons.location_on_rounded),
       ),
-      findsNWidgets(OfflineTilePreviewScreen.maxVisibleShelters),
+      findsNWidgets(OfflineTilePreviewScreen.maxVisibleShelterSites),
     );
 
     // Zooming in does not change the 10 km count or cap hint.
@@ -537,7 +542,7 @@ void main() {
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () async => _testPosition(25.033, 121.5654),
             positionStream: () => streamController.stream,
-            loadShelters: () async => const [],
+            loadShelterSites: () async => const [],
             loadFacilities: () async => facilities,
           ),
         ),
@@ -615,7 +620,7 @@ void main() {
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () async => _testPosition(25.033, 121.5654),
             positionStream: () => streamController.stream,
-            loadShelters: () async => const [
+            loadShelterSites: () async => _sites(const [
               ShelterLocation(
                 name: '台北近處',
                 latitude: 25.033,
@@ -632,7 +637,7 @@ void main() {
                 latitude: 22.6273,
                 longitude: 120.3014,
               ),
-            ],
+            ]),
             loadFacilities: () async => const [],
             loadAdminAreas: () async => _fakeAdminAreas(),
           ),
@@ -697,13 +702,13 @@ void main() {
         MaterialApp(
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () => pendingLocation.future,
-            loadShelters: () async => const [
+            loadShelterSites: () async => _sites(const [
               ShelterLocation(
                 name: '台北避難所',
                 latitude: 25.033,
                 longitude: 121.5654,
               ),
-            ],
+            ]),
             loadFacilities: () async => const [
               PublicFacilityLocation(
                 id: 'fire-1',
@@ -777,12 +782,12 @@ void main() {
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () async => _testPosition(22.0, 120.5),
             positionStream: () => streamController.stream,
-            loadShelters: () async => const [
+            loadShelterSites: () async => _sites(const [
               ShelterLocation(name: '遠方1', latitude: 22.15, longitude: 120.5),
               ShelterLocation(name: '遠方2', latitude: 22.17, longitude: 120.52),
               ShelterLocation(name: '遠方3', latitude: 22.14, longitude: 120.48),
               ShelterLocation(name: '更遠', latitude: 24.5, longitude: 121.5),
-            ],
+            ]),
             loadFacilities: () async => const [],
           ),
         ),
@@ -820,11 +825,11 @@ void main() {
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () async => _testPosition(22.0, 120.5),
             positionStream: () => streamController.stream,
-            loadShelters: () async => const [
+            loadShelterSites: () async => _sites(const [
               ShelterLocation(name: '最近避難所', latitude: 22.15, longitude: 120.5),
               ShelterLocation(name: '極遠北', latitude: 25.2, longitude: 121.6),
               ShelterLocation(name: '極遠東北', latitude: 24.8, longitude: 121.8),
-            ],
+            ]),
             loadFacilities: () async => const [],
           ),
         ),
@@ -850,7 +855,8 @@ void main() {
         home: OfflineTilePreviewScreen(
           getCurrentPosition: () async => _testPosition(25.033, 121.5654),
           positionStream: () => streamController.stream,
-          loadShelters: () async => throw const FormatException('避難所格式錯誤'),
+          loadShelterSites: () async =>
+              throw const FormatException('避難所格式錯誤'),
           loadFacilities: () async => throw const FormatException('設施格式錯誤'),
         ),
       ),
@@ -873,18 +879,20 @@ void main() {
       final streamController = StreamController<Position>();
       addTearDown(streamController.close);
 
-      final shelters = _CountingShelterList(const [
-        ShelterLocation(name: '遠方1', latitude: 22.15, longitude: 120.5),
-        ShelterLocation(name: '遠方2', latitude: 22.17, longitude: 120.52),
-        ShelterLocation(name: '遠方3', latitude: 22.16, longitude: 120.48),
-      ]);
+      final shelters = _CountingShelterSiteList(
+        _sites(const [
+          ShelterLocation(name: '遠方1', latitude: 22.15, longitude: 120.5),
+          ShelterLocation(name: '遠方2', latitude: 22.17, longitude: 120.52),
+          ShelterLocation(name: '遠方3', latitude: 22.16, longitude: 120.48),
+        ]),
+      );
 
       await tester.pumpWidget(
         MaterialApp(
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () async => _testPosition(22.0, 120.5),
             positionStream: () => streamController.stream,
-            loadShelters: () async => shelters,
+            loadShelterSites: () async => shelters,
             loadFacilities: () async => const [],
           ),
         ),
@@ -931,7 +939,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '台北避難所',
                   latitude: 25.033,
@@ -942,7 +950,7 @@ void main() {
                   latitude: 22.6273,
                   longitude: 120.3014,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -1055,7 +1063,7 @@ void main() {
         );
         addTearDown(notifier.dispose);
 
-        final countingShelters = _CountingShelterList(shelters);
+        final countingShelters = _CountingShelterSiteList(_sites(shelters));
 
         await tester.pumpWidget(
           MaterialApp(
@@ -1063,7 +1071,7 @@ void main() {
               queryCenterNotifier: notifier,
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => countingShelters,
+              loadShelterSites: () async => countingShelters,
               loadFacilities: () async => const [],
             ),
           ),
@@ -1102,13 +1110,13 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '測試避難所',
                   latitude: 25.033,
                   longitude: 121.5654,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -1206,7 +1214,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [],
+              loadShelterSites: () async => const [],
               loadFacilities: () async => const [],
             ),
           ),
@@ -1277,13 +1285,13 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '中心避難所',
                   latitude: 25.033,
                   longitude: 121.5654,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [
                 PublicFacilityLocation(
                   id: 'fire-1',
@@ -1366,7 +1374,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async =>
                   throw const LocationServiceException('GPS 訊號不足'),
-              loadShelters: () async => const [],
+              loadShelterSites: () async => const [],
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -1430,13 +1438,13 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '測試避難所',
                   latitude: 25.035,
                   longitude: 121.5654,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [
                 PublicFacilityLocation(
                   id: 'fire-1',
@@ -1501,13 +1509,13 @@ void main() {
               key: const ValueKey('screen-without-gps'),
               getCurrentPosition: () async =>
                   throw const LocationServiceException('無定位'),
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '無定位避難所',
                   latitude: 25.032,
                   longitude: 121.5654,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [],
             ),
           ),
@@ -1553,7 +1561,7 @@ void main() {
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () async => _testPosition(25.033, 121.5654),
             positionStream: () => streamController.stream,
-            loadShelters: () async => const [],
+            loadShelterSites: () async => const [],
             loadFacilities: () async => const [],
             loadAdminAreas: () async => _fakeAdminAreas(),
           ),
@@ -1614,7 +1622,7 @@ void main() {
                 return _testPosition(25.033, 121.5654);
               },
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [],
+              loadShelterSites: () async => const [],
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -1677,7 +1685,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () => pendingLocation.future,
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [],
+              loadShelterSites: () async => const [],
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -1740,7 +1748,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 // Near Taipei GPS & later nearby coordinate pin
                 ShelterLocation(
                   name: '台北避難所',
@@ -1759,7 +1767,7 @@ void main() {
                   latitude: 22.14,
                   longitude: 120.48,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -1848,7 +1856,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(22.0, 120.5),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '最近遠方',
                   latitude: 22.15,
@@ -1864,7 +1872,7 @@ void main() {
                   latitude: 25.2,
                   longitude: 121.6,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [],
             ),
           ),
@@ -1930,7 +1938,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [],
+              loadShelterSites: () async => const [],
               loadFacilities: () async => const [],
             ),
           ),
@@ -1983,7 +1991,7 @@ void main() {
                             getCurrentPosition: () async =>
                                 _testPosition(25.033, 121.5654),
                             positionStream: () => streamController.stream,
-                            loadShelters: () async => const [],
+                            loadShelterSites: () async => const [],
                             loadFacilities: () async => const [],
                           ),
                         ),
@@ -2034,7 +2042,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [],
+              loadShelterSites: () async => const [],
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -2105,7 +2113,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '大安避難所',
                   latitude: 25.0282,
@@ -2116,7 +2124,7 @@ void main() {
                   latitude: 22.626,
                   longitude: 120.312,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -2273,13 +2281,13 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '大安公園避難所',
                   latitude: 25.0282,
                   longitude: 121.535,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [
                 PublicFacilityLocation(
                   id: 'fire-daan',
@@ -2356,7 +2364,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [],
+              loadShelterSites: () async => const [],
               loadFacilities: () async => const [],
               loadAdminAreas: () => completer.future,
             ),
@@ -2441,13 +2449,13 @@ void main() {
           home: OfflineTilePreviewScreen(
             getCurrentPosition: () async => _testPosition(25.033, 121.5654),
             positionStream: () => streamController.stream,
-            loadShelters: () async => const [
+            loadShelterSites: () async => _sites(const [
               ShelterLocation(
                 name: '大安避難所',
                 latitude: 25.0268,
                 longitude: 121.539,
               ),
-            ],
+            ]),
             loadFacilities: () async => const [],
             loadAdminAreas: () async => _fakeAdminAreas(),
           ),
@@ -2500,7 +2508,7 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 // ~16 km west of 牡丹鄉 (22.14, 120.78)
                 ShelterLocation(
                   name: '恆春避難所1',
@@ -2512,7 +2520,7 @@ void main() {
                   latitude: 22.01,
                   longitude: 120.75,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -2581,13 +2589,13 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(25.033, 121.5654),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(
                   name: '測試避難所',
                   latitude: 25.0332,
                   longitude: 121.5654,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [
                 PublicFacilityLocation(
                   id: 'fire-1',
@@ -2725,14 +2733,14 @@ void main() {
             home: OfflineTilePreviewScreen(
               getCurrentPosition: () async => _testPosition(22.0, 120.5),
               positionStream: () => streamController.stream,
-              loadShelters: () async => const [
+              loadShelterSites: () async => _sites(const [
                 ShelterLocation(name: '遠方1', latitude: 22.15, longitude: 120.5),
                 ShelterLocation(
                   name: '遠方2',
                   latitude: 22.17,
                   longitude: 120.52,
                 ),
-              ],
+              ]),
               loadFacilities: () async => const [],
               loadAdminAreas: () async => _fakeAdminAreas(),
             ),
@@ -2805,13 +2813,13 @@ void main() {
           home: ShelterScreen(
             getCurrentPosition: () async => _testPosition(25.033, 121.5654),
             positionStream: () => streamController.stream,
-            loadShelters: () async => const [
+            loadShelterSites: () async => _sites(const [
               ShelterLocation(
                 name: '中心避難所',
                 latitude: 25.033,
                 longitude: 121.5654,
               ),
-            ],
+            ]),
             loadFacilities: () async => const [
               PublicFacilityLocation(
                 id: 'fire-1',
@@ -2870,6 +2878,274 @@ void main() {
             matching: find.byIcon(Icons.local_fire_department_rounded),
           ),
           findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('Stacked shelter sites (#170)', () {
+    testWidgets(
+      'stacked site shows one marker with badge 3 and opens list sheet while single site keeps detail sheet without badge',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+
+        final sites = groupSheltersIntoSites(const [
+          ShelterLocation(
+            name: '仁愛路大樓 A 棟',
+            latitude: 25.022,
+            longitude: 121.53895,
+          ),
+          ShelterLocation(
+            name: '仁愛路大樓 B 棟',
+            latitude: 25.022,
+            longitude: 121.53895,
+          ),
+          ShelterLocation(
+            name: '仁愛路大樓 C 棟',
+            latitude: 25.02204,
+            longitude: 121.53895,
+          ),
+          ShelterLocation(
+            name: '獨立單點避難所',
+            latitude: 25.022,
+            longitude: 121.54095,
+          ),
+        ]);
+        expect(sites, hasLength(2));
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.022, 121.53895),
+              positionStream: () => streamController.stream,
+              loadShelterSites: () async => sites,
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Header counts total members (4), while only 2 site markers render.
+        expect(find.text('目前位置 10 公里內避難所 4 處'), findsOneWidget);
+        final dragLayer = find.byKey(const ValueKey('offline-map-drag-layer'));
+        final shelterPins = find.descendant(
+          of: dragLayer,
+          matching: find.byIcon(Icons.location_on_rounded),
+        );
+        expect(shelterPins, findsNWidgets(2));
+
+        // Stacked site has badge '3'; single site has no badge.
+        final badge3 = find.byKey(const ValueKey('shelter-site-count-3'));
+        expect(badge3, findsOneWidget);
+        expect(find.descendant(of: badge3, matching: find.text('3')), findsOneWidget);
+        expect(find.byKey(const ValueKey('shelter-site-count-1')), findsNothing);
+
+        // Tap the stacked site -> highlights, zooms to L17, opens list sheet.
+        await tester.tap(badge3);
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('L17 /'), findsOneWidget);
+        expect(find.text('此地點有 3 處避難所'), findsOneWidget);
+        expect(find.text('仁愛路大樓 A 棟'), findsOneWidget);
+        expect(find.text('仁愛路大樓 B 棟'), findsOneWidget);
+        expect(find.text('仁愛路大樓 C 棟'), findsOneWidget);
+        expect(find.textContaining('距離目前位置 '), findsOneWidget);
+        expect(find.text('緯度 25.022000'), findsOneWidget);
+        expect(find.text('經度 121.538950'), findsOneWidget);
+
+        Navigator.of(tester.element(find.text('此地點有 3 處避難所'))).pop();
+        await tester.pumpAndSettle();
+
+        // Admin-area pin applies representative-point distance wording once in the list sheet.
+        shelterQueryCenterNotifier.value = const QueryCenter.pinned(
+          latitude: 25.02676,
+          longitude: 121.53895,
+          label: '臺北市 大安區',
+          source: QueryCenterSource.adminArea,
+          bounds: GeoBounds(
+            south: 25.00776,
+            north: 25.04546,
+            west: 121.52169,
+            east: 121.56595,
+          ),
+          representativeAreaName: '大安區',
+        );
+        await tester.pump();
+        await tester.pump();
+
+        // Tap the single-member site -> opens old detail sheet (no 「此地點有」 title).
+        final singlePin = find.byWidgetPredicate(
+          (widget) =>
+              widget is GestureDetector &&
+              widget.child is Icon &&
+              (widget.child! as Icon).icon == Icons.location_on_rounded,
+        );
+        expect(singlePin, findsOneWidget);
+        await tester.tap(singlePin);
+        await tester.pumpAndSettle();
+
+        expect(find.text('獨立單點避難所'), findsOneWidget);
+        expect(find.textContaining('此地點有 '), findsNothing);
+        expect(find.textContaining('距離查詢點約 '), findsOneWidget);
+        expect(find.textContaining('（以大安區代表點估算）'), findsOneWidget);
+        Navigator.of(tester.element(find.text('獨立單點避難所'))).pop();
+        await tester.pumpAndSettle();
+
+        // Tap stacked site under admin-area pin -> representative wording appears once.
+        await tester.tap(badge3);
+        await tester.pumpAndSettle();
+        expect(find.text('此地點有 3 處避難所'), findsOneWidget);
+        expect(find.textContaining('距離查詢點約 '), findsOneWidget);
+        expect(find.textContaining('（以大安區代表點估算）'), findsOneWidget);
+        expect(find.textContaining('距離目前位置 '), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'multi-member site shows 99+ badge above 99 and opens scrollable list sheet without overflow',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+
+        final sites = groupSheltersIntoSites([
+          for (var i = 0; i < 105; i++)
+            ShelterLocation(
+              name: '超大型大樓-$i',
+              latitude: 25.033,
+              longitude: 121.5654,
+            ),
+        ]);
+        expect(sites, hasLength(1));
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelterSites: () async => sites,
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final badge = find.byKey(const ValueKey('shelter-site-count-105'));
+        expect(badge, findsOneWidget);
+        expect(find.descendant(of: badge, matching: find.text('99+')), findsOneWidget);
+
+        await tester.tap(badge);
+        await tester.pumpAndSettle();
+
+        expect(find.text('此地點有 105 處避難所'), findsOneWidget);
+        expect(find.text('超大型大樓-0'), findsOneWidget);
+
+        // Scroll to the bottom item inside the sheet's ListView.
+        await tester.scrollUntilVisible(
+          find.text('超大型大樓-104'),
+          300,
+          scrollable: find.byType(Scrollable).last,
+        );
+        expect(find.text('超大型大樓-104'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'header counts total members while 150 cap and cap hint count sites',
+      (tester) async {
+        final streamController = StreamController<Position>.broadcast();
+        addTearDown(streamController.close);
+
+        // 1 stacked site of 50 members + 149 single sites = 150 sites, 199 members -> NOT truncated.
+        final atCapShelters = <ShelterLocation>[
+          for (var i = 0; i < 50; i++)
+            ShelterLocation(
+              name: '堆疊-$i',
+              latitude: 25.033,
+              longitude: 121.5654,
+            ),
+          for (var i = 1; i <= 149; i++)
+            ShelterLocation(
+              name: '單點-$i',
+              latitude: 25.033 + ((i % 15) - 7) * 0.00025 + 0.002,
+              longitude: 121.5654 + ((i ~/ 15) - 5) * 0.00025,
+            ),
+        ];
+        final atCapSites = groupSheltersIntoSites(atCapShelters);
+        expect(atCapSites, hasLength(150));
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              key: const ValueKey('at-cap-screen'),
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelterSites: () async => atCapSites,
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('目前位置 10 公里內避難所 199 處'), findsOneWidget);
+        expect(find.byKey(const ValueKey('shelter-cap-hint')), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+          findsNWidgets(150),
+        );
+
+        // Add 6 more single sites -> 156 sites, 205 members -> truncated at 150 sites.
+        final overCapSites = [
+          ...atCapSites,
+          for (var i = 0; i < 6; i++)
+            ShelterSite(
+              members: [
+                ShelterLocation(
+                  name: '超額-$i',
+                  latitude: 25.045 + i * 0.0003,
+                  longitude: 121.5654,
+                ),
+              ],
+            ),
+        ];
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              key: const ValueKey('over-cap-screen'),
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelterSites: () async => overCapSites,
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('目前位置 10 公里內避難所 205 處'), findsOneWidget);
+        expect(find.byKey(const ValueKey('shelter-cap-hint')), findsOneWidget);
+        expect(
+          find.text(
+            '顯示最近的 ${OfflineTilePreviewScreen.maxVisibleShelterSites} 個地點',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('offline-map-drag-layer')),
+            matching: find.byIcon(Icons.location_on_rounded),
+          ),
+          findsNWidgets(150),
         );
         expect(tester.takeException(), isNull);
       },
