@@ -43,6 +43,7 @@
 //   - mesh_supply_packets：Gateway 代傳的物資需求／捐贈，任何登入帳號都能建立，只有 Administrator 能讀與刪
 //   最關鍵的兩條是「gatewayUid 必須是寫入者自己」與「同一個 Packet ID 只能建立一次」（Gateway 靠它去重）。
 
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import {
@@ -89,7 +90,8 @@ before(async () => {
   testEnv = await initializeTestEnvironment({
     projectId: 'demo-cares',
     firestore: {
-      rules: readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8'),
+      // RULES_FILE 可指定另一份規則（例如 ../firestore.merged.rules），預設是 repo 的 firestore.rules。
+      rules: readFileSync(new URL(process.env.RULES_FILE ?? '../firestore.rules', import.meta.url), 'utf8'),
     },
   });
 });
@@ -142,6 +144,44 @@ beforeEach(async () => {
 const dbFor = (uid) => testEnv.authenticatedContext(uid).firestore();
 const anonDb = () => testEnv.unauthenticatedContext().firestore();
 
+// 繞過規則讀一份文件的內容（檢查寫入後的結果用）。withSecurityRulesDisabled 不會把回呼的回傳值
+// 傳回來，所以要用外層變數接。
+const readBypassingRules = async (path) => {
+  let data;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    data = (await getDoc(doc(ctx.firestore(), path))).data();
+  });
+  return data;
+};
+
+// supply_items 的需求／捐贈總量只能隨 supply_counted 標記一起加（docs/MESH_SUPPLY_PACKETS.md）。
+// 回傳一個寫好「建立標記＋加總量」的 batch，呼叫端決定要不要 commit；overrides 用來造錯誤的組合。
+const countBatch = (db, uid, {
+  exchangeId = '0123456789abcdef0123456789abcdef',
+  action = 'request',
+  itemId = 'water',
+  quantity = 7,
+  marker = {},
+  item = undefined,
+} = {}) => {
+  const batch = writeBatch(db);
+  batch.set(doc(db, `supply_counted/${exchangeId}`), {
+    exchangeId,
+    action,
+    itemId,
+    quantity,
+    countedBy: uid,
+    countedAt: serverTimestamp(),
+    ...marker,
+  });
+  const field = action === 'request' ? 'totalRequestedQty' : 'totalPledgedQty';
+  batch.update(doc(db, `supply_items/${itemId}`), item ?? {
+    [field]: increment(quantity),
+    lastExchangeId: exchangeId,
+  });
+  return batch;
+};
+
 describe('supply_items', () => {
   it('登入用戶可讀', async () => {
     await assertSucceeds(getDoc(doc(dbFor(BOB), 'supply_items/water')));
@@ -152,21 +192,37 @@ describe('supply_items', () => {
   });
 
   // ★ issue #34：共用型錄不可做擁有者比對，否則無法登記他人建立的物資。
-  it('★ 使用者可以在共用物資上累加需求與捐贈計數', async () => {
-    await assertSucceeds(
+  it('★ 使用者可以在共用物資上累加需求與捐贈計數（隨 supply_counted 標記）', async () => {
+    await assertSucceeds(countBatch(dbFor(BOB), BOB, { action: 'request', quantity: 5 }).commit());
+    await assertSucceeds(countBatch(dbFor(BOB), BOB, {
+      exchangeId: 'fedcba9876543210fedcba9876543210', action: 'offer', quantity: 3,
+    }).commit());
+    const item = await readBypassingRules('supply_items/water');
+    assert.equal(item.totalRequestedQty, 5);
+    assert.equal(item.totalPledgedQty, 3);
+  });
+
+  it('★ 沒有 supply_counted 標記不能直接加總量', async () => {
+    await assertFails(
+      updateDoc(doc(dbFor(BOB), 'supply_items/water'), { totalRequestedQty: increment(5) }),
+    );
+    await assertFails(
       updateDoc(doc(dbFor(BOB), 'supply_items/water'), {
         totalRequestedQty: increment(5),
-        totalPledgedQty: increment(3),
+        lastExchangeId: '0123456789abcdef0123456789abcdef',
       }),
     );
   });
 
   it('未登入不可更新計數', async () => {
-    await assertFails(
-      updateDoc(doc(anonDb(), 'supply_items/water'), {
-        totalPledgedQty: increment(5),
-      }),
-    );
+    await assertFails(countBatch(anonDb(), BOB).commit());
+  });
+
+  it('庫存仍可由登入帳號改為非負整數（沿用原規則）；Administrator 可直接校正總量', async () => {
+    await assertSucceeds(updateDoc(doc(dbFor(BOB), 'supply_items/water'), { inventoryQty: 480 }));
+    await assertFails(updateDoc(doc(dbFor(BOB), 'supply_items/water'), { inventoryQty: -1 }));
+    await assertFails(updateDoc(doc(dbFor(BOB), 'supply_items/water'), { totalRequestedQty: 3 }));
+    await assertSucceeds(updateDoc(doc(dbFor(ADMIN), 'supply_items/water'), { totalRequestedQty: 3 }));
   });
 
   it('不可竄改 name', async () => {
@@ -174,12 +230,13 @@ describe('supply_items', () => {
   });
 
   it('不可在更新計數時夾帶型錄欄位', async () => {
-    await assertFails(
-      updateDoc(doc(dbFor(BOB), 'supply_items/water'), {
-        totalPledgedQty: increment(1),
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      item: {
+        totalRequestedQty: increment(7),
+        lastExchangeId: '0123456789abcdef0123456789abcdef',
         category: '衣物',
-      }),
-    );
+      },
+    }).commit());
   });
 
   it('計數不可設為負數或非整數', async () => {
@@ -440,10 +497,15 @@ describe('pledges', () => {
 
 // 對應 supply_screen.dart 的 batch commit，保證紀錄與共用計數可原子寫入。
 describe('物資申請與認領批次流程（supply_screen.dart）', () => {
-  it('申請：建立 supply_requests + 累加 totalRequestedQty', async () => {
+  // 申請者本人分兩個 batch 寫：紀錄一個、「標記＋加總量」一個。紀錄 ID 是 UUID，
+  // 標記 ID 是同一個 UUID 去掉連字號（也是 mesh 封包的 exchangeId）。
+  const REQUEST_ID = '0266794f-8eab-4135-8076-b4ea1855e1f2';
+  const EXCHANGE_ID = REQUEST_ID.replaceAll('-', '');
+  const waterTotals = () => readBypassingRules('supply_items/water');
+
+  it('申請：建立 supply_requests，再以標記累加 totalRequestedQty', async () => {
     const db = dbFor(BOB);
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'supply_requests/request-bob'), {
+    await assertSucceeds(setDoc(doc(db, `supply_requests/${REQUEST_ID}`), {
       userId: BOB,
       userName: 'Bob',
       itemId: 'water',
@@ -452,17 +514,14 @@ describe('物資申請與認領批次流程（supply_screen.dart）', () => {
       quantity: 7,
       status: 'pending',
       createdAt: serverTimestamp(),
-    });
-    batch.update(doc(db, 'supply_items/water'), {
-      totalRequestedQty: increment(7),
-    });
-    await assertSucceeds(batch.commit());
+    }));
+    await assertSucceeds(countBatch(db, BOB, { exchangeId: EXCHANGE_ID, quantity: 7 }).commit());
+    assert.equal((await waterTotals()).totalRequestedQty, 7);
   });
 
-  it('認領：建立 supply_pledges + 累加他人建立物資的 totalPledgedQty', async () => {
+  it('認領：建立 supply_pledges，再以標記累加他人建立物資的 totalPledgedQty', async () => {
     const db = dbFor(BOB);
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'supply_pledges/pledge-bob'), {
+    await assertSucceeds(setDoc(doc(db, 'supply_pledges/pledge-bob'), {
       userId: BOB,
       userName: 'Bob',
       itemId: 'water',
@@ -471,11 +530,88 @@ describe('物資申請與認領批次流程（supply_screen.dart）', () => {
       qty: 7,
       status: 'pledged',
       pledgedAt: serverTimestamp(),
-    });
-    batch.update(doc(db, 'supply_items/water'), {
-      totalPledgedQty: increment(7),
-    });
-    await assertSucceeds(batch.commit());
+    }));
+    await assertSucceeds(countBatch(db, BOB, { exchangeId: EXCHANGE_ID, action: 'offer', quantity: 7 }).commit());
+    assert.equal((await waterTotals()).totalPledgedQty, 7);
+  });
+
+  it('★ Gateway 先計過，申請者本人之後連上網：紀錄寫得進去，總量不會重複加', async () => {
+    await assertSucceeds(countBatch(dbFor(CAROL), CAROL, { exchangeId: EXCHANGE_ID, quantity: 7 }).commit());
+
+    const db = dbFor(BOB);
+    await assertSucceeds(setDoc(doc(db, `supply_requests/${REQUEST_ID}`), {
+      userId: BOB,
+      userName: 'Bob',
+      itemId: 'water',
+      itemName: '礦泉水',
+      unit: '瓶',
+      quantity: 7,
+      status: 'pending',
+      createdAt: serverTimestamp(),
+    }));
+    await assertFails(countBatch(db, BOB, { exchangeId: EXCHANGE_ID, quantity: 7 }).commit());
+    assert.equal((await waterTotals()).totalRequestedQty, 7);
+  });
+});
+
+describe('supply_counted（每筆物資申請／捐贈只計入總量一次）', () => {
+  const EXCHANGE_ID = '0123456789abcdef0123456789abcdef';
+  const marker = (db) => doc(db, `supply_counted/${EXCHANGE_ID}`);
+  const waterTotals = () => readBypassingRules('supply_items/water');
+
+  it('★ 本人與 Gateway 都能計；同一個 exchangeId 第二次一律被擋，總量只加一次', async () => {
+    await assertSucceeds(countBatch(dbFor(BOB), BOB).commit());
+    await assertFails(countBatch(dbFor(CAROL), CAROL).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB).commit());
+    assert.equal((await waterTotals()).totalRequestedQty, 7);
+  });
+
+  it('★ 標記與加總量必須在同一個 batch：只建標記不加數會被擋', async () => {
+    await assertFails(setDoc(marker(dbFor(BOB)), {
+      exchangeId: EXCHANGE_ID,
+      action: 'request',
+      itemId: 'water',
+      quantity: 7,
+      countedBy: BOB,
+      countedAt: serverTimestamp(),
+    }));
+  });
+
+  it('★ 加的數量必須等於標記上的數量，且加在對應的欄位', async () => {
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      item: { totalRequestedQty: increment(70), lastExchangeId: EXCHANGE_ID },
+    }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      item: { totalPledgedQty: increment(7), lastExchangeId: EXCHANGE_ID },
+    }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      item: { totalRequestedQty: increment(7), totalPledgedQty: increment(1), lastExchangeId: EXCHANGE_ID },
+    }).commit());
+  });
+
+  it('標記上的物資必須存在於型錄', async () => {
+    await assertFails(countBatch(dbFor(BOB), BOB, { itemId: 'not-in-catalog' }).commit());
+  });
+
+  it('格式不對被擋：exchangeId、action、數量、countedBy、countedAt、多餘欄位', async () => {
+    await assertFails(countBatch(dbFor(BOB), BOB, { exchangeId: 'ABC' }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { exchangeId: 'fedcba9876543210fedcba9876543210' } }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { action: 'cancel' } }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { quantity: 0 }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { countedBy: ALICE } }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { countedAt: Timestamp.now() } }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { userName: 'Bob' } }).commit());
+  });
+
+  it('只有 Administrator 讀得到、刪得掉；建立後任何人都不能改', async () => {
+    await assertSucceeds(countBatch(dbFor(BOB), BOB).commit());
+    await assertFails(getDoc(marker(dbFor(BOB))));
+    await assertFails(getDoc(marker(dbFor(CAROL))));
+    await assertSucceeds(getDoc(marker(dbFor(ADMIN))));
+    await assertFails(updateDoc(marker(dbFor(BOB)), { quantity: 70 }));
+    await assertFails(updateDoc(marker(dbFor(ADMIN)), { quantity: 70 }));
+    await assertFails(deleteDoc(marker(dbFor(BOB))));
+    await assertSucceeds(deleteDoc(marker(dbFor(ADMIN))));
   });
 });
 

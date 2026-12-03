@@ -154,14 +154,11 @@ class _SupplyScreenState extends State<SupplyScreen>
       exchangeId: SupplyExchangePacket.exchangeIdFromUuid(request.requestId),
       item: item,
       qty: qty,
+      countedBy: user.id,
       cloudWrite: (batch) {
         batch.set(
           FirebaseFirestore.instance.collection('supply_requests').doc(request.requestId),
           request.toMap(),
-        );
-        batch.update(
-          FirebaseFirestore.instance.collection('supply_items').doc(item.id),
-          {'totalRequestedQty': FieldValue.increment(qty)},
         );
       },
     );
@@ -186,14 +183,11 @@ class _SupplyScreenState extends State<SupplyScreen>
       exchangeId: SupplyExchangePacket.exchangeIdFromUuid(pledge.pledgeId),
       item: item,
       qty: qty,
+      countedBy: user.id,
       cloudWrite: (batch) {
         batch.set(
           FirebaseFirestore.instance.collection('supply_pledges').doc(pledge.pledgeId),
           pledge.toMap(),
-        );
-        batch.update(
-          FirebaseFirestore.instance.collection('supply_items').doc(item.id),
-          {'totalPledgedQty': FieldValue.increment(qty)},
         );
       },
     );
@@ -209,11 +203,15 @@ class _SupplyScreenState extends State<SupplyScreen>
     return user;
   }
 
+  /// [cloudWrite] 只寫本人的紀錄（`supply_requests`／`supply_pledges`）。型錄總量另外由
+  /// [_countOnce] 加：同一筆可能已經被收到 mesh 封包的 Gateway 先計過，兩者分開，紀錄才不會
+  /// 因為「已計過」而跟著被擋下。
   Future<SupplyDelivery> _deliver({
     required String action,
     required String exchangeId,
     required SupplyItem item,
     required int qty,
+    required String countedBy,
     required void Function(WriteBatch batch) cloudWrite,
   }) async {
     String? broadcastFailure;
@@ -242,10 +240,13 @@ class _SupplyScreenState extends State<SupplyScreen>
     var uploadQueued = false;
     final batch = FirebaseFirestore.instance.batch();
     cloudWrite(batch);
+    // 紀錄先送、總量後送：Firestore 依呼叫順序送出同一支手機的寫入，離線佇列也一樣。
+    final recorded = batch.commit();
+    _countOnce(action: action, exchangeId: exchangeId, item: item, qty: qty, countedBy: countedBy);
     try {
       // Firestore 的寫入要等伺服器確認才完成，離線時永遠不會完成（資料已進本機佇列，恢復連線
       // 後會自動送出）。等一小段時間就放手，不讓畫面卡在轉圈。
-      await batch.commit().timeout(_cloudWriteTimeout);
+      await recorded.timeout(_cloudWriteTimeout);
     } on TimeoutException {
       uploadQueued = true;
     } on FirebaseException catch (e) {
@@ -261,6 +262,41 @@ class _SupplyScreenState extends State<SupplyScreen>
   }
 
   static const _cloudWriteTimeout = Duration(seconds: 8);
+
+  /// 把這筆申請／捐贈計入型錄總量，每個 [exchangeId] 只計一次（firestore.rules 的 supply_counted）。
+  ///
+  /// 一個 batch：建立 `supply_counted/{exchangeId}` 標記，並把 `supply_items/{itemId}` 的需求量或
+  /// 承諾量加上 [qty]。這筆若已經被代傳的 Gateway 計過（本人離線、封包先經 mesh 到了有網路的
+  /// 手機），標記已存在，規則擋下整個 batch：那是正確結果，不是錯誤。離線時進本機佇列，不等它。
+  void _countOnce({
+    required String action,
+    required String exchangeId,
+    required SupplyItem item,
+    required int qty,
+    required String countedBy,
+  }) {
+    final db = FirebaseFirestore.instance;
+    final batch = db.batch()
+      ..set(db.collection('supply_counted').doc(exchangeId), {
+        'exchangeId': exchangeId,
+        'action': action,
+        'itemId': item.id,
+        'quantity': qty,
+        'countedBy': countedBy,
+        'countedAt': FieldValue.serverTimestamp(),
+      })
+      ..update(db.collection('supply_items').doc(item.id), {
+        action == 'request' ? 'totalRequestedQty' : 'totalPledgedQty': FieldValue.increment(qty),
+        'lastExchangeId': exchangeId,
+      });
+    unawaited(batch.commit().catchError((Object e) {
+      if (e is FirebaseException && e.code == 'permission-denied') {
+        debugPrint('Supply $exchangeId already counted (by a Gateway or an earlier send)');
+      } else {
+        debugPrint('Supply $exchangeId count failed: $e');
+      }
+    }));
+  }
 
   void _showSubmissionResult(SupplyDelivery delivery, {required String success}) {
     if (!mounted) return;
