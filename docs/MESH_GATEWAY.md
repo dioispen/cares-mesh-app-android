@@ -1,14 +1,13 @@
 # Mesh Gateway 規格
 
 > 狀態：已實作（#108–#113、#160–#163、#165–#166），待實機驗收（第 10 節）與管理後台實作回填。實作與草案不同之處已併入本文。
-> 決策紀錄：[ADR-0008](adr/0008-broadcast-tier-carries-precise-location.md)（Broadcast Tier 帶精確座標，取代 geohash-6）、[ADR-0009](adr/0009-gateway-uploads-broadcast-tier-from-kotlin.md)（Gateway 由 Kotlin 寫 Firestore）、[ADR-0015](adr/0015-health-report-carries-admin-envelope.md)（Health Report 帶 Admin Envelope、`schemaVersion` 3、上傳收據、mesh 任務進度與管理後台回填）。
+> 決策紀錄：[ADR-0008](adr/0008-broadcast-tier-carries-precise-location.md)（Broadcast Tier 帶精確座標，取代 geohash-6）、[ADR-0009](adr/0009-gateway-uploads-broadcast-tier-from-kotlin.md)（Gateway 由 Kotlin 寫 Firestore）、[ADR-0015](adr/0015-health-report-carries-admin-envelope.md)（Health Report 帶 Admin Envelope、`schemaVersion` 3、mesh 任務進度、管理後台回填，以及 Reporter 連回網路照常上傳）。
 > 前提：ADR-0003（分層揭露）、ADR-0004（SOS 是 Health Report 上的標記）、ADR-0005（Detail／Sensitive Tier）、ADR-0006（驗簽 key 快取）、ADR-0007（狀況調查分層）、ADR-0010（互助任務合併）、ADR-0011（管理後台金鑰處理）、ADR-0012（成立中的回報重發）。
 > 領域語彙見 [GLOSSARY.md](../GLOSSARY.md)；本文用到 **Gateway**、**Administrator** 與 **Admin Envelope**。
-> 規劃中的變更：[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 7.3、7.4 節（Gateway 已代傳時，Reporter 連回網路不補送）須等管理後台依第 8 節完成回填上線後才合併。其餘回填規則與介面契約已併入本文。
 
 ## 1. 目標與範圍
 
-**目標**：整段期間都沒有網路的 Reporter，其 Health Report（Broadcast Tier 與原樣的 Admin Envelope）經 mesh 到達任何一支已登入、有網路的手機後，由 Gateway 寫進 Firestore（`mesh_reports` 與 `mesh_report_receipts`），讓管理後台能以**村里、收容避難所的層級**統計各區有多少人需要協助、解開 Admin Envelope 辨識 Reporter，並派人前往個別的 Reporter（ADR-0008、ADR-0015）。
+**目標**：整段期間都沒有網路的 Reporter，其 Health Report（Broadcast Tier 與原樣的 Admin Envelope）經 mesh 到達任何一支已登入、有網路的手機後，由 Gateway 寫進 Firestore 的 `mesh_reports`，讓管理後台能以**村里、收容避難所的層級**統計各區有多少人需要協助、解開 Admin Envelope 辨識 Reporter，並派人前往個別的 Reporter（ADR-0008、ADR-0015）。
 
 **消費端**：另一組開發的 Flutter Web 管理後台，以 Administrator 帳號讀 Firestore。介面契約見[第 8 節](#8-給管理後台的介面契約)。
 
@@ -34,12 +33,15 @@ mesh：flood（TTL 7，ADR-0014）或 gossip sync 補送（TTL 0，2 小時內�
 Gateway G（已登入、gateway 開啟）
   MessageHandler.handleHealthReport ── 驗證通過、可解碼、非實驗 Handle
   │
-  ├─ 有網路 ──► batch：set mesh_reports/{reporterHandle}（含 adminEnvelope）
-  │                    ＋ set mesh_report_receipts/{reporterHandle}
-  └─ 沒網路 ──► 記憶體暫存（每個 Handle 最新一份，≤ 2 小時）── 網路恢復 ──► batch set
+  ├─ 有網路 ──► set mesh_reports/{reporterHandle}（含 adminEnvelope）
+  └─ 沒網路 ──► 記憶體暫存（每個 Handle 最新一份，≤ 2 小時）── 網路恢復 ──► set
 
 Reporter（曾經有網路、已登入）
   └─ App 啟動 ──► set reporter_handles/{uid}/installations/{reporterHandle}
+
+Reporter A 連回網路
+  └─ 離線佇列照常送出 health_reports/{uid}、health_report_sensitive/{uid}
+     （與回填寫的是同一份文件，ADMIN_ENVELOPE_V1.md 第 7.3 節）
 
 Rescuer（只在 mesh 上看到 A，已登入）
   └─ 接下／放棄／完成任務 ──► set mesh_reports/{reporterHandle}/task/current
@@ -114,18 +116,7 @@ Reporter 本人登記「這次安裝的 Handle 屬於我」。一個帳號可以
 
 登出時不刪除。
 
-### 5.4 `mesh_report_receipts/{reporterHandle}`
-
-Gateway 寫入 `mesh_reports/{handle}` 時在同一個 batch 留下的收據，讓沒有網路的 Reporter 連回網路後知道已經有人代傳、不必補送（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 7.4、9.2 節）。
-
-刻意**不放 `gatewayUid`**：讀得到這份文件的人，只要冒領了 Handle 就能讀，不能讓他因此知道哪些帳號曾在那位 Reporter 附近（ADR-0015）。
-
-| 欄位 | 型別 | 說明 |
-|---|---|---|
-| `reporterHandle` | string | 與文件 ID 相同 |
-| `reportTime` | timestamp | 與同一個 batch 寫入的 `mesh_reports/{handle}.reportTime` 相同 |
-
-### 5.5 `mesh_reports/{reporterHandle}/task/current`
+### 5.4 `mesh_reports/{reporterHandle}/task/current`
 
 Rescuer 接下、完成或放棄只在 mesh 上看到的 Mutual-aid Task 時寫入的進度，讓 Administrator 知道已有人前往並在回填 `health_reports` 時一併帶入（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 11 節）。只有 Administrator 讀得到。
 
@@ -136,9 +127,9 @@ Rescuer 接下、完成或放棄只在 mesh 上看到的 Mutual-aid Task 時寫�
 | `reportTime` | timestamp | 這份進度對應的 Health Report 回報時間 |
 | `updatedAt` | timestamp | 伺服器時間 |
 
-### 5.6 `mesh_backfills/{reporterHandle}`
+### 5.5 `mesh_backfills/{reporterHandle}`
 
-管理後台處理過哪些 `mesh_reports` 以及結果，避免重複處理並留存稽核紀錄（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 9.4 節）。只有 Administrator 能讀寫與刪除。
+管理後台處理過哪些 `mesh_reports` 以及結果，避免重複處理並留存稽核紀錄（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 9.3 節）。只有 Administrator 能讀寫與刪除。
 
 | 欄位 | 型別 | 說明 |
 |---|---|---|
@@ -174,20 +165,6 @@ match /mesh_reports/{handle} {
     allow create: if validMeshTask() && newStatus() == 'accepted' && newHelper() == request.auth.uid;
     allow update: if validMeshTask() && /* 同 reportTime 狀態機，或較新 reportTime 接下 */;
   }
-}
-
-match /mesh_report_receipts/{handle} {
-  allow read: if isAdmin()
-              || (request.auth != null
-                  && exists(/databases/$(database)/documents/reporter_handles/$(request.auth.uid)/installations/$(handle)));
-  allow create, update: if request.auth != null
-              && request.resource.data.keys().hasAll(['reporterHandle', 'reportTime'])
-              && request.resource.data.keys().hasOnly(['reporterHandle', 'reportTime'])
-              && handle.matches('^[0-9a-f]{12}$')
-              && handle == request.resource.data.reporterHandle
-              && request.resource.data.reportTime
-                   == getAfter(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime;
-  allow delete: if isAdmin();
 }
 
 match /mesh_backfills/{handle} {
@@ -228,16 +205,10 @@ match /{path=**}/installations/{handle} {
 - `rawPacket` 是 bytes 且不超過 1 KB；`announcement` 為 null 或不超過 1 KB 的 bytes。
 - `adminEnvelope` 是 bytes 且長度恰好等於 369。
 
-`mesh_report_receipts/{handle}`：
-
-- 讀：Administrator，或已於 `reporter_handles/{自己的 uid}/installations/{handle}` 登記該 Handle 的本人。
-- 寫（create／update）：任何登入帳號，鍵恰好是 `reporterHandle` 與 `reportTime`（不含 `gatewayUid`），`handle` 符合 `^[0-9a-f]{12}$` 且等於 `reporterHandle`，且 `reportTime` 等於同一個 batch 寫入後的 `mesh_reports/{handle}.reportTime`（以 `getAfter` 檢查）。因為 `mesh_reports` 只能往新的方向更新，收據也就只會往前走。
-- 刪：只有 Administrator。
-
 `mesh_backfills/{handle}`：
 
 - 讀、寫（create／update）、刪：只有 Administrator。
-- `validMeshBackfill(handle)`：`handle` 符合 `^[0-9a-f]{12}$`；鍵恰好是 5.6 列出的 5 個；`reportTime` 是 timestamp；`outcome` 屬於 7 個合法值之一；`uid` 為 string 或 null；`processedAt == request.time`；`processedBy == request.auth.uid`。
+- `validMeshBackfill(handle)`：`handle` 符合 `^[0-9a-f]{12}$`；鍵恰好是 5.5 列出的 5 個；`reportTime` 是 timestamp；`outcome` 屬於 7 個合法值之一；`uid` 為 string 或 null；`processedAt == request.time`；`processedBy == request.auth.uid`。
 
 `health_reports/{docId}` 與 `health_report_sensitive/{uid}` 的 Administrator 回填權限：
 
@@ -295,11 +266,11 @@ match /{path=**}/installations/{handle} {
 
 ### 7.5 寫入與去重
 
-- 用一個 `WriteBatch` 同時 `set`（整份覆寫，不 merge）兩份文件：`mesh_reports/{reporterHandle}`（`schemaVersion` 3，含原樣的 `adminEnvelope`，`uploadedAt` 用 `FieldValue.serverTimestamp()`）與 `mesh_report_receipts/{reporterHandle}`（`reporterHandle` 與相同的 `reportTime`）。兩筆一起成功或一起失敗。
+- 用 `set`（整份覆寫，不 merge）寫 `mesh_reports/{reporterHandle}`：`schemaVersion` 3，含原樣的 `adminEnvelope`，`uploadedAt` 用 `FieldValue.serverTimestamp()`。
 - **成功**：記下該 Handle 的 `reportTime`，從暫存移除。
 - **`PERMISSION_DENIED`**：最可能是其他 gateway 已寫入同一份或更新的回報（規則要求嚴格遞增），**視同成功**處理：記下 `reportTime`、從暫存移除。同時記一筆 log，方便排查是否為欄位或規則錯誤。
 - **`UNAVAILABLE` 等暫時性錯誤**：留在暫存，等下一次網路事件再試。`PERMISSION_DENIED` 以外的錯誤都算暫時性；寫入 30 秒沒有得到伺服器確認也算（Firestore 的寫入要等伺服器確認才完成，斷線時會一直等下去）。即時上傳失敗的回報同樣進暫存。
-- 不先讀再寫，以節省 Spark 方案每天 50,000 次讀取的額度。寫入額度為每天 20,000 次；每次上傳是一個含兩筆寫入的 batch（`mesh_reports` 與收據）。舉著 SOS 或受傷的 Health Report 會由 Reporter 的裝置每 30 分鐘重發（ADR-0012），但重發不改 `reportTime`，7.3 的條件 4 會把它略過，不會多寫一次；寫入量仍取決於使用者送出新回報的次數，加上本機去重，量級在額度之內。
+- 不先讀再寫，以節省 Spark 方案每天 50,000 次讀取的額度。寫入額度為每天 20,000 次，每次上傳寫一筆。舉著 SOS 或受傷的 Health Report 會由 Reporter 的裝置每 30 分鐘重發（ADR-0012），但重發不改 `reportTime`，7.3 的條件 4 會把它略過，不會多寫一次；寫入量仍取決於使用者送出新回報的次數，加上本機去重，量級在額度之內。
 - 「已上傳過的最新 `reportTime`」只放記憶體；service 重啟後重傳一次會被規則拒絕並視同成功，不影響正確性。
 - 寫到一半斷線的那一筆可能留在 Firestore SDK 的磁碟佇列裡（ADR-0009 已接受）。
 
@@ -328,7 +299,7 @@ match /{path=**}/installations/{handle} {
 
 - **登入**：使用 Administrator 帳號。由專案管理者在 Firebase console（或 Admin SDK）建立 `admins/{你的 uid}` 文件（內容不限）。一般帳號與 Verified Rescuer 都讀不到下列 Gateway 資料。
 - **讀寫範圍**：
-  - 可讀、可刪：`mesh_reports/{handle}`、`mesh_reports/{handle}/task/current`、`mesh_report_receipts/{handle}`、`reporter_handles/{uid}/installations/{handle}`（含 collection group `installations`）。
+  - 可讀、可刪：`mesh_reports/{handle}`、`mesh_reports/{handle}/task/current`、`reporter_handles/{uid}/installations/{handle}`（含 collection group `installations`）。
   - 可讀、可寫、可刪：`mesh_backfills/{handle}`。
   - 可讀：`health_reports/{uid}`（所有登入帳號皆可讀）。
   - **回填寫入**：可 create／update `health_reports/{uid}` 與 `health_report_sensitive/{uid}`，條件是 `reporterId == 文件 ID`、鍵名符合白名單、文字欄位不超過 UTF-8 位元組上限（見 8.3）。**規則仍不開放 Administrator 讀取 `health_report_sensitive`**——回填用不到，Administrator 要看的 Detail Tier 與 Sensitive Tier 內容都在 `adminEnvelope` 裡（ADR-0005、ADR-0015）。Administrator 也不能刪除這兩份文件。
@@ -508,28 +479,30 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 
 - **`schemaVersion` 3（有 Admin Envelope）**：**改以解出的 `uid` 為準**。已回填（`backfilled` 或 `backend_newer`）的回報直接以 `health_reports/{uid}` 為單一來源；未回填（如 `unregistered`）時仍以 `uid` 與 `health_reports` 對應，取時間較新的一份。
 - **`schemaVersion` 2 舊文件（或 `no_key`／`no_account`／`bad_envelope` 等未解出 `uid` 的文件）**：沿用 `installations` collection group 查詢（`where reporterHandle == handle`，需於 console 建立 `installations.reporterHandle` 的 collection group 單一欄位索引），從路徑上層取出 `uid`。多個 `uid` 宣稱同一個 Handle 時以 `registeredAt` 最新且 `signingPublicKey` 與 `rawPacket` 相符者為準；都找不到時當作匿名回報計算。
+- **Reporter 連回網路會自己上傳**：回填之後，Reporter 連回網路時照常寫入同一份 `health_reports/{uid}` 與 `health_report_sensitive/{uid}`，內容與回填相同，`reportTime` 多了毫秒。本人的寫入若先到，回填時記為 `backend_newer`（8.5 步驟 5）。兩種順序都不會多出文件。
 - 比較兩份回報時間時，`health_reports.reportTime` 是 ISO-8601 字串、`mesh_reports.reportTime` 是 Timestamp，先轉成 UTC 時間點再比。兩邊的 `lat`／`lng`（四捨五入到 1e-7 度）、`reportTime`（比到秒）、`status` 與 `sos` 都相同時，是同一份 Health Report，App 的 Mutual-aid Task 也這樣合併（ADR-0010）。
 
 ### 8.7 信任程度、刪除與計數限制
 
 - **信任程度**：`mesh_reports` 本身仍**未經伺服器驗簽**，任何登入帳號都能寫入假資料或用「安全」蓋掉真的 SOS，異常時可用 `gatewayUid` 追查寫入者。回填流程透過步驟 3–4 的登記核對與 Ed25519 驗簽，確保未簽章或冒充他人 `uid` 的資料寫不進 `health_reports` 與 `health_report_sensitive`。
-- **刪除**：App 不會刪除任何 `mesh_reports`、`task/current`、`mesh_report_receipts` 或 `mesh_backfills`。災害結束後由 Administrator 一併清空（規則只允許 Administrator 刪除）。
-- **計數限制**：一個 Handle 代表一次 App 安裝，不是一個人。共用手機的人會算成一人，沒有手機的人不會出現，重裝 App 的人會算成兩人。座標是精確位置，可直接對應到村里與收容所。沒有 Administrator 開著後台時不會回填，網路上的 Rescuer 要等到有人處理（ADR-0015）。
+- **刪除**：App 不會刪除任何 `mesh_reports`、`task/current` 或 `mesh_backfills`。災害結束後由 Administrator 一併清空（規則只允許 Administrator 刪除）。
+- **計數限制**：一個 Handle 代表一次 App 安裝，不是一個人。共用手機的人會算成一人，沒有手機的人不會出現，重裝 App 的人會算成兩人。座標是精確位置，可直接對應到村里與收容所。沒有 Administrator 開著後台時不會回填：整段期間都沒有網路的 Reporter，網路上的 Rescuer 要等到有人處理（ADR-0015）；Reporter 連回網路後會自己上傳。
 
 ## 9. 已知限制
 
 | 限制 | 影響 | 日後處理方式 |
 |---|---|---|
-| 伺服器端不驗簽 | 任何人可寫假的 `mesh_reports` 或用「安全」蓋掉真的 SOS；回填會在後台驗簽擋下冒充寫入 `health_reports`，但擋不住假的 `mesh_reports` 與收據 | 伺服器端驗簽（需 Blaze 方案／Cloud Functions，ADR-0009） |
-| 回填要有 Administrator 開著後台 | Gateway 代傳、本人不補送時，網路上的 Rescuer 要等管理後台回填才看得到 | 伺服器端處理（需 Blaze 方案，ADR-0015） |
-| 偽造的收據 | 有人用真實 Handle 與 `reportTime` 寫假的 `mesh_reports` 與收據，本人就不補送，假的 Admin Envelope 又過不了後台驗證，回報到不了後端直到 Reporter 再送一份 | 伺服器端驗簽（ADR-0009、ADR-0015） |
+| 伺服器端不驗簽 | 任何人可寫假的 `mesh_reports` 或用「安全」蓋掉真的 SOS；回填會在後台驗簽擋下冒充寫入 `health_reports`，但擋不住假的 `mesh_reports` | 伺服器端驗簽（需 Blaze 方案／Cloud Functions，ADR-0009） |
+| 回填要有 Administrator 開著後台 | 整段期間都沒有網路的 Reporter，網路上的 Rescuer 要等管理後台回填才看得到；本人連回網路就自己上傳 | 伺服器端處理（需 Blaze 方案，ADR-0015） |
 | 私鑰外洩 | 所有仍在手機暫存或 `mesh_reports` 裡、用該私鑰加密的 Admin Envelope 都解得開，沒有前向保密 | 換 `keyId` 發新版 App、災後清空 `mesh_reports`（ADR-0015） |
 | Administrator 能寫任何人的 `health_reports`／`health_report_sensitive` | 規則無法確認寫入內容確實來自 Admin Envelope；`mesh_backfills` 的稽核紀錄靠後台自律 | 伺服器端回填（ADR-0015） |
-| 未登記 Handle 的 Reporter 無法回填 | 後台記為 `unregistered`；本人連回網路時會自己上傳（ADMIN_ENVELOPE_V1.md 7.4 第 2 步） | — |
+| 未登記 Handle 的 Reporter 無法回填 | 後台記為 `unregistered`；本人連回網路時會自己上傳（ADMIN_ENVELOPE_V1.md 第 7.3 節） | — |
 | 頻寬約加倍 | 每份 Health Report 補齊後從 256 變 512 bytes | 由實驗量測（ADR-0015） |
 | 既有的長資料被截斷 | 超過 UTF-8 上限的個人檔案／補充說明在字元邊界截斷後寫進 mesh 與後端 | 使用者編輯個人檔案時縮短（ADR-0015） |
 | 離線時接下同一筆 mesh 任務 | 兩位 Rescuer 都在離線時寫 `task/current`，後到者被規則擋下 | — |
-| Handle 冒領 | 攻擊者把聽到的 Handle 登記在自己 uid 底下（回填驗簽會擋下冒領者拿假資料寫進他人文件，但冒領者可讀到 `mesh_report_receipts`） | 比對 `signingPublicKey`；長期改用自我認證的 Reporter Handle（ADR-0006） |
+| 回填之後才送到的 mesh 任務進度 | 回填只在當下讀一次 `task/current`。離線的 Rescuer 連回網路前回填已經發生時，他的進度只留在 `task/current`，`health_reports` 停在 `waiting` | Rescuer 的 App 在合併時把自己的進度寫回 `health_reports`（ADMIN_ENVELOPE_V1.md 第 14 節第 6 項） |
+| Reporter 的寫入蓋掉或略過 mesh 任務進度 | Reporter 離線時的寫入在送出當下就決定要不要重置為 `waiting`：回填已帶入進度時，後到的本人寫入會蓋回 `waiting`；本人寫入先到時，回填記為 `backend_newer`，`task/current` 的進度不會帶入 | 同上 |
+| Handle 冒領 | 攻擊者把聽到的 Handle 登記在自己 uid 底下（回填驗簽會擋下冒領者拿假資料寫進他人文件） | 比對 `signingPublicKey`；長期改用自我認證的 Reporter Handle（ADR-0006） |
 | 管理員可推得 gateway 的大略位置 | 即時 flood 收到的回報，`gatewayUid` 代表該帳號當時在附近 | 預設開啟、可關閉、隱私政策揭露 |
 | 寫到一半斷線的那一筆會落在磁碟佇列 | 短暫違反「只放記憶體」。逾時的那一筆之後再補傳，SDK 佇列裡就有同一份文件的兩次寫入；先到的生效，後到的被規則拒絕 | 若不可接受，改用 REST 寫入（ADR-0009 Considered Options） |
 | Gateway 跟著前景服務 | 使用者關閉「背景執行」時前景服務不會啟動，mesh 只在 App 畫面裡跑，這時沒有 Gateway；設定頁的開關仍顯示開啟 | 若要在畫面裡也代傳，改由 mesh 啟動處建立 Gateway |
@@ -550,7 +523,7 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
   - 網路恢復時補傳。
   - 成功與 `PERMISSION_DENIED` 都會記下 `reportTime` 並移出暫存；暫時性錯誤保留在暫存。
   - 關閉設定或登出時不上傳、不暫存。
-  - `FirestoreMeshReportUploader` 以單一 `WriteBatch` 同時寫入 `mesh_reports`（`schemaVersion` 3、含原樣 `adminEnvelope`）與 `mesh_report_receipts`。
+  - `FirestoreMeshReportUploader` 只寫 `mesh_reports`（`schemaVersion` 3、含原樣 `adminEnvelope`）。
 
 **Python 工具與向量測試**（`tools/admin-envelope/`）
 
@@ -572,7 +545,6 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
   - 多餘欄位、`status` 非法、`安全` 帶 SOS、`未宣告` 不帶 SOS、只有一個座標或座標超出範圍、`schemaVersion` 不是 3、`adminEnvelope` 長度不是 369、`reportTime` 太新或太舊，都被擋。
   - update 時 `reportTime` 沒有嚴格遞增被擋。
 - `mesh_reports/{handle}/task/current`：只有 Administrator 能讀能刪；狀態機、冒名、搶別人進行中的任務都被擋。
-- `mesh_report_receipts`：與同一個 batch 的 `mesh_reports` 不一致被擋；單獨寫入舊的或不一致的 `reportTime` 被擋；登記了 Handle 的本人與 Administrator 讀得到，其他人讀不到。
 - `health_reports`／`health_report_sensitive`（回填與上限）：
   - Administrator 以合法欄位 create／update 兩份文件允許；`reporterId` 與文件 ID 不符、夾帶非法欄位或超過 UTF-8 長度上限皆被擋。
   - 非 Administrator 寫別人的文件被擋；Administrator 仍讀不到 `health_report_sensitive`，也不能刪除兩份文件。
@@ -581,13 +553,14 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 
 **實機驗收**（A 無網路的 Reporter、B 無網路的 relay／Rescuer、C 有網路的 Gateway、D 有網路但不在 mesh 範圍內的 Rescuer、管理後台）
 
-1. A 填表送出或舉起 SOS → 一分鐘內出現 `mesh_reports/{A 的 Handle}`（`schemaVersion` 3、含 `adminEnvelope`）與 `mesh_report_receipts/{A 的 Handle}`，`gatewayUid` 是 C。
-2. A 撤回 SOS → 同一份 `mesh_reports` 更新為 `sos == false`，收據同步更新。
+1. A 填表送出或舉起 SOS → 一分鐘內出現 `mesh_reports/{A 的 Handle}`（`schemaVersion` 3、含 `adminEnvelope`），`gatewayUid` 是 C。
+2. A 撤回 SOS → 同一份 `mesh_reports` 更新為 `sos == false`。
 3. C 開飛航模式時收到 A 的回報 → C 關閉飛航模式後補傳；C 關閉 gateway 設定 → 不再上傳；C 滑掉 App 畫面（service 仍在）→ 仍會上傳。
 4. 用非 Administrator 帳號讀 `mesh_reports`、`task/current`、`mesh_backfills` → 皆被拒。
 5. A 曾在有網路時登入 → `reporter_handles/{A 的 uid}/installations/{A 的 Handle}` 存在。
 6. B 在 mesh 上接下 A 的任務 → `mesh_reports/{A 的 Handle}/task/current` 出現。
 7. 管理後台處理後 → `health_reports/{A 的 uid}`（含帶入的 `taskStatus`／`helperId`）、`health_report_sensitive/{A 的 uid}` 與 `mesh_backfills/{A 的 Handle}`（`outcome: 'backfilled'`）出現；D 的互助任務清單看得到 A，B 的清單上後端與 BLE 合併成一筆。
+8. A 連回網路 → 照常上傳，覆蓋同一份 `health_reports/{A 的 uid}`；D 的清單上 A 仍只有一筆。
 
 ## 11. 實作順序
 
