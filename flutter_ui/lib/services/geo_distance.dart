@@ -34,4 +34,11 @@ void validateCoordinates(double latitude, double longitude) {
   }
 }
 
+String formatDistanceMeters(double distanceMeters) {
+  if (distanceMeters < 1000) {
+    return '${distanceMeters.round()} 公尺';
+  }
+  return '${(distanceMeters / 1000).toStringAsFixed(1)} 公里';
+}
+
 double _radians(double degrees) => degrees * math.pi / 180;
