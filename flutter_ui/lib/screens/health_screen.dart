@@ -557,8 +557,8 @@ class _HealthScreenState extends State<HealthScreen>
                           style: const TextStyle(fontSize: 11, color: _textSecondary)),
                       Text(
                         _selectedSubInjury == null
-                            ? _selectedStatus
-                            : '$_selectedStatus・$_selectedSubInjury',
+                            ? statusDisplayLabel(_selectedStatus)
+                            : '${statusDisplayLabel(_selectedStatus)}・$_selectedSubInjury',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: _statusColor()),
@@ -912,7 +912,7 @@ class _HealthScreenState extends State<HealthScreen>
                                       borderRadius: BorderRadius.circular(6),
                                     ),
                                     child: Text(
-                                      task.injury,
+                                      statusDisplayLabel(task.injury),
                                       style: TextStyle(
                                         fontSize: 11,
                                         fontWeight: FontWeight.w600,
@@ -1149,7 +1149,7 @@ class _TaskDetailSheet extends StatelessWidget {
                   border: Border.all(color: injuryColor.withValues(alpha: 0.3)),
                 ),
                 child: Text(
-                  task.injury,
+                  statusDisplayLabel(task.injury),
                   style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: injuryColor),
                 ),
               ),

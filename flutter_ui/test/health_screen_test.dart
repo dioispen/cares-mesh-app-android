@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_ui/models/health_report.dart' show statusUndeclared;
 import 'package:flutter_ui/models/user.dart';
 import 'package:flutter_ui/protocol/ble_packet_decoder.dart';
 import 'package:flutter_ui/screens/health_screen.dart';
@@ -173,5 +174,21 @@ void main() {
     await settle(tester);
 
     expect(find.text('附近目前無求助任務'), findsOneWidget);
+  });
+
+  testWidgets('自己舉著 SOS、沒說明傷勢時，我的狀態寫「傷勢不明」而不是「未宣告」', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'app_user': jsonEncode(_user.toJson()),
+      'health_status:me': statusUndeclared,
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HealthScreen(publisher: publisher, taskBoard: board),
+      ),
+    );
+    await settle(tester);
+
+    expect(find.text('傷勢不明'), findsOneWidget);
+    expect(find.text('未宣告'), findsNothing);
   });
 }

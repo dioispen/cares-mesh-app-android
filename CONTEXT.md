@@ -11,7 +11,7 @@ A self-published statement of a Status and position at a moment in time, under a
 _Avoid_: disaster report, casualty record, 實驗封包, test packet
 
 **Status**:
-The survivor's own description of their physical condition — 安全, 輕傷, or 重傷 — or 未宣告 when they raised an SOS without stating it. Always self-declared; never verified by the system.
+The survivor's own description of their physical condition — 安全, 輕傷, or 重傷 — or 未宣告 when they raised an SOS without stating it. Always self-declared; never verified by the system. The app shows 未宣告 as 「傷勢不明」, since users read 未宣告 as "not sent"; the stored value stays 未宣告.
 _Avoid_: severity, injury level, triage state
 
 **SOS**:

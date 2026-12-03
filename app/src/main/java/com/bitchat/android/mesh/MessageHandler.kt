@@ -661,7 +661,7 @@ class MessageHandler(private val myPeerID: String, private val appContext: andro
             val message = BitchatMessage(
                 id = report.reporterHandle,
                 sender = "匿名回報",
-                content = "[HEALTH REPORT] Status: ${report.status.label}\nLocation: $locationText",
+                content = "[HEALTH REPORT] Status: ${report.status.displayLabel}\nLocation: $locationText",
                 senderPeerID = peerID,
                 timestamp = Date()
             )
