@@ -7,7 +7,12 @@ void main() {
     tester,
   ) async {
     await tester.pumpWidget(
-      const MaterialApp(home: OfflineTilePreviewScreen()),
+      MaterialApp(
+        home: OfflineTilePreviewScreen(
+          loadShelterSites: () async => const [],
+          loadFacilities: () async => const [],
+        ),
+      ),
     );
     await tester.pump();
 
@@ -21,5 +26,10 @@ void main() {
     expect(find.textContaining('原始資料授權尚未確認'), findsOneWidget);
     expect(find.textContaining('日期尚待確認'), findsOneWidget);
     expect(find.textContaining('地圖不顯示醫院'), findsOneWidget);
+    expect(find.text('行政區界'), findsOneWidget);
+    expect(find.textContaining('#7441'), findsWidgets);
+    expect(find.textContaining('#7438'), findsWidgets);
+    expect(find.textContaining('1140318'), findsOneWidget);
+    expect(find.textContaining('1151126'), findsOneWidget);
   });
 }

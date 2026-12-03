@@ -165,6 +165,17 @@ class DisasterReportTest {
         assertFalse("keyId 0 的尾端應為亂數，而非固定常數", first.contentEquals(second))
     }
 
+    /** 「未宣告」在畫面上改說「傷勢不明」；Firestore 的值與查詢鍵（label）不變。 */
+    @Test
+    fun undeclaredStatusIsDisplayedAsUnknownInjuryButKeepsItsStoredLabel() {
+        assertEquals("傷勢不明", HealthStatus.UNDECLARED.displayLabel)
+        assertEquals("未宣告", HealthStatus.UNDECLARED.label)
+        assertEquals(HealthStatus.UNDECLARED, HealthStatus.fromLabel("未宣告"))
+        for (status in listOf(HealthStatus.SAFE, HealthStatus.MINOR, HealthStatus.SEVERE)) {
+            assertEquals(status.label, status.displayLabel)
+        }
+    }
+
     /** flags 其餘位元保留給以後：接收端忽略，只看 bit0 與 bit1。 */
     @Test
     fun ignoresReservedFlagBits() {

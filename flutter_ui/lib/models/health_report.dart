@@ -6,7 +6,13 @@ import 'health_survey.dart';
 const _uuid = Uuid();
 
 /// Status「未宣告」：Reporter 舉起 SOS 時沒有說明自己的狀況。只會和 SOS 一起出現（ADR-0004）。
+///
+/// 這是存進 Firestore、與 Kotlin `HealthStatus.label` 對應的值，畫面上改用 [statusDisplayLabel]。
 const statusUndeclared = '未宣告';
+
+/// 畫面上怎麼稱呼一個 Status。「未宣告」直接顯示，使用者會以為回報沒送出去，所以改說
+/// 「傷勢不明」；其餘照原樣。只換顯示文字，存進 Firestore 與線路上的值不變。
+String statusDisplayLabel(String status) => status == statusUndeclared ? '傷勢不明' : status;
 
 /// 本機自填的完整 Health Report。上傳到後端時拆成兩份文件（ADR-0005）：
 ///

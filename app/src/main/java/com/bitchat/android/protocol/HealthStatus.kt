@@ -16,6 +16,13 @@ enum class HealthStatus(val wire: Byte, val label: String) {
     SEVERE(2, "重傷"),
     UNDECLARED(3, "未宣告");
 
+    /**
+     * 畫面上的說法。[label] 是 Firestore 的值與查詢鍵，不能改；但「未宣告」直接顯示，使用者會
+     * 以為回報沒送出去，所以改說「傷勢不明」。與 Flutter 的 `statusDisplayLabel` 一致。
+     */
+    val displayLabel: String
+        get() = if (this == UNDECLARED) "傷勢不明" else label
+
     companion object {
         fun fromWire(b: Byte): HealthStatus? = values().find { it.wire == b }
         fun fromLabel(label: String): HealthStatus? = values().find { it.label == label }

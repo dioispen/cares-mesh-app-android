@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_ui/models/health_report.dart' show statusUndeclared;
 import 'package:flutter_ui/models/user.dart';
 import 'package:flutter_ui/protocol/ble_packet_decoder.dart';
 import 'package:flutter_ui/screens/health_screen.dart';
@@ -310,5 +311,96 @@ void main() {
     await settle(tester);
 
     expect(find.text('附近目前無求助任務'), findsOneWidget);
+  });
+
+  // 窄螢幕（360 dp）：SOS、傷勢、協助中與藍牙圖示並排時，整列不能溢出。
+  void useNarrowScreen(WidgetTester tester) {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+  }
+
+  testWidgets('傷勢不明的 SOS 任務接下後，任務列不重複 SOS 標籤，窄螢幕也不溢出', (tester) async {
+    useNarrowScreen(tester);
+    await openMutualAidTab(tester);
+    tasks.pushReports([]);
+    events.add({
+      'type': 'packet',
+      'packetType': BlePacketType.healthReport,
+      // Status 3（未宣告）、flags bit0（SOS），沒有位置。
+      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x03, 0x01, 0x65, 0x53, 0xF1, 0x00],
+    });
+    await settle(tester);
+
+    expect(find.text('傷勢不明'), findsOneWidget);
+    expect(find.text('未宣告'), findsNothing);
+    expect(find.text('SOS'), findsNothing, reason: '左邊的圖示已經是 SOS');
+
+    await tester.tap(find.text('匿名回報 bbbb'));
+    await animate(tester);
+    await tester.ensureVisible(find.text('前往協助'));
+    await tester.tap(find.text('前往協助'));
+    await settle(tester);
+
+    expect(find.text('協助中'), findsOneWidget);
+    expect(find.text('傷勢不明'), findsOneWidget);
+    expect(find.text('SOS'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('重傷的 SOS 任務接下後，SOS、重傷、協助中與藍牙圖示在窄螢幕放不下時換行，不溢出', (tester) async {
+    useNarrowScreen(tester);
+    await openMutualAidTab(tester);
+    tasks.pushReports([]);
+    events.add({
+      'type': 'packet',
+      'packetType': BlePacketType.healthReport,
+      // Status 2（重傷）、flags bit0（SOS），沒有位置。
+      'payload': [0x03, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0x02, 0x01, 0x65, 0x53, 0xF1, 0x00],
+    });
+    await settle(tester);
+
+    await tester.tap(find.text('匿名回報 bbbb'));
+    await animate(tester);
+    await tester.ensureVisible(find.text('前往協助'));
+    await tester.tap(find.text('前往協助'));
+    await settle(tester);
+
+    expect(find.text('協助中'), findsOneWidget);
+    expect(find.text('SOS'), findsOneWidget);
+    expect(find.text('重傷'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('有說明傷勢的 SOS 任務仍然標出 SOS', (tester) async {
+    useNarrowScreen(tester);
+    await openMutualAidTab(tester);
+    tasks.pushReports([
+      (
+        id: 'alice',
+        data: {'reporterId': 'alice', 'name': '陳小美', 'status': '重傷', 'sos': true, 'reportTime': '2026-01-01T00:00:00Z'},
+      ),
+    ]);
+    await settle(tester);
+
+    expect(find.text('SOS'), findsOneWidget);
+    expect(find.text('重傷'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('自己舉著 SOS、沒說明傷勢時，我的狀態寫「傷勢不明」而不是「未宣告」', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'app_user': jsonEncode(_user.toJson()),
+      'health_status:me': statusUndeclared,
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HealthScreen(publisher: publisher, taskBoard: board),
+      ),
+    );
+    await settle(tester);
+
+    expect(find.text('傷勢不明'), findsOneWidget);
+    expect(find.text('未宣告'), findsNothing);
   });
 }

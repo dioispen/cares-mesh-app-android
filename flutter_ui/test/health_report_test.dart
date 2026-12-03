@@ -176,4 +176,13 @@ void main() {
           lessThanOrEqualTo(FieldCaps.notes));
     });
   });
+
+  group('statusDisplayLabel', () {
+    test('「未宣告」在畫面上說「傷勢不明」，免得被誤會成回報沒送出；其他 Status 照原樣', () {
+      expect(statusDisplayLabel(statusUndeclared), '傷勢不明');
+      for (final status in ['安全', '輕傷', '重傷', '尚未回報']) {
+        expect(statusDisplayLabel(status), status);
+      }
+    });
+  });
 }
