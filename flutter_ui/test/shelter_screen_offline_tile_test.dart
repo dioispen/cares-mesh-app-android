@@ -1918,6 +1918,179 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'long-press undo SnackBar auto-dismisses after 5 seconds',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [],
+              loadFacilities: () async => const [],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        final mapRect = tester.getRect(
+          find.byKey(const ValueKey('offline-map-viewport')),
+        );
+        final gesture = await tester.startGesture(
+          Offset(mapRect.center.dx, mapRect.top + mapRect.height * 0.72),
+        );
+        await tester.pump(const Duration(milliseconds: 520));
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(find.text('已將此處設為查詢點'), findsOneWidget);
+        expect(find.text('復原'), findsOneWidget);
+
+        // Still visible before 5 seconds elapse.
+        await tester.pump(const Duration(seconds: 4));
+        expect(find.text('已將此處設為查詢點'), findsOneWidget);
+
+        // Auto-dismisses once 5 seconds elapse (persist: false).
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pumpAndSettle();
+        expect(find.text('已將此處設為查詢點'), findsNothing);
+        expect(find.text('復原'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'long-press undo SnackBar disappears when leaving the shelter screen route',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => OfflineTilePreviewScreen(
+                            getCurrentPosition: () async =>
+                                _testPosition(25.033, 121.5654),
+                            positionStream: () => streamController.stream,
+                            loadShelters: () async => const [],
+                            loadFacilities: () async => const [],
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('開啟避難所地圖'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('開啟避難所地圖'));
+        await tester.pumpAndSettle();
+
+        final mapRect = tester.getRect(
+          find.byKey(const ValueKey('offline-map-viewport')),
+        );
+        final gesture = await tester.startGesture(
+          Offset(mapRect.center.dx, mapRect.top + mapRect.height * 0.72),
+        );
+        await tester.pump(const Duration(milliseconds: 520));
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(find.text('已將此處設為查詢點'), findsOneWidget);
+
+        // Pop the shelter screen back to the home route: SnackBar must NOT leak onto home.
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+
+        expect(find.text('開啟避難所地圖'), findsOneWidget);
+        expect(find.text('已將此處設為查詢點'), findsNothing);
+        expect(find.text('復原'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'changing query center via sheet, clear button, or map pick hides the long-press undo SnackBar',
+      (tester) async {
+        final streamController = StreamController<Position>();
+        addTearDown(streamController.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OfflineTilePreviewScreen(
+              getCurrentPosition: () async => _testPosition(25.033, 121.5654),
+              positionStream: () => streamController.stream,
+              loadShelters: () async => const [],
+              loadFacilities: () async => const [],
+              loadAdminAreas: () async => _fakeAdminAreas(),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+
+        Future<void> triggerLongPress() async {
+          final mapRect = tester.getRect(
+            find.byKey(const ValueKey('offline-map-viewport')),
+          );
+          final gesture = await tester.startGesture(
+            Offset(mapRect.center.dx, mapRect.top + mapRect.height * 0.72),
+          );
+          await tester.pump(const Duration(milliseconds: 520));
+          await gesture.up();
+          await tester.pumpAndSettle();
+          expect(find.text('已將此處設為查詢點'), findsOneWidget);
+        }
+
+        // 1. New pin from the sheet hides the undo SnackBar.
+        await triggerLongPress();
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('座標'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('coordinate-input-field')),
+          '22.6273, 120.3014',
+        );
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('coordinate-confirm-button')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('已將此處設為查詢點'), findsNothing);
+
+        // 2. Clearing via ✕ button hides the undo SnackBar.
+        await triggerLongPress();
+        await tester.tap(find.byKey(const ValueKey('query-center-clear')));
+        await tester.pumpAndSettle();
+        expect(find.text('已將此處設為查詢點'), findsNothing);
+
+        // 3. Confirming map pick hides the undo SnackBar.
+        await triggerLongPress();
+        await tester.tap(find.byKey(const ValueKey('query-center-field')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('pick-on-map-action')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('map-pick-confirm')));
+        await tester.pumpAndSettle();
+        expect(find.text('已將此處設為查詢點'), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 
   group('Admin area selector (#172)', () {

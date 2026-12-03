@@ -59,6 +59,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   static const _longPressMoveSlop = 10.0;
   static const _gpsRecomputeThresholdMeters = 100.0;
 
+  final GlobalKey<ScaffoldMessengerState> _scaffoldMessengerKey =
+      GlobalKey<ScaffoldMessengerState>();
   final Map<int, Offset> _activePointers = {};
   final ValueNotifier<Offset> _dragOffset = ValueNotifier(Offset.zero);
   final LinkedHashMap<String, Future<Uint8List?>> _tileLoads = LinkedHashMap();
@@ -66,6 +68,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
   TaiwanMbtilesSource? _source;
   StreamSubscription<Position>? _positionSubscription;
   int _locationRequestId = 0;
+  int _queryCenterRevision = 0;
   Object? _loadError;
   bool _locationLoading = false;
   String? _locationError;
@@ -159,6 +162,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     if (oldNotifier != nextNotifier) {
       oldNotifier.removeListener(_onExternalQueryCenterChanged);
       nextNotifier.addListener(_onExternalQueryCenterChanged);
+      _queryCenterRevision++;
+      _hideCurrentSnackBar();
       _lastComputedGpsReference = null;
       needsRecompute = true;
     }
@@ -189,7 +194,12 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     super.dispose();
   }
 
+  void _hideCurrentSnackBar() {
+    _scaffoldMessengerKey.currentState?.hideCurrentSnackBar();
+  }
+
   void _setQueryCenterValue(QueryCenter next) {
+    _queryCenterRevision++;
     _updatingQueryCenter = true;
     try {
       _queryCenterNotifier.value = next;
@@ -233,6 +243,8 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   void _onExternalQueryCenterChanged() {
     if (_updatingQueryCenter || !mounted) return;
+    _queryCenterRevision++;
+    _hideCurrentSnackBar();
     setState(() {
       final isPinned = _queryCenter.isPinned;
       _lastComputedGpsReference = null;
@@ -780,6 +792,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     _longPressTriggered = true;
     _dragOffset.value = Offset.zero;
     _setQueryCenterValue(pinned);
+    final expectedRevision = _queryCenterRevision;
     setState(() {
       _lastComputedGpsReference = null;
       _pendingFallbackFit = false;
@@ -790,21 +803,29 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
     });
     unawaited(HapticFeedback.mediumImpact());
 
-    final messenger = ScaffoldMessenger.maybeOf(context);
+    final messenger = _scaffoldMessengerKey.currentState;
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(
       SnackBar(
         content: const Text('已將此處設為查詢點'),
+        duration: const Duration(seconds: 5),
+        persist: false,
         action: SnackBarAction(
           label: '復原',
-          onPressed: () => _restoreQueryCenter(previous),
+          onPressed: () => _restoreQueryCenter(
+            previous,
+            expectedRevision: expectedRevision,
+          ),
         ),
       ),
     );
   }
 
-  void _restoreQueryCenter(QueryCenter previous) {
-    if (!mounted) return;
+  void _restoreQueryCenter(
+    QueryCenter previous, {
+    required int expectedRevision,
+  }) {
+    if (!mounted || _queryCenterRevision != expectedRevision) return;
     _setQueryCenterValue(previous);
     setState(() {
       _lastComputedGpsReference = null;
@@ -953,6 +974,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   void _applyPinnedFromSheet(PinnedQueryCenter center) {
     _setQueryCenterValue(center);
+    _hideCurrentSnackBar();
     setState(() {
       _lastComputedGpsReference = null;
       _pickMode = false;
@@ -973,6 +995,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   void _clearQueryCenter() {
     _setQueryCenterValue(const QueryCenter.followGps());
+    _hideCurrentSnackBar();
     setState(() {
       _lastComputedGpsReference = null;
       _pendingAdminAreaFit = false;
@@ -991,6 +1014,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   void _enterPickMode() {
     _cancelLongPress();
+    _hideCurrentSnackBar();
     setState(() {
       _pickMode = true;
     });
@@ -1011,6 +1035,7 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       source: QueryCenterSource.mapPick,
     );
     _setQueryCenterValue(pinned);
+    _hideCurrentSnackBar();
     setState(() {
       _lastComputedGpsReference = null;
       _pickMode = false;
@@ -1355,15 +1380,15 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
       if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('無法開啟資料來源：$error')));
+      _scaffoldMessengerKey.currentState?.showSnackBar(
+        SnackBar(content: Text('無法開啟資料來源：$error')),
+      );
       return;
     }
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('無法開啟資料來源連結')));
+    _scaffoldMessengerKey.currentState?.showSnackBar(
+      const SnackBar(content: Text('無法開啟資料來源連結')),
+    );
   }
 
   Widget _buildQueryCenterField() {
@@ -2011,83 +2036,86 @@ class _OfflineTilePreviewScreenState extends State<OfflineTilePreviewScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('防災避難所・離線地圖')),
-      body: LayoutBuilder(
-        key: const ValueKey('offline-map-viewport'),
-        builder: (context, constraints) {
-          final size = constraints.biggest;
-          if (_mapViewportSize != size) {
-            _mapViewportSize = size;
-            _applyPendingCameraFits();
-          }
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              _buildMap(size),
-              if (_showInitialLocationOverlay)
-                Positioned.fill(
-                  key: const ValueKey('initial-location-overlay'),
-                  child: IgnorePointer(
-                    child: ColoredBox(
-                      color: Colors.white.withValues(alpha: 0.72),
-                      child: const Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            CircularProgressIndicator(),
-                            SizedBox(height: 12),
-                            Text(
-                              '正在取得定位…',
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                                color: Colors.black87,
+    return ScaffoldMessenger(
+      key: _scaffoldMessengerKey,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('防災避難所・離線地圖')),
+        body: LayoutBuilder(
+          key: const ValueKey('offline-map-viewport'),
+          builder: (context, constraints) {
+            final size = constraints.biggest;
+            if (_mapViewportSize != size) {
+              _mapViewportSize = size;
+              _applyPendingCameraFits();
+            }
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                _buildMap(size),
+                if (_showInitialLocationOverlay)
+                  Positioned.fill(
+                    key: const ValueKey('initial-location-overlay'),
+                    child: IgnorePointer(
+                      child: ColoredBox(
+                        color: Colors.white.withValues(alpha: 0.72),
+                        child: const Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              CircularProgressIndicator(),
+                              SizedBox(height: 12),
+                              Text(
+                                '正在取得定位…',
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.black87,
+                                ),
                               ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                _buildControlsAndButtons(),
+                if (_pickMode) _buildPickModeOverlay(),
+                if (_loadError != null && !_pickMode)
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 52,
+                    child: Material(
+                      color: Colors.white.withValues(alpha: 0.96),
+                      borderRadius: BorderRadius.circular(10),
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.warning_amber_rounded),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              // 可選取，方便使用者複製路徑或回報錯誤原文。
+                              child: SelectableText(
+                                describeMbtilesLoadError(_loadError!),
+                                key: const ValueKey('offline-map-load-error'),
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                            IconButton(
+                              onPressed: _openSource,
+                              tooltip: '重試',
+                              icon: const Icon(Icons.refresh),
                             ),
                           ],
                         ),
                       ),
                     ),
                   ),
-                ),
-              _buildControlsAndButtons(),
-              if (_pickMode) _buildPickModeOverlay(),
-              if (_loadError != null && !_pickMode)
-                Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 52,
-                  child: Material(
-                    color: Colors.white.withValues(alpha: 0.96),
-                    borderRadius: BorderRadius.circular(10),
-                    child: Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.warning_amber_rounded),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            // 可選取，方便使用者複製路徑或回報錯誤原文。
-                            child: SelectableText(
-                              describeMbtilesLoadError(_loadError!),
-                              key: const ValueKey('offline-map-load-error'),
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                          ),
-                          IconButton(
-                            onPressed: _openSource,
-                            tooltip: '重試',
-                            icon: const Icon(Icons.refresh),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          );
-        },
+              ],
+            );
+          },
+        ),
       ),
     );
   }
