@@ -745,6 +745,42 @@ service cloud.firestore {
       allow update: if false;
     }
 
+    // supply_counted/{exchangeId}：某一筆物資申請／捐贈「已經計入 supply_items 總量」的標記。
+    // exchangeId 是 supply_requests／supply_pledges 的文件 ID（UUID 去連字號），也是 mesh 物資
+    // 封包裡的 exchangeId，所以申請者本人和代傳的 Gateway 會用到同一份標記。
+    //
+    // 只能建立、不能修改：第二個來計同一筆的人（本人離線佇列晚一步送到，或另一支 Gateway）
+    // 會被擋下，總量因此不會重複加。建立時必須在同一個 batch 把 supply_items 的對應總量加上
+    // 同樣的數量（另一個方向由 supply_items 規則裡的 countedInThisBatch 檢查）。
+    //
+    // 伺服器不驗 mesh 簽章：聽到別人的 exchangeId 的人可以搶先用錯的數量建立標記，讓之後正確的
+    // 那筆計不進去。這與原本「任何登入帳號都能直接加總量」相比沒有變寬；countedBy 留作稽核。
+    match /supply_counted/{exchangeId} {
+      function validCount(exchangeId) {
+        let data = request.resource.data;
+        let fields = ['exchangeId', 'action', 'itemId', 'quantity', 'countedBy', 'countedAt'];
+        let item = /databases/$(database)/documents/supply_items/$(data.itemId);
+        return request.auth != null
+            && data.keys().hasAll(fields)
+            && data.keys().hasOnly(fields)
+            && exchangeId.matches('^[0-9a-f]{32}$')
+            && data.exchangeId == exchangeId
+            && data.action in ['request', 'offer']
+            && data.itemId is string
+            && data.itemId.size() > 0 && data.itemId.size() <= 64
+            && data.quantity is int
+            && data.quantity > 0 && data.quantity <= 4294967295
+            && data.countedBy == request.auth.uid
+            && data.countedAt == request.time
+            && exists(item)
+            && getAfter(item).data.get('lastExchangeId', null) == exchangeId;
+      }
+
+      allow read, delete: if isAdmin();
+      allow create: if validCount(exchangeId);
+      allow update: if false;
+    }
+
     // supply_items 是所有使用者共用的型錄；套用欄位限制而非擁有者限制，
     // 讓使用者能在任何物資上登記需求或捐贈，但不能竄改描述欄位。
     match /supply_items/{docId} {
@@ -753,15 +789,32 @@ service cloud.firestore {
       // 客戶端在型錄為空時寫入固定種子；不可藉由種子資料偽造需求或捐贈總量。
       allow create: if false;
 
-      // 需求／捐贈登記會以 increment 更新共用計數；其餘欄位及負數計數不可寫入。
+      // 需求／捐贈總量（totalRequestedQty／totalPledgedQty）只能隨一份 supply_counted 標記一起
+      // 增加：同一個 batch 裡建立 supply_counted/{lastExchangeId}，且加的數量等於標記上的數量。
+      // 一筆申請可能由申請者本人（有網路時）或任何一支收到 mesh 封包的 Gateway 來計，標記
+      // 只能建立一次，所以不論誰先來，同一筆只會加一次（docs/MESH_SUPPLY_PACKETS.md）。
+      function countedInThisBatch(itemId) {
+        let exchangeId = request.resource.data.lastExchangeId;
+        let marker = /databases/$(database)/documents/supply_counted/$(exchangeId);
+        let counted = getAfter(marker).data;
+        let requested = request.resource.data.totalRequestedQty
+                        - resource.data.get('totalRequestedQty', 0);
+        let pledged = request.resource.data.totalPledgedQty
+                      - resource.data.get('totalPledgedQty', 0);
+        return exchangeId is string
+            && !exists(marker)
+            && existsAfter(marker)
+            && counted.itemId == itemId
+            && ((counted.action == 'request' && requested == counted.quantity && pledged == 0)
+                || (counted.action == 'offer' && pledged == counted.quantity && requested == 0));
+      }
+
+      // 庫存（inventoryQty）不在允許的欄位內：沿用線上規則，客戶端不能改庫存。
       allow update: if request.auth != null
-                           && request.resource.data.inventoryQty == resource.data.inventoryQty
                     && request.resource.data.diff(resource.data)
                          .affectedKeys().hasOnly(
-                           ['totalRequestedQty', 'totalPledgedQty'])
-                    && isNonNegativeInt(request.resource.data.inventoryQty)
-                    && isNonNegativeInt(request.resource.data.totalRequestedQty)
-                    && isNonNegativeInt(request.resource.data.totalPledgedQty);
+                           ['totalRequestedQty', 'totalPledgedQty', 'lastExchangeId'])
+                    && countedInThisBatch(docId);
 
       allow delete: if false;
     }
