@@ -6,9 +6,13 @@
 //
 // 測試重點：
 //   issue #34
-//   - supply_items：共用型錄，沒有擁有者，只能改非負計數欄位
-//   - supply_requests / supply_pledges：只有紀錄擁有者能讀、改、刪
+//   - supply_items：共用型錄，沒有擁有者；客戶端不能建立型錄、不能改庫存，需求／捐贈總量只能隨
+//     supply_counted 標記一起增加（線上規則，PR #168）
+//   - supply_requests / supply_pledges：只有紀錄擁有者能讀、改、刪；已有 supply_pledge_receipts 的認領不能改或刪
 //   最關鍵的一條是「使用者能認領別人建立的物資」——那是加擁有者檢查最容易弄壞的地方。
+//
+//   PR #168
+//   - supply_counted：某筆申請／捐贈已計入總量的標記，只能建立一次，同一筆不論本人或 Gateway 先計都只加一次
 //
 //   issue #33
 //   - health_reports：含 Detail Tier 全部欄位，只有 Reporter 本人與救援者可讀
@@ -34,9 +38,10 @@
 //   - mesh_backfills：管理後台回填處理紀錄，只有 Administrator 能讀寫。
 //
 //   issue #135
-//   - admin_notices：Administrator 簽好章的 Admin Notice，只有 Administrator 能建立與刪除，
-//     所有登入帳號都讀得到，建立後不能修改
+//   - admin_notices：Administrator 簽好章的 Admin Notice，所有登入帳號都讀得到，建立後不能修改或刪除
 //   - admin_notice_records：管理端留存的明文與操作者，只有 Administrator 能讀與建立
+//   線上規則：要有有效的正式環境部署政策（admin_deployment_policies/production-notice），兩份文件
+//   必須在同一個 batch 成對建立，wire 的標頭與內容要和留存一致；取代經 replacements/current，只能一次。
 //   最關鍵的兩條是「非 Administrator 不能建立」與「createdBy 必須是寫入者自己」——共用私鑰之下，
 //   createdBy 是唯一能追查操作者的依據。
 //
@@ -48,6 +53,7 @@
 //   - mesh_supply_packets：Gateway 代傳的物資需求／捐贈，任何登入帳號都能建立，只有 Administrator 能讀與刪
 //   最關鍵的兩條是「gatewayUid 必須是寫入者自己」與「同一個 Packet ID 只能建立一次」（Gateway 靠它去重）。
 
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import {
@@ -147,6 +153,44 @@ beforeEach(async () => {
 const dbFor = (uid) => testEnv.authenticatedContext(uid).firestore();
 const anonDb = () => testEnv.unauthenticatedContext().firestore();
 
+// 繞過規則讀一份文件的內容（檢查寫入後的結果用）。withSecurityRulesDisabled 不會把回呼的回傳值
+// 傳回來，所以要用外層變數接。
+const readBypassingRules = async (path) => {
+  let data;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    data = (await getDoc(doc(ctx.firestore(), path))).data();
+  });
+  return data;
+};
+
+// supply_items 的需求／捐贈總量只能隨 supply_counted 標記一起加（docs/MESH_SUPPLY_PACKETS.md）。
+// 回傳一個寫好「建立標記＋加總量」的 batch，呼叫端決定要不要 commit；overrides 用來造錯誤的組合。
+const countBatch = (db, uid, {
+  exchangeId = '0123456789abcdef0123456789abcdef',
+  action = 'request',
+  itemId = 'water',
+  quantity = 7,
+  marker = {},
+  item = undefined,
+} = {}) => {
+  const batch = writeBatch(db);
+  batch.set(doc(db, `supply_counted/${exchangeId}`), {
+    exchangeId,
+    action,
+    itemId,
+    quantity,
+    countedBy: uid,
+    countedAt: serverTimestamp(),
+    ...marker,
+  });
+  const field = action === 'request' ? 'totalRequestedQty' : 'totalPledgedQty';
+  batch.update(doc(db, `supply_items/${itemId}`), item ?? {
+    [field]: increment(quantity),
+    lastExchangeId: exchangeId,
+  });
+  return batch;
+};
+
 describe('supply_items', () => {
   it('登入用戶可讀', async () => {
     await assertSucceeds(getDoc(doc(dbFor(BOB), 'supply_items/water')));
@@ -157,21 +201,38 @@ describe('supply_items', () => {
   });
 
   // ★ issue #34：共用型錄不可做擁有者比對，否則無法登記他人建立的物資。
-  it('★ 使用者可以在共用物資上累加需求與捐贈計數', async () => {
-    await assertSucceeds(
+  it('★ 使用者可以在共用物資上累加需求與捐贈計數（隨 supply_counted 標記）', async () => {
+    await assertSucceeds(countBatch(dbFor(BOB), BOB, { action: 'request', quantity: 5 }).commit());
+    await assertSucceeds(countBatch(dbFor(BOB), BOB, {
+      exchangeId: 'fedcba9876543210fedcba9876543210', action: 'offer', quantity: 3,
+    }).commit());
+    const item = await readBypassingRules('supply_items/water');
+    assert.equal(item.totalRequestedQty, 5);
+    assert.equal(item.totalPledgedQty, 3);
+  });
+
+  it('★ 沒有 supply_counted 標記不能直接加總量', async () => {
+    await assertFails(
+      updateDoc(doc(dbFor(BOB), 'supply_items/water'), { totalRequestedQty: increment(5) }),
+    );
+    await assertFails(
       updateDoc(doc(dbFor(BOB), 'supply_items/water'), {
         totalRequestedQty: increment(5),
-        totalPledgedQty: increment(3),
+        lastExchangeId: '0123456789abcdef0123456789abcdef',
       }),
     );
   });
 
   it('未登入不可更新計數', async () => {
-    await assertFails(
-      updateDoc(doc(anonDb(), 'supply_items/water'), {
-        totalPledgedQty: increment(5),
-      }),
-    );
+    await assertFails(countBatch(anonDb(), BOB).commit());
+  });
+
+  // 線上規則：庫存與總量的校正不開放給客戶端，Administrator 也一樣。
+  it('★ 客戶端不能改庫存，也不能不帶標記直接改總量，Administrator 也一樣', async () => {
+    for (const uid of [BOB, ADMIN]) {
+      await assertFails(updateDoc(doc(dbFor(uid), 'supply_items/water'), { inventoryQty: 480 }));
+      await assertFails(updateDoc(doc(dbFor(uid), 'supply_items/water'), { totalRequestedQty: 3 }));
+    }
   });
 
   it('不可竄改 name', async () => {
@@ -179,12 +240,13 @@ describe('supply_items', () => {
   });
 
   it('不可在更新計數時夾帶型錄欄位', async () => {
-    await assertFails(
-      updateDoc(doc(dbFor(BOB), 'supply_items/water'), {
-        totalPledgedQty: increment(1),
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      item: {
+        totalRequestedQty: increment(7),
+        lastExchangeId: '0123456789abcdef0123456789abcdef',
         category: '衣物',
-      }),
-    );
+      },
+    }).commit());
   });
 
   it('計數不可設為負數或非整數', async () => {
@@ -201,43 +263,14 @@ describe('supply_items', () => {
     await assertFails(deleteDoc(doc(dbFor(ALICE), 'supply_items/water')));
   });
 
-  it('目前 Dart 模型的種子欄位可以建立', async () => {
-    await assertSucceeds(setDoc(doc(dbFor(ALICE), 'supply_items/blanket'), {
-      ...seedItem,
-      name: '毛毯',
-      unit: '條',
-      category: '生活用品',
-      inventoryQty: 150,
-    }));
-  });
-
-  it('建立時夾帶多餘欄位會被擋下', async () => {
-    await assertFails(setDoc(doc(dbFor(ALICE), 'supply_items/evil'), {
-      ...seedItem,
-      injected: 'x',
-    }));
-  });
-
-  it('建立時不得預填需求或捐贈總量', async () => {
-    await assertFails(setDoc(doc(dbFor(ALICE), 'supply_items/evil'), {
-      ...seedItem,
-      totalRequestedQty: 9999,
-    }));
-    await assertFails(setDoc(doc(dbFor(ALICE), 'supply_items/evil'), {
-      ...seedItem,
-      totalPledgedQty: 9999,
-    }));
-  });
-
-  it('建立時欄位型別錯誤會被擋下', async () => {
-    await assertFails(setDoc(doc(dbFor(ALICE), 'supply_items/evil'), {
-      ...seedItem,
-      inventoryQty: '500',
-    }));
-  });
-
-  it('建立時缺欄位會被擋下', async () => {
-    await assertFails(setDoc(doc(dbFor(ALICE), 'supply_items/evil'), { name: '只有名字' }));
+  // 線上規則：型錄由後台維護。App 在型錄為空時寫入種子（supply_screen.dart）會被擋下，
+  // 只記一行 log；型錄已經有資料時 App 不會嘗試寫。
+  it('★ 客戶端不能建立型錄，連 Dart 模型的種子也不行，Administrator 也一樣', async () => {
+    const blanket = { ...seedItem, name: '毛毯', unit: '條', category: '生活用品', inventoryQty: 150 };
+    for (const uid of [ALICE, ADMIN]) {
+      await assertFails(setDoc(doc(dbFor(uid), 'supply_items/blanket'), blanket));
+      await assertFails(setDoc(doc(dbFor(uid), 'supply_items/evil'), { ...seedItem, totalRequestedQty: 9999 }));
+    }
   });
 });
 
@@ -367,6 +400,32 @@ describe('supply_pledges', () => {
     await assertSucceeds(deleteDoc(doc(dbFor(ALICE), 'supply_pledges/pledge-alice')));
     await assertFails(deleteDoc(doc(dbFor(BOB), 'supply_pledges/pledge-alice')));
   });
+
+  // 線上規則：後台確認收到物資時寫入 supply_pledge_receipts/{pledgeId}，之後認領就鎖住。
+  it('★ 已有 supply_pledge_receipts 的認領，擁有者也不能改或刪', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'supply_pledges/pledge-alice'), newSupplyPledge(ALICE));
+      await setDoc(doc(ctx.firestore(), 'supply_pledge_receipts/pledge-alice'), { receivedAt: new Date() });
+    });
+
+    await assertSucceeds(getDoc(doc(dbFor(ALICE), 'supply_pledges/pledge-alice')));
+    await assertFails(updateDoc(doc(dbFor(ALICE), 'supply_pledges/pledge-alice'), {
+      qty: 4,
+      status: 'cancelled',
+    }));
+    await assertFails(deleteDoc(doc(dbFor(ALICE), 'supply_pledges/pledge-alice')));
+  });
+
+  it('★ supply_pledge_receipts 只能由後台寫入，客戶端讀寫都不行，Administrator 也一樣', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'supply_pledge_receipts/pledge-alice'), { receivedAt: new Date() });
+    });
+    for (const uid of [ALICE, ADMIN]) {
+      await assertFails(getDoc(doc(dbFor(uid), 'supply_pledge_receipts/pledge-alice')));
+      await assertFails(setDoc(doc(dbFor(uid), 'supply_pledge_receipts/pledge-bob'), { receivedAt: new Date() }));
+      await assertFails(deleteDoc(doc(dbFor(uid), 'supply_pledge_receipts/pledge-alice')));
+    }
+  });
 });
 
 describe('pledges', () => {
@@ -443,31 +502,34 @@ describe('pledges', () => {
   });
 });
 
-// 對應 supply_screen.dart 的 batch commit，保證紀錄與共用計數可原子寫入。
+// 對應 supply_screen.dart 寫入雲端的方式（PR #168）。
 describe('物資申請與認領批次流程（supply_screen.dart）', () => {
-  it('申請：建立 supply_requests + 累加 totalRequestedQty', async () => {
-    const db = dbFor(BOB);
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'supply_requests/request-bob'), {
-      userId: BOB,
-      userName: 'Bob',
-      itemId: 'water',
-      itemName: '礦泉水',
-      unit: '瓶',
-      quantity: 7,
-      status: 'pending',
-      createdAt: serverTimestamp(),
-    });
-    batch.update(doc(db, 'supply_items/water'), {
-      totalRequestedQty: increment(7),
-    });
-    await assertSucceeds(batch.commit());
+  // 申請者本人分兩個 batch 寫：紀錄一個、「標記＋加總量」一個。紀錄 ID 是 UUID，
+  // 標記 ID 是同一個 UUID 去掉連字號（也是 mesh 封包的 exchangeId）。
+  const REQUEST_ID = '0266794f-8eab-4135-8076-b4ea1855e1f2';
+  const EXCHANGE_ID = REQUEST_ID.replaceAll('-', '');
+  const waterTotals = () => readBypassingRules('supply_items/water');
+  const bobRequest = () => ({
+    userId: BOB,
+    userName: 'Bob',
+    itemId: 'water',
+    itemName: '礦泉水',
+    unit: '瓶',
+    quantity: 7,
+    status: 'pending',
+    createdAt: serverTimestamp(),
   });
 
-  it('認領：建立 supply_pledges + 累加他人建立物資的 totalPledgedQty', async () => {
+  it('申請：建立 supply_requests，再以標記累加 totalRequestedQty', async () => {
     const db = dbFor(BOB);
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'supply_pledges/pledge-bob'), {
+    await assertSucceeds(setDoc(doc(db, `supply_requests/${REQUEST_ID}`), bobRequest()));
+    await assertSucceeds(countBatch(db, BOB, { exchangeId: EXCHANGE_ID, quantity: 7 }).commit());
+    assert.equal((await waterTotals()).totalRequestedQty, 7);
+  });
+
+  it('認領：建立 supply_pledges，再以標記累加他人建立物資的 totalPledgedQty', async () => {
+    const db = dbFor(BOB);
+    await assertSucceeds(setDoc(doc(db, 'supply_pledges/pledge-bob'), {
       userId: BOB,
       userName: 'Bob',
       itemId: 'water',
@@ -476,11 +538,90 @@ describe('物資申請與認領批次流程（supply_screen.dart）', () => {
       qty: 7,
       status: 'pledged',
       pledgedAt: serverTimestamp(),
-    });
-    batch.update(doc(db, 'supply_items/water'), {
-      totalPledgedQty: increment(7),
-    });
-    await assertSucceeds(batch.commit());
+    }));
+    await assertSucceeds(countBatch(db, BOB, { exchangeId: EXCHANGE_ID, action: 'offer', quantity: 7 }).commit());
+    assert.equal((await waterTotals()).totalPledgedQty, 7);
+  });
+
+  it('★ Gateway 先計過，申請者本人之後連上網：紀錄寫得進去，總量不會重複加', async () => {
+    await assertSucceeds(countBatch(dbFor(CAROL), CAROL, { exchangeId: EXCHANGE_ID, quantity: 7 }).commit());
+
+    const db = dbFor(BOB);
+    await assertSucceeds(setDoc(doc(db, `supply_requests/${REQUEST_ID}`), bobRequest()));
+    await assertFails(countBatch(db, BOB, { exchangeId: EXCHANGE_ID, quantity: 7 }).commit());
+    assert.equal((await waterTotals()).totalRequestedQty, 7);
+  });
+
+  // PR #168 之前的寫法：紀錄與 increment 放在同一個 batch、沒有標記。batch 整批成功或整批失敗，
+  // 所以在線上規則下連紀錄也寫不進去。
+  it('★ 舊寫法（紀錄與加總量同一個 batch、沒有標記）整批被擋，紀錄也沒有寫進去', async () => {
+    const db = dbFor(BOB);
+    const batch = writeBatch(db);
+    batch.set(doc(db, `supply_requests/${REQUEST_ID}`), bobRequest());
+    batch.update(doc(db, 'supply_items/water'), { totalRequestedQty: increment(7) });
+    await assertFails(batch.commit());
+    assert.equal(await readBypassingRules(`supply_requests/${REQUEST_ID}`), undefined);
+  });
+});
+
+describe('supply_counted（每筆物資申請／捐贈只計入總量一次）', () => {
+  const EXCHANGE_ID = '0123456789abcdef0123456789abcdef';
+  const marker = (db) => doc(db, `supply_counted/${EXCHANGE_ID}`);
+  const waterTotals = () => readBypassingRules('supply_items/water');
+
+  it('★ 本人與 Gateway 都能計；同一個 exchangeId 第二次一律被擋，總量只加一次', async () => {
+    await assertSucceeds(countBatch(dbFor(BOB), BOB).commit());
+    await assertFails(countBatch(dbFor(CAROL), CAROL).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB).commit());
+    assert.equal((await waterTotals()).totalRequestedQty, 7);
+  });
+
+  it('★ 標記與加總量必須在同一個 batch：只建標記不加數會被擋', async () => {
+    await assertFails(setDoc(marker(dbFor(BOB)), {
+      exchangeId: EXCHANGE_ID,
+      action: 'request',
+      itemId: 'water',
+      quantity: 7,
+      countedBy: BOB,
+      countedAt: serverTimestamp(),
+    }));
+  });
+
+  it('★ 加的數量必須等於標記上的數量，且加在對應的欄位', async () => {
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      item: { totalRequestedQty: increment(70), lastExchangeId: EXCHANGE_ID },
+    }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      item: { totalPledgedQty: increment(7), lastExchangeId: EXCHANGE_ID },
+    }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      item: { totalRequestedQty: increment(7), totalPledgedQty: increment(1), lastExchangeId: EXCHANGE_ID },
+    }).commit());
+  });
+
+  it('標記上的物資必須存在於型錄', async () => {
+    await assertFails(countBatch(dbFor(BOB), BOB, { itemId: 'not-in-catalog' }).commit());
+  });
+
+  it('格式不對被擋：exchangeId、action、數量、countedBy、countedAt、多餘欄位', async () => {
+    await assertFails(countBatch(dbFor(BOB), BOB, { exchangeId: 'ABC' }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { exchangeId: 'fedcba9876543210fedcba9876543210' } }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { action: 'cancel' } }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { quantity: 0 }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { countedBy: ALICE } }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { countedAt: Timestamp.now() } }).commit());
+    await assertFails(countBatch(dbFor(BOB), BOB, { marker: { userName: 'Bob' } }).commit());
+  });
+
+  it('只有 Administrator 讀得到、刪得掉；建立後任何人都不能改', async () => {
+    await assertSucceeds(countBatch(dbFor(BOB), BOB).commit());
+    await assertFails(getDoc(marker(dbFor(BOB))));
+    await assertFails(getDoc(marker(dbFor(CAROL))));
+    await assertSucceeds(getDoc(marker(dbFor(ADMIN))));
+    await assertFails(updateDoc(marker(dbFor(BOB)), { quantity: 70 }));
+    await assertFails(updateDoc(marker(dbFor(ADMIN)), { quantity: 70 }));
+    await assertFails(deleteDoc(marker(dbFor(BOB))));
+    await assertSucceeds(deleteDoc(marker(dbFor(ADMIN))));
   });
 });
 
@@ -2149,71 +2290,265 @@ describe('admin_notices（#135：只有 Administrator 能發 Admin Notice，所�
     ...extra,
   });
   const noticeRef = (db, id = MESSAGE_ID) => doc(db, `admin_notices/${id}`);
-  const publish = (data, uid = ADMIN, id = MESSAGE_ID) => setDoc(noticeRef(dbFor(uid), id), data);
-  const publishFails = (extra) => assertFails(publish(notice(extra)));
+  const recordRef = (db, id = MESSAGE_ID) => doc(db, `admin_notice_records/${id}`);
+
+  // admin_notice_records 的明文留存，欄位見 docs/ADMIN_NOTICE_V1.md「Firestore」。issuedAt 取一分鐘前，
+  // 有效期 6 小時；extra 可以整個換掉 issuedAt／expiresAt。
+  const record = (extra = {}) => {
+    const issuedAt = Timestamp.fromMillis(Date.now() - 60_000);
+    return {
+      kind: 'broadcast',
+      level: 'urgent',
+      content: '土石流警戒：請立即撤離至大同國小避難所',
+      issuedAt,
+      expiresAt: Timestamp.fromMillis(issuedAt.toMillis() + 6 * 3_600_000),
+      replaces: null,
+      batchId: MESSAGE_ID,
+      createdBy: ADMIN,
+      createdAt: serverTimestamp(),
+      ...extra,
+    };
+  };
+
+  // 定向公告的留存：一個收件裝置。recipientDevices 的內容規則不看，只看數量。
+  const targetedRecord = (extra = {}) => record({
+    kind: 'targeted',
+    content: '救援人員約 10 分鐘內抵達，請留在原地',
+    recipientUids: [ALICE],
+    recipientHandles: ['abcdef012345'],
+    recipientCount: 1,
+    recipientDevices: [{ handle: 'abcdef012345' }],
+    ...extra,
+  });
+
+  // docs/ADMIN_NOTICE_V1.md 的 wire：36 bytes 標頭（version、kind、keyId、level、messageId、issuedAt、
+  // expiresAt、replaces），廣播接 UTF-8 內容，定向接加密給收件裝置的欄位，最後是 64 bytes 簽章。
+  // 規則只比對 wire 與留存的格式是否一致，不驗簽，所以簽章與密文填固定的假資料。
+  const LEVEL_CODE = { info: 1, important: 2, urgent: 3 };
+  const hexBytes = (hex) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16) || 0);
+  const u64 = (n) => {
+    const out = new Uint8Array(8);
+    new DataView(out.buffer).setBigUint64(0, BigInt(n));
+    return out;
+  };
+  const concatBytes = (...parts) => {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let offset = 0;
+    for (const p of parts) {
+      out.set(p, offset);
+      offset += p.length;
+    }
+    return out;
+  };
+  const noticeWire = (id, r, { recipientCount = r.recipientCount, signature = 64 } = {}) => {
+    const header = concatBytes(
+      Uint8Array.of(1, r.kind === 'broadcast' ? 1 : 2, 1, LEVEL_CODE[r.level]),
+      hexBytes(id),
+      u64(r.issuedAt.toMillis()),
+      u64(r.expiresAt.toMillis()),
+      r.replaces == null ? new Uint8Array(8) : hexBytes(r.replaces),
+    );
+    const body = r.kind === 'broadcast'
+      ? new TextEncoder().encode(r.content)
+      : concatBytes(
+        new Uint8Array(32).fill(1), // 一次性公鑰
+        Uint8Array.of(recipientCount),
+        new Uint8Array(40 * recipientCount).fill(2), // 每個收件裝置一份包好的金鑰
+        new Uint8Array(12).fill(3), // nonce
+        new Uint8Array(17 + new TextEncoder().encode(r.content).length).fill(4), // 密文與 tag
+      );
+    return Bytes.fromUint8Array(concatBytes(header, body, new Uint8Array(signature).fill(9)));
+  };
+
+  // 管理端的實際寫法：一次 batch 寫入 admin_notices 與 admin_notice_records（docs/ADMIN_NOTICE_V1.md
+  // 介面契約）。wire 由留存的欄位產生；editNotice 用來把公告文件改成不一致或格式錯誤的樣子。
+  const pairBatch = ({
+    uid = ADMIN,
+    id = MESSAGE_ID,
+    db = dbFor(uid),
+    makeRecord = record,
+    recordExtra = {},
+    editNotice = (n) => n,
+  } = {}) => {
+    const r = makeRecord({ batchId: id, createdBy: uid, ...recordExtra });
+    const n = { wire: noticeWire(id, r), expiresAt: r.expiresAt, createdAt: serverTimestamp(), createdBy: uid };
+    const batch = writeBatch(db);
+    batch.set(noticeRef(db, id), editNotice(n, r));
+    batch.set(recordRef(db, id), r);
+    return batch;
+  };
+  const publishPair = (opts) => pairBatch(opts).commit();
+
+  // 線上規則：發公告要有一份有效的正式環境部署政策，只能由後台寫入（admin_deployment_policies）。
+  const POLICY_PATH = 'admin_deployment_policies/production-notice';
+  const policy = (extra = {}) => ({
+    enabled: true,
+    schemaVersion: 1,
+    approvalId: 'prod-notice-rules-test',
+    expiresAt: hoursFromNow(72),
+    ...extra,
+  });
+  const setPolicy = (data) => testEnv.withSecurityRulesDisabled(async (ctx) => {
+    if (data == null) {
+      await deleteDoc(doc(ctx.firestore(), POLICY_PATH));
+    } else {
+      await setDoc(doc(ctx.firestore(), POLICY_PATH), data);
+    }
+  });
+
+  beforeEach(async () => {
+    await setPolicy(policy());
+  });
 
   describe('建立', () => {
-    it('★ Administrator 可以建立格式正確的公告（createdAt 用伺服器時間）', async () => {
-      await assertSucceeds(publish(notice()));
+    it('★ Administrator 用一次 batch 成對建立公告與留存（createdAt 用伺服器時間）', async () => {
+      await assertSucceeds(publishPair());
+    });
+
+    it('★ 定向公告：wire 的收件裝置數與留存一致才收', async () => {
+      await assertSucceeds(publishPair({ makeRecord: targetedRecord }));
+      await assertFails(publishPair({
+        id: 'b1b2c3d4e5f60718',
+        makeRecord: targetedRecord,
+        editNotice: (n, r) => ({ ...n, wire: noticeWire('b1b2c3d4e5f60718', r, { recipientCount: 2 }) }),
+      }));
+      // 廣播不能帶收件對象
+      await assertFails(publishPair({
+        id: 'c1b2c3d4e5f60718',
+        recordExtra: { recipientUids: [ALICE], recipientHandles: ['abcdef012345'], recipientCount: 1, recipientDevices: [{}] },
+      }));
+    });
+
+    it('★ 沒有部署政策，或政策停用、過期、期限超過 7 天、格式不對時被擋', async () => {
+      const bad = [
+        null,
+        policy({ enabled: false }),
+        policy({ expiresAt: hoursFromNow(-1) }),
+        policy({ expiresAt: hoursFromNow(7 * 24 + 1) }),
+        policy({ schemaVersion: 2 }),
+        policy({ approvalId: 'approved' }),
+      ];
+      for (const p of bad) {
+        await setPolicy(p);
+        await assertFails(publishPair());
+      }
+      await setPolicy(policy());
+      await assertSucceeds(publishPair());
+    });
+
+    it('★ 部署政策只能由後台寫入，客戶端讀寫都不行，Administrator 也一樣', async () => {
+      for (const uid of [ALICE, ADMIN]) {
+        await assertFails(getDoc(doc(dbFor(uid), POLICY_PATH)));
+        await assertFails(setDoc(doc(dbFor(uid), POLICY_PATH), policy()));
+        await assertFails(deleteDoc(doc(dbFor(uid), POLICY_PATH)));
+      }
+    });
+
+    it('★ 公告與留存必須成對：只寫其中一份被擋', async () => {
+      const r = record();
+      await assertFails(setDoc(noticeRef(dbFor(ADMIN)), {
+        wire: noticeWire(MESSAGE_ID, r), expiresAt: r.expiresAt, createdAt: serverTimestamp(), createdBy: ADMIN,
+      }));
+      await assertFails(setDoc(recordRef(dbFor(ADMIN)), r));
     });
 
     it('★ 非 Administrator 不能建立，Verified Rescuer 也一樣', async () => {
       for (const uid of [ALICE, CAROL, RESCUER]) {
-        await assertFails(publish(notice({ createdBy: uid }), uid));
+        await assertFails(publishPair({ uid }));
       }
-      await assertFails(setDoc(noticeRef(anonDb()), notice({ createdBy: null })));
+      await assertFails(publishPair({ uid: ALICE, db: anonDb() }));
     });
 
     // 所有 Gateway 都讀得到這份文件，明文內容或收件者 uid 一旦寫進來，定向加密就白做了。
     it('★ 多餘欄位被擋（例如明文內容、收件者 uid）', async () => {
-      await publishFails({ content: '土石流警戒：請立即撤離' });
-      await publishFails({ recipients: [ALICE] });
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, content: '土石流警戒：請立即撤離' }) }));
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, recipients: [ALICE] }) }));
     });
 
     it('★ 缺欄位被擋', async () => {
       for (const field of ['wire', 'expiresAt', 'createdAt', 'createdBy']) {
-        const { [field]: _, ...rest } = notice();
-        await assertFails(publish(rest));
+        await assertFails(publishPair({ editNotice: ({ [field]: _, ...rest }) => rest }));
       }
     });
 
-    it('★ wire 超過 1 KB 被擋，剛好 1 KB 可以', async () => {
-      await publishFails({ wire: bytesOf(1025) });
-      await assertSucceeds(publish(notice({ wire: bytesOf(1024) })));
+    // 規則比對 wire 標頭與留存的每個欄位，廣播還比對內容：wire 是簽過章的東西，留存對不上就查不清楚發了什麼。
+    it('★ wire 與留存對不上被擋：內容、level、時間、messageId、簽章長度', async () => {
+      const wireFrom = (edit, opts) => (n, r) => ({ ...n, wire: noticeWire(MESSAGE_ID, edit(r), opts) });
+      for (const editNotice of [
+        wireFrom((r) => ({ ...r, content: '解除警戒' })),
+        wireFrom((r) => ({ ...r, level: 'info' })),
+        wireFrom((r) => ({ ...r, expiresAt: Timestamp.fromMillis(r.expiresAt.toMillis() + 1) })),
+        wireFrom((r) => ({ ...r, replaces: 'ffffffffffffffff' })),
+        wireFrom((r) => r, { signature: 63 }),
+        (n, r) => ({ ...n, wire: noticeWire('ffffffffffffffff', r) }),
+      ]) {
+        await assertFails(publishPair({ editNotice }));
+      }
     });
 
     it('wire 必須是 bytes', async () => {
-      await publishFails({ wire: 'deadbeef' });
-      await publishFails({ wire: Array(157).fill(7) });
-      await publishFails({ wire: null });
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, wire: 'deadbeef' }) }));
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, wire: Array(157).fill(7) }) }));
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, wire: null }) }));
     });
 
-    // Admin Notice 的有效期最長 24 小時，加上 1 小時給 issuedAt 與伺服器時間的差距。
-    it('★ expiresAt 比伺服器時間晚 25 小時以上被擋，以內可以', async () => {
-      await publishFails({ expiresAt: hoursFromNow(25.1) });
-      await assertSucceeds(publish(notice({ expiresAt: hoursFromNow(24.9) })));
+    // Admin Notice 的有效期最長 24 小時（docs/ADMIN_NOTICE_V1.md）。
+    it('★ 有效期超過 24 小時被擋，剛好 24 小時可以', async () => {
+      const issuedAt = Timestamp.fromMillis(Date.now() - 60_000);
+      const after = (ms) => Timestamp.fromMillis(issuedAt.toMillis() + ms);
+      await assertFails(publishPair({ recordExtra: { issuedAt, expiresAt: after(24 * 3_600_000 + 1) } }));
+      await assertSucceeds(publishPair({ recordExtra: { issuedAt, expiresAt: after(24 * 3_600_000) } }));
     });
 
-    it('expiresAt 必須是 timestamp', async () => {
-      await publishFails({ expiresAt: Date.now() + 3_600_000 });
-      await publishFails({ expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+    it('expiresAt 必須是 timestamp，且與留存相同', async () => {
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, expiresAt: Date.now() + 3_600_000 }) }));
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }) }));
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, expiresAt: hoursFromNow(1) }) }));
     });
 
-    it('createdAt 必須是伺服器時間', async () => {
-      await publishFails({ createdAt: Timestamp.now() });
-      await publishFails({ createdAt: new Date() });
+    it('createdAt 必須是伺服器時間（公告與留存都是）', async () => {
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, createdAt: Timestamp.now() }) }));
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, createdAt: new Date() }) }));
+      await assertFails(publishPair({ recordExtra: { createdAt: Timestamp.now() } }));
     });
 
     // 所有操作者共用一把私鑰，createdBy 是追查哪位 Administrator 發的唯一依據（ADR-0011）。
     it('★ createdBy 不是自己被擋', async () => {
-      await publishFails({ createdBy: ALICE });
-      await publishFails({ createdBy: null });
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, createdBy: ALICE }) }));
+      await assertFails(publishPair({ editNotice: (n) => ({ ...n, createdBy: null }) }));
+      await assertFails(publishPair({ recordExtra: { createdBy: ALICE } }));
     });
 
-    it('★ messageId 必須是 16 個小寫十六進位字元', async () => {
-      for (const bad of ['A1B2C3D4E5F60718', 'a1b2c3d4e5f6071', 'a1b2c3d4e5f607189', 'g1b2c3d4e5f60718']) {
-        await assertFails(publish(notice(), ADMIN, bad));
+    it('★ messageId 必須是 16 個小寫十六進位字元，且不能全為 0', async () => {
+      for (const bad of ['A1B2C3D4E5F60718', 'a1b2c3d4e5f6071', 'a1b2c3d4e5f607189', 'g1b2c3d4e5f60718', '0000000000000000']) {
+        await assertFails(publishPair({ id: bad }));
       }
+    });
+
+    // 取代或撤回：同一個 batch 寫入新公告、它的留存，以及原公告底下的 replacements/current 鎖。
+    it('★ 取代經 replacements/current，同一則只能被取代一次', async () => {
+      const ORIGINAL = 'd1b2c3d4e5f60718';
+      const original = record({ batchId: ORIGINAL, createdAt: Timestamp.now() });
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(recordRef(ctx.firestore(), ORIGINAL), original);
+      });
+      const replace = (id) => {
+        const db = dbFor(ADMIN);
+        const batch = pairBatch({ id, db, recordExtra: { replaces: ORIGINAL, expiresAt: original.expiresAt } });
+        batch.set(doc(db, `admin_notice_records/${ORIGINAL}/replacements/current`), {
+          schemaVersion: 1,
+          replacementIds: [id],
+          batchId: id,
+          createdBy: ADMIN,
+          createdAt: serverTimestamp(),
+        });
+        return batch.commit();
+      };
+
+      // 沒有寫鎖的取代被擋
+      await assertFails(publishPair({ id: 'e1b2c3d4e5f60718', recordExtra: { replaces: ORIGINAL, expiresAt: original.expiresAt } }));
+      await assertSucceeds(replace('e2b2c3d4e5f60718'));
+      await assertFails(replace('e3b2c3d4e5f60718'));
     });
   });
 
@@ -2258,15 +2593,15 @@ describe('admin_notices（#135：只有 Administrator 能發 Admin Notice，所�
 
     it('★ messageId 撞號時整份覆寫也被擋（set() 變成 update）', async () => {
       await seed();
-      await assertFails(publish(notice({ wire: bytesOf(157, 9) })));
+      await assertFails(publishPair());
     });
 
-    it('★ 只有 Administrator 能刪除', async () => {
+    // 線上規則：刪除只能從後台（Firebase console／Admin SDK）做。
+    it('★ 不能刪除，Administrator 也不行', async () => {
       await seed();
-      for (const db of [dbFor(CAROL), dbFor(ALICE), dbFor(RESCUER), anonDb()]) {
+      for (const db of [dbFor(CAROL), dbFor(ALICE), dbFor(RESCUER), dbFor(ADMIN), anonDb()]) {
         await assertFails(deleteDoc(noticeRef(db)));
       }
-      await assertSucceeds(deleteDoc(noticeRef(dbFor(ADMIN))));
     });
   });
 
@@ -2403,9 +2738,11 @@ describe('admin_notices（#135：只有 Administrator 能發 Admin Notice，所�
     });
 
     // Firestore 刪除文件不會連帶刪掉子集合。
-    it('Administrator 刪掉公告文件後，回條仍讀得到，但不能再寫', async () => {
+    it('公告文件從後台刪掉後，回條仍讀得到，但不能再寫', async () => {
       await seedReceipt();
-      await assertSucceeds(deleteDoc(noticeRef(dbFor(ADMIN))));
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await deleteDoc(noticeRef(ctx.firestore()));
+      });
 
       await assertSucceeds(getDoc(receiptRef(dbFor(ADMIN))));
       await assertFails(markRead());
@@ -2414,36 +2751,23 @@ describe('admin_notices（#135：只有 Administrator 能發 Admin Notice，所�
 
   // admin_notice_records/{messageId}：管理端留存的明文與操作者，欄位見 docs/ADMIN_NOTICE_V1.md「Firestore」。
   describe('admin_notice_records（管理端留存，只給 Administrator）', () => {
-    const record = (extra = {}) => ({
-      kind: 'broadcast',
-      level: 'urgent',
-      content: '土石流警戒：請立即撤離至大同國小避難所',
-      issuedAt: hoursFromNow(0),
-      expiresAt: hoursFromNow(6),
-      replaces: null,
-      batchId: MESSAGE_ID,
-      createdBy: ADMIN,
-      createdAt: serverTimestamp(),
-      ...extra,
-    });
-    const recordRef = (db) => doc(db, `admin_notice_records/${MESSAGE_ID}`);
     const seedRecord = async () => {
       await testEnv.withSecurityRulesDisabled(async (ctx) => {
         await setDoc(recordRef(ctx.firestore()), { ...record(), createdAt: Timestamp.now() });
       });
     };
 
-    it('★ Administrator 可以建立與讀取', async () => {
-      await assertSucceeds(setDoc(recordRef(dbFor(ADMIN)), record()));
+    it('★ Administrator 可以建立（與公告成對）與讀取', async () => {
+      await assertSucceeds(publishPair());
       await assertSucceeds(getDoc(recordRef(dbFor(ADMIN))));
       await assertSucceeds(getDocs(collection(dbFor(ADMIN), 'admin_notice_records')));
     });
 
     it('★ 非 Administrator 不能建立，Verified Rescuer 也一樣', async () => {
       for (const uid of [ALICE, CAROL, RESCUER]) {
-        await assertFails(setDoc(recordRef(dbFor(uid)), record({ createdBy: uid })));
+        await assertFails(publishPair({ uid }));
       }
-      await assertFails(setDoc(recordRef(anonDb()), record({ createdBy: null })));
+      await assertFails(publishPair({ uid: ALICE, db: anonDb() }));
     });
 
     it('★ 非 Administrator 讀不到明文（單筆與整個 collection），Verified Rescuer、未登入也一樣', async () => {
@@ -2463,21 +2787,13 @@ describe('admin_notices（#135：只有 Administrator 能發 Admin Notice，所�
     });
 
     // 發送工具與管理後台都用一次 batch write 寫入兩份文件（docs/ADMIN_NOTICE_V1.md 介面契約第 4 步）。
-    it('★ 實際流程：Administrator 用一次 batch 同時寫入公告與留存', async () => {
-      const db = dbFor(ADMIN);
-      const batch = writeBatch(db);
-      batch.set(noticeRef(db), notice());
-      batch.set(recordRef(db), record());
-      await assertSucceeds(batch.commit());
+    it('★ 實際流程：Administrator 用一次 batch 同時寫入公告與留存，Gateway 讀得到公告', async () => {
+      await assertSucceeds(publishPair());
       await assertSucceeds(getDoc(noticeRef(dbFor(CAROL))));
     });
 
     it('★ 非 Administrator 的 batch 整批被擋，兩份都沒有寫進去', async () => {
-      const db = dbFor(CAROL);
-      const batch = writeBatch(db);
-      batch.set(noticeRef(db), notice({ createdBy: CAROL }));
-      batch.set(recordRef(db), record({ createdBy: CAROL }));
-      await assertFails(batch.commit());
+      await assertFails(publishPair({ uid: CAROL }));
       const snap = await getDoc(noticeRef(dbFor(ALICE)));
       if (snap.exists()) throw new Error('被擋的 batch 卻寫進了 admin_notices');
     });
