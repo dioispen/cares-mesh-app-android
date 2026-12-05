@@ -111,20 +111,10 @@ after(async () => {
 
 beforeEach(async () => {
   await testEnv.clearFirestore();
-  // 以「繞過規則」的方式鋪底，模擬型錄已經被種子寫入、且 alice 已有一筆認領
+  // 以「繞過規則」的方式鋪底，模擬型錄已經由後台寫入
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
     await setDoc(doc(db, 'supply_items/water'), seedItem);
-    await setDoc(doc(db, 'pledges/pledge-alice'), {
-      userId: ALICE,
-      userName: 'Alice',
-      itemId: 'water',
-      itemName: '礦泉水',
-      unit: '瓶',
-      quantity: 10,
-      status: 'pledged',
-      pledgedAt: new Date(),
-    });
     // 救援者身分只能由後台（Firebase console / Admin SDK）寫入
     await setDoc(doc(db, `rescuers/${RESCUER}`), { grantedAt: new Date() });
     // Administrator 同樣只能由後台寫入；刻意不給 rescuers 文件，兩個角色互相獨立
@@ -425,80 +415,6 @@ describe('supply_pledges', () => {
       await assertFails(setDoc(doc(dbFor(uid), 'supply_pledge_receipts/pledge-bob'), { receivedAt: new Date() }));
       await assertFails(deleteDoc(doc(dbFor(uid), 'supply_pledge_receipts/pledge-alice')));
     }
-  });
-});
-
-describe('pledges', () => {
-  const newPledge = (uid) => ({
-    userId: uid,
-    userName: 'Someone',
-    itemId: 'water',
-    itemName: '礦泉水',
-    unit: '瓶',
-    quantity: 3,
-    status: 'pledged',
-    pledgedAt: serverTimestamp(),
-  });
-
-  it('可以建立自己的認領', async () => {
-    await assertSucceeds(setDoc(doc(dbFor(BOB), 'pledges/pledge-bob'), newPledge(BOB)));
-  });
-
-  it('不可冒用他人 userId 建立認領', async () => {
-    await assertFails(setDoc(doc(dbFor(BOB), 'pledges/pledge-fake'), newPledge(ALICE)));
-  });
-
-  it('建立時夾帶多餘欄位會被擋下', async () => {
-    await assertFails(
-      setDoc(doc(dbFor(BOB), 'pledges/pledge-bob'), { ...newPledge(BOB), role: 'admin' }),
-    );
-  });
-
-  it('建立時 quantity 必須為正整數', async () => {
-    await assertFails(
-      setDoc(doc(dbFor(BOB), 'pledges/pledge-bob'), { ...newPledge(BOB), quantity: 0 }),
-    );
-    await assertFails(
-      setDoc(doc(dbFor(BOB), 'pledges/pledge-bob'), { ...newPledge(BOB), quantity: '3' }),
-    );
-  });
-
-  it('擁有者可以修改自己的認領數量', async () => {
-    await assertSucceeds(
-      updateDoc(doc(dbFor(ALICE), 'pledges/pledge-alice'), {
-        quantity: 20,
-        updatedAt: serverTimestamp(),
-      }),
-    );
-  });
-
-  it('★ 非擁有者不可修改他人的認領', async () => {
-    await assertFails(
-      updateDoc(doc(dbFor(BOB), 'pledges/pledge-alice'), {
-        quantity: 20,
-        updatedAt: serverTimestamp(),
-      }),
-    );
-  });
-
-  it('★ 非擁有者不可刪除他人的認領', async () => {
-    await assertFails(deleteDoc(doc(dbFor(BOB), 'pledges/pledge-alice')));
-  });
-
-  it('擁有者可以刪除自己的認領', async () => {
-    await assertSucceeds(deleteDoc(doc(dbFor(ALICE), 'pledges/pledge-alice')));
-  });
-
-  it('不可把他人的認領「轉手」給自己', async () => {
-    await assertFails(updateDoc(doc(dbFor(BOB), 'pledges/pledge-alice'), { userId: BOB }));
-  });
-
-  it('擁有者也不可把自己的認領轉給別人', async () => {
-    await assertFails(updateDoc(doc(dbFor(ALICE), 'pledges/pledge-alice'), { userId: BOB }));
-  });
-
-  it('未登入不可建立認領', async () => {
-    await assertFails(setDoc(doc(anonDb(), 'pledges/pledge-anon'), newPledge(ALICE)));
   });
 });
 
@@ -997,21 +913,14 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
       await assertSucceeds(updateDoc(ref, { surveySensitive: { notes: null } }));
     });
 
-    it('★ 既有超長舊資料的 Sensitive Tier：SOS merge 寫入五個聯絡／病史欄位時不被未動到的 surveySensitive 擋下', async () => {
-      await testEnv.withSecurityRulesDisabled(async (ctx) => {
-        await setDoc(doc(ctx.firestore(), `health_report_sensitive/${ALICE}`), {
-          ...sensitiveTier(ALICE),
-          medicalInfo: '病'.repeat(100),
-          surveySensitive: {
-            vulnerable: ['長者'],
-            notes: '說'.repeat(300),
-          },
-        });
-      });
-
-      const ref = doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`);
+    // SOS 的寫法（sos.dart）：以 merge 寫入姓名、Status、SOS 與五個聯絡／病史欄位，不帶 surveySensitive。
+    it('★ SOS 以 merge 寫入兩份文件：寫入後的整份文件在上限內就允許', async () => {
+      await assertSucceeds(setDoc(doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`), {
+        ...sensitiveTier(ALICE),
+        surveySensitive: { vulnerable: ['長者'], notes: cjkBytes(75) },
+      }));
       await assertSucceeds(setDoc(
-        ref,
+        doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`),
         {
           reporterId: ALICE,
           phone: '0912345678',
@@ -1022,51 +931,30 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
         },
         { merge: true },
       ));
-    });
 
-    it('既有超長舊資料的 Sensitive Tier：改寫 surveySensitive 時仍檢查 notes 上限（75 bytes）', async () => {
-      await testEnv.withSecurityRulesDisabled(async (ctx) => {
-        await setDoc(doc(ctx.firestore(), `health_report_sensitive/${ALICE}`), {
-          ...sensitiveTier(ALICE),
-          medicalInfo: '病'.repeat(100),
-          surveySensitive: {
-            vulnerable: ['長者'],
-            notes: '說'.repeat(300),
-          },
-        });
-      });
-
-      const ref = doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`);
-      await assertFails(updateDoc(ref, {
-        surveySensitive: { vulnerable: ['長者'], notes: 'a'.repeat(76) },
-      }));
-      await assertFails(updateDoc(ref, {
-        surveySensitive: { vulnerable: ['長者'], notes: cjkBytes(76) },
-      }));
-      await assertSucceeds(updateDoc(ref, {
-        surveySensitive: { vulnerable: ['長者'], notes: 'a'.repeat(75) },
-      }));
-      await assertSucceeds(updateDoc(ref, {
-        surveySensitive: { vulnerable: ['長者'], notes: cjkBytes(75) },
+      await assertSucceeds(setDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), detailTier(ALICE)));
+      await assertSucceeds(updateDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), {
+        sos: true,
+        status: '未宣告',
+        reportTime: '2026-10-12T10:05:00.000Z',
       }));
     });
 
-    it('★ 既有超長 name 的 Detail Tier：只改 sos／status／reportTime 允許，改寫超長 name 被擋', async () => {
+    // App 送出前已在字元邊界截斷，後端不會有超過上限的資料；規則不為這種文件留例外。
+    it('update 檢查寫入後的整份文件：沒動到的欄位超過上限也被擋', async () => {
       await testEnv.withSecurityRulesDisabled(async (ctx) => {
         await setDoc(
           doc(ctx.firestore(), `health_reports/${ALICE}`),
           detailTier(ALICE, { name: 'a'.repeat(40) }),
         );
+        await setDoc(doc(ctx.firestore(), `health_report_sensitive/${ALICE}`), {
+          ...sensitiveTier(ALICE),
+          surveySensitive: { notes: '說'.repeat(300) },
+        });
       });
 
-      const ref = doc(dbFor(ALICE), `health_reports/${ALICE}`);
-      await assertSucceeds(updateDoc(ref, {
-        sos: true,
-        status: '未宣告',
-        reportTime: '2026-10-12T10:05:00.000Z',
-      }));
-      await assertFails(updateDoc(ref, { name: 'b'.repeat(19) }));
-      await assertSucceeds(updateDoc(ref, { name: 'b'.repeat(18) }));
+      await assertFails(updateDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), { sos: true, status: '未宣告' }));
+      await assertFails(updateDoc(doc(dbFor(ALICE), `health_report_sensitive/${ALICE}`), { phone: '0911111111' }));
     });
   });
 
@@ -1202,7 +1090,7 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
         surveySensitive: { notes: cjkBytes(76) },
       }));
 
-      // 回填是整份覆寫：既有文件含超長舊資料時，只改其他欄位而不截斷超長欄位也會被擋。
+      // 回填是整份覆寫：既有文件含超長資料時，只改其他欄位而不截斷超長欄位也會被擋。
       await testEnv.withSecurityRulesDisabled(async (ctx) => {
         await setDoc(doc(ctx.firestore(), `health_reports/${ALICE}`), detailTier(ALICE, { name: 'a'.repeat(40) }));
       });
@@ -1468,17 +1356,6 @@ describe('reporter_handles（#110：Reporter Handle 與帳號的對應只給 Adm
       await assertFails(register(ALICE, HANDLE, installation(HANDLE, { noticePublicKey: 'ab'.repeat(32) })));
       await assertFails(register(ALICE, HANDLE, installation(HANDLE, { noticePublicKey: Array(32).fill(9) })));
       await assertFails(register(ALICE, HANDLE, installation(HANDLE, { noticePublicKey: null })));
-    });
-
-    it('★ 舊版 App 沒有 noticePublicKey 的文件，下次啟動整份覆寫時補上', async () => {
-      await testEnv.withSecurityRulesDisabled(async (ctx) => {
-        await setDoc(doc(ctx.firestore(), pathOf(ALICE)), {
-          reporterHandle: HANDLE,
-          signingPublicKey: bytesOf(32),
-          registeredAt: Timestamp.now(),
-        });
-      });
-      await assertSucceeds(register(ALICE));
     });
 
     it('Handle 必須是小寫 12 碼十六進位', async () => {
@@ -2857,7 +2734,7 @@ describe('health_reports 互助任務狀態', () => {
     }));
   });
 
-  it('協助者可以認領別人的回報（含還沒有 taskStatus 欄位的舊文件）', async () => {
+  it('協助者可以認領別人的回報（含還沒有 taskStatus 欄位的文件）', async () => {
     await seed();
     await assertSucceeds(updateDoc(doc(dbFor(BOB), 'health_reports/report-alice'), {
       taskStatus: 'accepted',
@@ -2974,7 +2851,7 @@ describe('health_reports 一人一筆', () => {
     await assertFails(setDoc(doc(dbFor(BOB), `health_reports/${ALICE}`), ownReport(BOB)));
   });
 
-  it('不能用隨機 ID 建立回報（舊版 add() 的寫法）', async () => {
+  it('不能用隨機 ID 建立回報（add() 的寫法）', async () => {
     await assertFails(setDoc(doc(dbFor(ALICE), 'health_reports/random-id'), ownReport(ALICE)));
   });
 
@@ -2995,8 +2872,8 @@ describe('health_reports 一人一筆', () => {
 });
 
 // SOS 是 Health Report 上的標記（ADR-0004、#83）：寫在 Reporter 自己的 health_reports/{uid}，
-// 沿用 Detail Tier 的讀取規則與一人一份；sos_requests 停用。
-describe('SOS（#83：health_reports 的 sos 欄位，停用 sos_requests）', () => {
+// 沿用 Detail Tier 的讀取規則與一人一份；舊的 sos_requests 已移除。
+describe('SOS（#83：health_reports 的 sos 欄位，移除 sos_requests）', () => {
   const sosReport = (uid, extra = {}) => ({
     id: 'report-uuid',
     reporterId: uid,
@@ -3012,20 +2889,6 @@ describe('SOS（#83：health_reports 的 sos 欄位，停用 sos_requests）', (
   const seed = async (extra = {}) => {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       await setDoc(doc(ctx.firestore(), `health_reports/${ALICE}`), sosReport(ALICE, extra));
-    });
-  };
-  const seedLegacySos = async () => {
-    await testEnv.withSecurityRulesDisabled(async (ctx) => {
-      await setDoc(doc(ctx.firestore(), 'sos_requests/legacy-alice'), {
-        userId: ALICE,
-        userName: 'Alice',
-        phone: '0912345678',
-        latitude: 25.033,
-        longitude: 121.5654,
-        bloodType: 'O',
-        medicalInfo: '盤尼西林過敏',
-        status: 'active',
-      });
     });
   };
 
@@ -3078,26 +2941,18 @@ describe('SOS（#83：health_reports 的 sos 欄位，停用 sos_requests）', (
     await assertFails(updateDoc(ref, { taskStatus: 'done', helperId: BOB, sos: false }));
   });
 
-  it('★ 一般登入帳號讀不到他人在 sos_requests 的舊資料（#64）', async () => {
-    await seedLegacySos();
-    await assertFails(getDoc(doc(dbFor(BOB), 'sos_requests/legacy-alice')));
-    await assertFails(getDocs(collection(dbFor(BOB), 'sos_requests')));
-  });
-
-  it('本人仍讀得到自己在 sos_requests 的舊資料', async () => {
-    await seedLegacySos();
-    await assertSucceeds(getDoc(doc(dbFor(ALICE), 'sos_requests/legacy-alice')));
-  });
-
-  it('★ Verified Rescuer 也讀不到 sos_requests 的舊資料：沒有任務可以對應（ADR-0005）', async () => {
-    await seedLegacySos();
-    await assertFails(getDoc(doc(dbFor(RESCUER), 'sos_requests/legacy-alice')));
-  });
-
-  it('★ 不能再新建 sos_requests（連自己的也不行）', async () => {
-    await assertFails(setDoc(doc(dbFor(ALICE), 'sos_requests/new'), {
-      userId: ALICE,
-      status: 'active',
-    }));
+  // App 還在實驗階段、測試前會清空資料，不保留舊集合的規則：沒有 match 的路徑一律拒絕。
+  it('★ 已移除的 sos_requests 與 pledges：任何人都不能讀寫', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'sos_requests/alice'), { userId: ALICE, status: 'active' });
+      await setDoc(doc(ctx.firestore(), 'pledges/alice'), { userId: ALICE, itemId: 'water', quantity: 1 });
+    });
+    for (const path of ['sos_requests', 'pledges']) {
+      for (const uid of [ALICE, RESCUER, ADMIN]) {
+        await assertFails(getDoc(doc(dbFor(uid), `${path}/alice`)));
+        await assertFails(setDoc(doc(dbFor(uid), `${path}/new`), { userId: uid }));
+        await assertFails(deleteDoc(doc(dbFor(uid), `${path}/alice`)));
+      }
+    }
   });
 });
