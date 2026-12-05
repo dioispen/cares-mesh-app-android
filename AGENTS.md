@@ -27,7 +27,7 @@ The application follows a clean architecture pattern, heavily modularized by fea
 | `mesh/` | **Mesh Networking**: Logic for peer discovery, advertising, and message routing. |
 | `protocol/` | **Wire Protocol**: Definitions of messages exchanged between peers. |
 | `adminnotice/` | **Admin Notice** (`docs/ADMIN_NOTICE_V1.md`): `AdminNoticeInbox` runs every received notice, from the backend or the mesh (0x31), through the processing rules, opens targeted ones with this device's recipient key (`identity/AdminNoticeRecipientKeyStore`, behind a port), schedules a Gateway's injection into the mesh, and offers every verified notice in the mesh to the running mesh service's gossip sync (`AdminNoticeSyncSet`, never `onPublicPacketSeen`); a verified notice that replaces another puts it in the in-memory revocation record, takes it out of sync and marks it corrected or withdrawn; Firebase-free. Also the local store (corrected and withdrawn notices lose their content there) and notifications, and the receipt port (`AdminNoticeReceipts`) the presenter and the Flutter bridge hand a targeted notice's delivery and first reading to. `mesh/` may depend on it; a 0x31's senderID is a messageId, never a peer (`mesh/AdminNoticeTraffic`). |
-| `gateway/` | **Gateway** (ADR-0009, ADR-0011): the only Kotlin code using Firebase; uploads to `mesh_reports`, listens to `admin_notices`, writes Admin Notice receipts (`FirestoreAdminNoticeReceipts`). |
+| `gateway/` | **Gateway** (ADR-0009, ADR-0011, ADR-0015): the only Kotlin code using Firebase; uploads `mesh_reports` (with the opaque Admin Envelope), listens to `admin_notices`, writes Admin Notice receipts (`FirestoreAdminNoticeReceipts`). |
 | `crypto/` | **Security**: Cryptographic primitives and key management. |
 | `noise/` | **Encryption**: Implementation of the Noise Protocol Framework for secure channels. |
 | `identity/` | **User Identity**: Management of user profiles and public/private keys. |
@@ -51,7 +51,7 @@ The application follows a clean architecture pattern, heavily modularized by fea
 ### Authentication & Data Management
 - **Firestore Integration**: Used for user registration/login and health information packet storage. Provides secure cloud-based authentication and data persistence.
 - **Health Data Upload**: Integrated with Firestore for secure transmission and storage of health information packets from Flutter UI.
-- **Mesh Gateway** (`gateway/`, ADR-0009, ADR-0011): the only Kotlin code that uses Firebase, in both directions of the Gateway. It runs inside `MeshForegroundService` and reads the FirebaseAuth sign-in state shared with Flutter. Outbound, it writes other people's verified Health Reports (Broadcast Tier only) to `mesh_reports`; inbound, it listens to `admin_notices` and hands each Admin Notice's `wire` to the Inbox. It also writes this account's receipts for targeted Admin Notices (`admin_notices/{messageId}/receipts/{uid}`) through Firestore's offline queue, never waiting for the server; `BitchatApplication` passes that adapter to `AdminNotices.install`. Keep Firebase out of `mesh/` and `adminnotice/`: the protocol layer hands reports over through `VerifiedHealthReportBridge`, and the Gateway (Firestore copies) and the mesh (0x31 packets) hand notices in through `AdminNoticeBridge` to `AdminNoticeInbox`, which trusts only the Administrators' signature.
+- **Mesh Gateway** (`gateway/`, ADR-0009, ADR-0011, ADR-0015): the only Kotlin code that uses Firebase, in both directions of the Gateway. It runs inside `MeshForegroundService` and reads the FirebaseAuth sign-in state shared with Flutter. Outbound, it writes other people's verified Health Reports (Broadcast Tier plus the opaque 369-byte Admin Envelope, `schemaVersion` 3) to `mesh_reports` without decrypting the Admin Envelope; inbound, it listens to `admin_notices` and hands each Admin Notice's `wire` to the Inbox. It also writes this account's receipts for targeted Admin Notices (`admin_notices/{messageId}/receipts/{uid}`) through Firestore's offline queue, never waiting for the server; `BitchatApplication` passes that adapter to `AdminNotices.install`. Keep Firebase out of `mesh/` and `adminnotice/`: the protocol layer hands reports over through `VerifiedHealthReportBridge`, and the Gateway (Firestore copies) and the mesh (0x31 packets) hand notices in through `AdminNoticeBridge` to `AdminNoticeInbox`, which trusts only the Administrators' signature.
 
 ## 4. Development Standards
 
@@ -63,7 +63,7 @@ The application follows a clean architecture pattern, heavily modularized by fea
 
 ### Commit messages
 - Title 與 description 一律使用**繁體中文**撰寫。
-- 例外：`CONTEXT.md` 定義的領域語彙（Health Report、Status、Reporter、Broadcast Tier、Detail Tier、Severity、Severity Inflation、Relay Decision 等）維持原文，不要翻譯或改寫，以免與 `CONTEXT.md` 的 _Avoid_ 清單衝突。
+- 例外：`GLOSSARY.md` 定義的領域語彙（Health Report、Status、Reporter、Broadcast Tier、Detail Tier、Severity、Severity Inflation、Relay Decision 等）維持原文，不要翻譯或改寫，以免與 `GLOSSARY.md` 的 _Avoid_ 清單衝突。
 - 其他技術識別字（類別名、檔名、指令、type prefix 如 `fix:` / `docs:`）同樣保留原文。
 
 ### Testing
@@ -101,7 +101,7 @@ Issues live in GitHub Issues (via the `gh` CLI). See `docs/agents/issue-tracker.
 
 ### Domain docs
 
-Single-context layout — `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+Single-context layout — `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
 
 ---
 *Note: This file is intended to assist AI agents in navigating and modifying the codebase efficiently. Always verify context by reading the actual files before making changes.*

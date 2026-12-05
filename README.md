@@ -7,7 +7,7 @@
 
 本專案是 [bitchat-android](https://github.com/permissionlesstech/bitchat-android) 的**修改版 fork**，保留其 BLE mesh 傳輸層與二進位協定，在其上加入災害應變的應用層。**詳細的來源說明與 GPLv3 授權義務見 [NOTICE.md](NOTICE.md)。**
 
-領域語彙以 [CONTEXT.md](CONTEXT.md) 為準（Health Report、Status、Severity 等詞在本專案有精確定義，不可混用）。
+領域語彙以 [GLOSSARY.md](GLOSSARY.md) 為準（Health Report、Status、Severity 等詞在本專案有精確定義，不可混用）。
 
 ---
 
@@ -183,7 +183,7 @@ app/.../flutter/BitchatFlutterChannels.kt   Kotlin 端橋接
 
 | 文件 | 內容 |
 |---|---|
-| [CONTEXT.md](CONTEXT.md) | 領域語彙 — 專案用詞的權威定義 |
+| [GLOSSARY.md](GLOSSARY.md) | 領域語彙 — 專案用詞的權威定義 |
 | [docs/PLAN.md](docs/PLAN.md) | 專題改善計畫、實驗矩陣、時程與分工 |
 | [NOTICE.md](NOTICE.md) | fork 來源、GPLv3 義務、第三方元件 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 分支策略與 commit 規範 |

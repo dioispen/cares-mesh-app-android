@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/models/health_report_delivery.dart';
+import 'package:flutter_ui/models/health_survey.dart';
 import 'package:flutter_ui/models/user.dart';
 import 'package:flutter_ui/screens/sos_screen.dart' show sosDeliveryMessage;
 import 'package:flutter_ui/services/sos.dart';
@@ -176,6 +177,11 @@ void main() {
       expect(fields['taskStatus'], 'waiting');
       expect(fields.containsKey('helperId'), isTrue);
       expect(fields['helperId'], isNull);
+      // merge 寫入，Helper 按下的時間要明寫 null 才會清掉（#176）。
+      expect(fields.containsKey('acceptedAt'), isTrue);
+      expect(fields['acceptedAt'], isNull);
+      expect(fields.containsKey('doneAt'), isTrue);
+      expect(fields['doneAt'], isNull);
       expect(fields.containsKey('description'), isTrue);
       expect(fields['description'], isNull);
       expect(fields['name'], 'Alice');
@@ -188,6 +194,8 @@ void main() {
 
       expect(fields.keys, isNot(contains('taskStatus')));
       expect(fields.keys, isNot(contains('helperId')));
+      expect(fields.keys, isNot(contains('acceptedAt')));
+      expect(fields.keys, isNot(contains('doneAt')));
       expect(fields.keys, isNot(contains('description')));
     });
 
@@ -198,7 +206,7 @@ void main() {
       expect(
         fields.keys.toSet().difference({
           'id', 'reporterId', 'name', 'area', 'status', 'description',
-          'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId',
+          'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId', 'acceptedAt', 'doneAt',
         }),
         isEmpty,
       );
@@ -233,6 +241,43 @@ void main() {
 
     test('不帶 surveySensitive：merge 寫入時才不會清掉健康回報填過的調查（ADR-0007）', () {
       expect(cloudSosSensitiveFields(user).keys, isNot(contains('surveySensitive')));
+    });
+
+    test('既有的超長個人檔案在 SOS 寫入時於字元邊界截斷，不擋下 SOS（ADR-0015）', () {
+      final overlongUser = AppUser(
+        id: 'alice',
+        name: 'a王小明王大明王',
+        phone: '0912-345-678-901234',
+        area: '南投縣埔里鎮超長居住區域地址一二三',
+        emergencyContactName: '一二三四五六七',
+        emergencyContactPhone: '0987-654-321-012345',
+        emergencyContactRelation: '表哥的鄰居',
+        bloodType: 'O',
+        medicalInfo: 'a${'病' * 25}',
+        registeredAt: DateTime(2024),
+      );
+      final now = DateTime.utc(2026, 10, 22, 10);
+
+      for (final mode in CloudSosWrite.values) {
+        final detail = cloudSosFields(
+          mode,
+          reporter: (id: overlongUser.id, name: overlongUser.name, area: overlongUser.area),
+          report: (status: '重傷', sos: true),
+          lat: null,
+          lng: null,
+          now: now,
+        );
+        expect(detail['name'], 'a王小明王大', reason: 'mode=$mode');
+        expect(detail['area'], '南投縣埔里鎮超長居住', reason: 'mode=$mode');
+      }
+
+      final sensitive = cloudSosSensitiveFields(overlongUser);
+      expect(sensitive.containsKey('surveySensitive'), isFalse);
+      expect(sensitive['phone'], '0912-345-678-901');
+      expect(sensitive['medicalInfo'], 'a${'病' * 19}');
+      expect(sensitive['emergencyContactName'], '一二三四五六');
+      expect(sensitive['emergencyContactPhone'], '0987-654-321-012');
+      expect(sensitive['emergencyContactRelation'], '表哥的鄰');
     });
   });
 
@@ -310,6 +355,53 @@ void main() {
       const d = HealthReportDelivery(withLocation: false, uploadQueued: true);
 
       expect(sosDeliveryMessage(d), '附近裝置已收到求救，雲端尚未上傳，恢復連線後會自動送出。沒有附上位置，請設法告知所在地。');
+    });
+  });
+
+  group('sosAdminEnvelopeSurvey：舉起或撤回 SOS 時沿用上一次的狀況調查', () {
+    const previous = HealthSurvey(
+      injuries: ['四肢骨折', '擦傷'],
+      mobility: '需要協助才能移動',
+      location: '家中',
+      companions: 2,
+      housing: '輕微損壞，仍可居住',
+      needs: ['飲用水'],
+      vulnerable: ['長者'],
+      selfVulnerable: ['慢性病患'],
+      notes: '需要藥物',
+    );
+
+    test('沒有填過調查時回傳 null', () {
+      expect(sosAdminEnvelopeSurvey(null, '未宣告'), isNull);
+      expect(sosAdminEnvelopeSurvey(null, '安全'), isNull);
+    });
+
+    test('Status 維持重傷時保留全部傷勢與調查欄位', () {
+      final result = sosAdminEnvelopeSurvey(previous, '重傷')!;
+      expect(result.injuries, ['四肢骨折', '擦傷']);
+      expect(result.mobility, '需要協助才能移動');
+      expect(result.notes, '需要藥物');
+    });
+
+    test('Status 為輕傷時只保留輕傷選項', () {
+      final result = sosAdminEnvelopeSurvey(previous, '輕傷')!;
+      expect(result.injuries, ['擦傷']);
+      expect(result.notes, '需要藥物');
+    });
+
+    test('Status 為安全或未宣告時清掉傷勢、保留其餘調查欄位', () {
+      for (final status in ['安全', '未宣告']) {
+        final result = sosAdminEnvelopeSurvey(previous, status)!;
+        expect(result.injuries, isEmpty, reason: status);
+        expect(result.mobility, '需要協助才能移動', reason: status);
+        expect(result.location, '家中', reason: status);
+        expect(result.companions, 2, reason: status);
+        expect(result.housing, '輕微損壞，仍可居住', reason: status);
+        expect(result.needs, ['飲用水'], reason: status);
+        expect(result.vulnerable, ['長者'], reason: status);
+        expect(result.selfVulnerable, ['慢性病患'], reason: status);
+        expect(result.notes, '需要藥物', reason: status);
+      }
     });
   });
 }

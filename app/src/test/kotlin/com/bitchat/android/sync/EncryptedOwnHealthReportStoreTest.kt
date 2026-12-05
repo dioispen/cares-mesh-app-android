@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import com.bitchat.android.identity.SecureIdentityStateManager
+import com.bitchat.android.protocol.HealthReportPayload
+import com.bitchat.android.protocol.HealthStatus
 import com.bitchat.android.service.HealthReportBroadcast
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -69,7 +71,14 @@ class EncryptedOwnHealthReportStoreTest {
     fun `a kept report survives a restart through the real store`() = runBlocking {
         val myPeerID = "0102030405060708"
         val now = 1_800_000_000_000L
-        val sent = HealthReportBroadcast.packet(myPeerID, byteArrayOf(2, 1, 9), timestamp = now - 1_000)
+        val payload = HealthReportPayload(
+            reporterHandle = "abcdef012345",
+            status = HealthStatus.MINOR,
+            location = null,
+            reportTimeMillis = now - 1_000,
+            adminEnvelope = HealthReportPayload.noKeyAdminEnvelope()
+        ).encode()
+        val sent = HealthReportBroadcast.packet(myPeerID, payload, timestamp = now - 1_000)
             .copy(signature = ByteArray(64) { 7 })
 
         OwnHealthReportKeeper(myPeerID, store(), nowMs = { now }).keep(sent)

@@ -56,6 +56,7 @@ class _HealthScreenState extends State<HealthScreen>
   /// 互救任務清單；第一次收到之前為 null。
   MutualAidTaskList? _taskList;
   StreamSubscription<MutualAidTaskList>? _tasksSubscription;
+  StreamSubscription<BleTaskSyncFailure>? _bleSyncFailureSubscription;
   StreamSubscription<OwnReport>? _ownReportSubscription;
 
   /// 互救任務目前顯示哪一個分頁。
@@ -113,6 +114,7 @@ class _HealthScreenState extends State<HealthScreen>
   void dispose() {
     mascotRouteObserver.unsubscribe(this);
     _tasksSubscription?.cancel();
+    _bleSyncFailureSubscription?.cancel();
     _ownReportSubscription?.cancel();
     _tabController.dispose();
     super.dispose();
@@ -249,6 +251,23 @@ class _HealthScreenState extends State<HealthScreen>
     _tasksSubscription = _board.watch().listen((list) {
       if (mounted) setState(() => _taskList = list);
     });
+    _bleSyncFailureSubscription = _board.watchBleSyncFailures().listen(_onBleSyncFailure);
+  }
+
+  /// BLE 任務的進度寫入 Firestore 失敗（例如兩位離線 Rescuer 接下同一筆，連上網時後到者被規則擋下），
+  /// 或合併時發現後端那筆已由別人接下，自己的進度不寫回（#176）。
+  void _onBleSyncFailure(BleTaskSyncFailure failure) {
+    if (!mounted) return;
+    // 若剛按完按鈕就立刻被拒，把前一則「已接受」提示收掉，讓失敗訊息立刻出現。
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    final message = failure.takenByOther
+        ? '${failure.taskName} 可能已被其他夥伴先接走，你在藍牙任務上的進度沒有寫回'
+        : switch ((failure.denied, failure.status)) {
+            (true, TaskStatus.accepted) => '${failure.taskName} 的進度寫入被拒，可能已被其他夥伴先接走',
+            (true, _) => '${failure.taskName} 的任務進度更新被拒',
+            (false, _) => '${failure.taskName} 的任務進度同步失敗，請稍後再試',
+          };
+    _showTaskSnackBar(message, _red);
   }
 
   Future<void> _loadVerifiedRescuer(String uid) async {

@@ -14,24 +14,31 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * [MeshReportUploader] backed by Firestore (ADR-0009): one `set` of `mesh_reports/{reporterHandle}`
- * per report, overwriting the whole document (never a merge) and never reading first, to spare the
- * Spark plan's read quota. Thin on purpose: [MeshGateway] decides what to upload; this only shapes
- * the document and sorts Firestore's answer into an [UploadResult].
+ * [MeshReportUploader] backed by Firestore (ADR-0009, ADR-0015): one `set` of
+ * `mesh_reports/{reporterHandle}` per report (schemaVersion 3, carrying the opaque Admin Envelope),
+ * overwriting the whole document (never a merge) and never reading first, to spare the Spark plan's
+ * read quota. Thin on purpose: [MeshGateway] decides what to upload; this only shapes the document
+ * and sorts Firestore's answer into an [UploadResult].
  *
  * Firestore's persistence stays on (Flutter's SOS screen relies on its offline cache), so a write
  * cut off by a lost connection can sit in the SDK's on-disk queue until it is sent; ADR-0009
  * accepts that.
  */
-class FirestoreMeshReportUploader(
-    private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance(),
+class FirestoreMeshReportUploader internal constructor(
+    private val setDocument: (path: String, document: Map<String, Any?>) -> Task<*>,
     private val timeoutMs: Long = UPLOAD_TIMEOUT_MS
 ) : MeshReportUploader {
 
+    constructor(
+        firestore: FirebaseFirestore = FirebaseFirestore.getInstance(),
+        timeoutMs: Long = UPLOAD_TIMEOUT_MS
+    ) : this(
+        setDocument = { path, document -> firestore.document(path).set(document) },
+        timeoutMs = timeoutMs
+    )
+
     override suspend fun upload(report: GatewayReport, gatewayUid: String): UploadResult = try {
-        val write = firestore.collection(MESH_REPORTS)
-            .document(report.reporterHandle)
-            .set(meshReportDocument(report, gatewayUid))
+        val write = setDocument("$MESH_REPORTS/${report.reporterHandle}", meshReportDocument(report, gatewayUid))
         // A write completes only once the server acknowledges it; with the connection gone it
         // would wait for as long as that lasts.
         if (withTimeoutOrNull(timeoutMs) { write.awaitCompletion() } != null) {
@@ -55,14 +62,15 @@ class FirestoreMeshReportUploader(
 
 internal const val MESH_REPORTS = "mesh_reports"
 
-/** 2: `lat`／`lng` replaced the geohash-6 `geohash` field (ADR-0008). */
-internal const val MESH_REPORT_SCHEMA_VERSION = 2
+/** 3：新增 369 bytes 的 adminEnvelope（ADR-0015）；2 是不含 Admin Envelope 的版本。 */
+internal const val MESH_REPORT_SCHEMA_VERSION = 3
 
 /**
- * The `mesh_reports/{reporterHandle}` document: the Broadcast Tier as received, plus what an
- * Administrator needs to audit it and, later, to verify its signature (MESH_GATEWAY.md §5.2).
- * `firestore.rules` accepts exactly these keys. `lat`／`lng` are the Reporter's precise location,
- * in the same form `health_reports` uses, or both null when the report has none.
+ * The `mesh_reports/{reporterHandle}` document: the Broadcast Tier and opaque 369-byte Admin
+ * Envelope as received, plus what an Administrator needs to audit it and verify its signature
+ * (MESH_GATEWAY.md §5.2, ADMIN_ENVELOPE_V1.md §9.1). `firestore.rules` accepts exactly these 13
+ * keys. `lat`／`lng` are the Reporter's precise location, in the same form `health_reports` uses,
+ * or both null when the report has none.
  */
 internal fun meshReportDocument(report: GatewayReport, gatewayUid: String): Map<String, Any?> = mapOf(
     "schemaVersion" to MESH_REPORT_SCHEMA_VERSION,
@@ -76,7 +84,8 @@ internal fun meshReportDocument(report: GatewayReport, gatewayUid: String): Map<
     "gatewayUid" to gatewayUid,
     "senderPeerId" to report.senderPeerID,
     "rawPacket" to Blob.fromBytes(report.rawPacket),
-    "announcement" to report.announcement?.let(Blob::fromBytes)
+    "announcement" to report.announcement?.let(Blob::fromBytes),
+    "adminEnvelope" to Blob.fromBytes(report.adminEnvelope)
 )
 
 /**
@@ -90,8 +99,8 @@ internal fun classifyUploadFailure(e: Exception): UploadResult =
         UploadResult.TRANSIENT_FAILURE
     }
 
-private suspend fun Task<*>.awaitCompletion(): Unit = suspendCancellableCoroutine { continuation ->
-    addOnCompleteListener { task ->
+private suspend fun <T> Task<T>.awaitCompletion(): Unit = suspendCancellableCoroutine { continuation ->
+    addOnCompleteListener(Runnable::run) { task ->
         val error = task.exception
         when {
             error != null -> continuation.resumeWithException(error)

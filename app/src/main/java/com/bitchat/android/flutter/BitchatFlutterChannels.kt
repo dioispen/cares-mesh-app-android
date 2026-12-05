@@ -17,6 +17,7 @@ import com.bitchat.android.service.MeshForegroundService
 import com.bitchat.android.service.MeshBackgroundStatus
 import com.bitchat.android.crypto.EncryptionService
 import com.bitchat.android.onboarding.PermissionManager
+import com.bitchat.android.protocol.AdminEnvelopeSealer
 import com.bitchat.android.protocol.BitchatPacket
 import com.bitchat.android.protocol.SupplyExchangePacket
 import com.bitchat.android.service.SupplyExchangeBroadcast
@@ -60,7 +61,13 @@ class BitchatFlutterChannels(
     /** 讀加密身分儲存區（keystore 與磁碟）的地方，不在主執行緒。 */
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     /** 本機 Ed25519 簽章公鑰（ANNOUNCE 裡的那一把）；mesh service 還不存在時為 null。 */
-    private val signingPublicKey: () -> ByteArray? = { MeshServiceHolder.meshService?.getSigningPublicKey() }
+    private val signingPublicKey: () -> ByteArray? = { MeshServiceHolder.meshService?.getSigningPublicKey() },
+    /** Admin Envelope 加密快取：明文、keyId 與 Reporter Handle 都未變時沿用上一份密文（ADR-0015）。 */
+    private val adminEnvelopeSealer: AdminEnvelopeSealer = AdminEnvelopeSealer(),
+    /** 交給 mesh 廣播 Health Report；預設走 [HealthReportBroadcast.send]。 */
+    private val broadcastHealthReport: (ByteArray) -> Boolean = { payload ->
+        HealthReportBroadcast.send(MeshServiceHolder.meshService, payload)
+    }
 ) : BridgeMethodHandler {
 
     private val methodChannel = MethodChannel(messenger, METHOD_CHANNEL_NAME)
@@ -240,9 +247,9 @@ class BitchatFlutterChannels(
                             (call.arguments as List<*>).filterIsInstance<Int>().map { it.toByte() }.toByteArray()
                         }
                         is Map<*, *> -> {
-                            // 如果仍然是 Map（JSON），則轉換為 HealthReportPayload 進行二進制編碼
+                            // 將 Flutter 傳來的 Broadcast Tier 與 Admin Envelope 明文欄位編碼並加密
                             HealthReportBridgeMap
-                                .toPayload(call.arguments as Map<*, *>)
+                                .toPayload(call.arguments as Map<*, *>, adminEnvelopeSealer)
                                 ?.encode()
                         }
                         else -> null
@@ -334,7 +341,7 @@ class BitchatFlutterChannels(
     private fun sendHealthReportPacket(payload: ByteArray): Boolean {
         Log.d("BitchatBridge", "🔄 正在發送 HEALTH_REPORT 封包，大小: ${payload.size}，TTL: ${HealthReportBroadcast.DEFAULT_TTL}")
         // 通過 BluetoothMeshService 廣播 HEALTH_REPORT 封包
-        val sent = HealthReportBroadcast.send(MeshServiceHolder.meshService, payload)
+        val sent = broadcastHealthReport(payload)
         if (sent) {
             Log.d("BitchatBridge", "📤 HEALTH_REPORT 已提交給網格服務")
         } else {

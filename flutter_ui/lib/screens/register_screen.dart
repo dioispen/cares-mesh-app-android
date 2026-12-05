@@ -3,10 +3,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/field_caps.dart';
 import '../models/user.dart';
 import '../models/profile_validation.dart';
 import '../services/auth_service.dart';
 import '../widgets/user_avatar.dart';
+import '../widgets/utf8_byte_input.dart';
 import 'verify_email_screen.dart';
 import 'login_screen.dart';
 
@@ -23,7 +25,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   static const _brown = Color(0xFF5C3D2E);
 
   final _pageController = PageController();
-  final AuthService _authService = AuthService();
+  late final AuthService _authService = AuthService();
   int _currentStep = 0;
   bool _isSaving = false;
 
@@ -68,6 +70,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   // Step 3：健康資訊（可選）
   String? _bloodType;
   final _medicalCtrl = TextEditingController();
+  final _step3Key = GlobalKey<FormState>();
 
   @override
   void dispose() {
@@ -88,6 +91,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
     if (_currentStep == 0 && !_step0Key.currentState!.validate()) return;
     if (_currentStep == 1 && !_step1Key.currentState!.validate()) return;
     if (_currentStep == 2 && !_step2Key.currentState!.validate()) return;
+    if (_currentStep == 3 && !(_step3Key.currentState?.validate() ?? true)) return;
 
     if (_currentStep < 3) {
       _pageController.nextPage(
@@ -111,6 +115,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   }
 
   Future<void> _submit() async {
+    if (_step3Key.currentState != null && !_step3Key.currentState!.validate()) return;
     setState(() => _isSaving = true);
     try {
       // 1. Firebase Auth 註冊
@@ -233,6 +238,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                     relationCtrl: _ecRelationCtrl,
                   ),
                   _Step3HealthInfo(
+                    formKey: _step3Key,
                     bloodType: _bloodType,
                     medicalCtrl: _medicalCtrl,
                     onBloodTypeChanged: (v) => setState(() => _bloodType = v),
@@ -504,6 +510,7 @@ class _Step1BasicInfo extends StatelessWidget {
               controller: nameCtrl,
               hint: '例：王小明',
               icon: Icons.person_outline_rounded,
+              maxBytes: FieldCaps.name,
               validator: ProfileValidation.name,
             ),
             const SizedBox(height: 16),
@@ -513,6 +520,8 @@ class _Step1BasicInfo extends StatelessWidget {
               hint: '例：0912-345-678',
               icon: Icons.phone_outlined,
               keyboardType: TextInputType.phone,
+              maxBytes: FieldCaps.phone,
+              asciiOnly: true,
               inputFormatters: [FilteringTextInputFormatter.allow(ProfileValidation.phoneCharacters)],
               validator: ProfileValidation.phone,
             ),
@@ -522,6 +531,7 @@ class _Step1BasicInfo extends StatelessWidget {
               controller: areaCtrl,
               hint: '例：南投縣埔里鎮',
               icon: Icons.location_on_outlined,
+              maxBytes: FieldCaps.area,
               validator: ProfileValidation.area,
             ),
           ],
@@ -553,6 +563,7 @@ class _Step2EmergencyContact extends StatelessWidget {
               controller: nameCtrl,
               hint: '例：王大明',
               icon: Icons.person_outline_rounded,
+              maxBytes: FieldCaps.emergencyContactName,
               validator: ProfileValidation.emergencyContactName,
             ),
             const SizedBox(height: 16),
@@ -562,6 +573,8 @@ class _Step2EmergencyContact extends StatelessWidget {
               hint: '例：0923-456-789',
               icon: Icons.phone_outlined,
               keyboardType: TextInputType.phone,
+              maxBytes: FieldCaps.emergencyContactPhone,
+              asciiOnly: true,
               inputFormatters: [FilteringTextInputFormatter.allow(ProfileValidation.phoneCharacters)],
               validator: ProfileValidation.emergencyContactPhone,
             ),
@@ -571,6 +584,7 @@ class _Step2EmergencyContact extends StatelessWidget {
               controller: relationCtrl,
               hint: '例：父親、配偶、朋友',
               icon: Icons.people_outline_rounded,
+              maxBytes: FieldCaps.emergencyContactRelation,
               validator: ProfileValidation.emergencyContactRelation,
             ),
           ],
@@ -582,11 +596,13 @@ class _Step2EmergencyContact extends StatelessWidget {
 
 // ── Step 3：健康資訊（可選）──────────────────────────────
 class _Step3HealthInfo extends StatelessWidget {
+  final GlobalKey<FormState> formKey;
   final String? bloodType;
   final TextEditingController medicalCtrl;
   final ValueChanged<String?> onBloodTypeChanged;
 
   const _Step3HealthInfo({
+    required this.formKey,
     required this.bloodType,
     required this.medicalCtrl,
     required this.onBloodTypeChanged,
@@ -599,74 +615,79 @@ class _Step3HealthInfo extends StatelessWidget {
 
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const _SectionTitle('健康資訊（可選填）', '提供給救援人員參考，有助於緊急救護'),
-          const SizedBox(height: 24),
+      child: Form(
+        key: formKey,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const _SectionTitle('健康資訊（可選填）', '提供給救援人員參考，有助於緊急救護'),
+            const SizedBox(height: 24),
 
-          // 血型選擇
-          const Text('血型',
-              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Color(0xFF3D2C1E))),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 10,
-            children: ProfileValidation.bloodTypes.map((bt) {
-              final selected = bloodType == bt;
-              return GestureDetector(
-                onTap: () => onBloodTypeChanged(selected ? null : bt),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: selected ? green : Colors.transparent,
-                    borderRadius: BorderRadius.circular(30),
-                    border: Border.all(color: selected ? green : textSecondary.withAlpha(76)),
-                  ),
-                  child: Text(
-                    bt,
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: selected ? Colors.white : textSecondary,
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.normal,
+            // 血型選擇
+            const Text('血型',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Color(0xFF3D2C1E))),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 10,
+              children: ProfileValidation.bloodTypes.map((bt) {
+                final selected = bloodType == bt;
+                return GestureDetector(
+                  onTap: () => onBloodTypeChanged(selected ? null : bt),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 200),
+                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: selected ? green : Colors.transparent,
+                      borderRadius: BorderRadius.circular(30),
+                      border: Border.all(color: selected ? green : textSecondary.withAlpha(76)),
+                    ),
+                    child: Text(
+                      bt,
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: selected ? Colors.white : textSecondary,
+                        fontWeight: selected ? FontWeight.w700 : FontWeight.normal,
+                      ),
                     ),
                   ),
-                ),
-              );
-            }).toList(),
-          ),
-          const SizedBox(height: 24),
-
-          // 慢性病 / 藥物過敏
-          _InputField(
-            label: '慢性病 / 藥物過敏',
-            controller: medicalCtrl,
-            hint: '例：糖尿病、青黴素過敏（無則留空）',
-            icon: Icons.medical_information_outlined,
-            maxLines: 3,
-          ),
-
-          const SizedBox(height: 16),
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: green.withAlpha(20),
-              borderRadius: BorderRadius.circular(12),
+                );
+              }).toList(),
             ),
-            child: const Row(
-              children: [
-                Icon(Icons.lock_outline_rounded, size: 15, color: Color(0xFF7AA67A)),
-                SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '健康資訊僅供救援使用，不會用於其他用途',
-                    style: TextStyle(fontSize: 12, color: Color(0xFF7AA67A)),
+            const SizedBox(height: 24),
+
+            // 慢性病 / 藥物過敏
+            _InputField(
+              label: '慢性病 / 藥物過敏',
+              controller: medicalCtrl,
+              hint: '例：糖尿病、青黴素過敏（無則留空）',
+              icon: Icons.medical_information_outlined,
+              maxBytes: FieldCaps.medicalInfo,
+              validator: ProfileValidation.medicalInfo,
+              maxLines: 3,
+            ),
+
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: green.withAlpha(20),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.lock_outline_rounded, size: 15, color: Color(0xFF7AA67A)),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '健康資訊僅供救援使用，不會用於其他用途',
+                      style: TextStyle(fontSize: 12, color: Color(0xFF7AA67A)),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -702,6 +723,8 @@ class _InputField extends StatelessWidget {
   final String? Function(String?)? validator;
   final int maxLines;
   final bool obscureText;
+  final int? maxBytes;
+  final bool asciiOnly;
 
   const _InputField({
     required this.label,
@@ -713,10 +736,17 @@ class _InputField extends StatelessWidget {
     this.validator,
     this.maxLines = 1,
     this.obscureText = false,
+    this.maxBytes,
+    this.asciiOnly = false,
   });
 
   @override
   Widget build(BuildContext context) {
+    final formatters = [
+      ...?inputFormatters,
+      if (maxBytes case final limit?) Utf8ByteLengthLimitingFormatter(limit),
+    ];
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -726,7 +756,7 @@ class _InputField extends StatelessWidget {
         TextFormField(
           controller: controller,
           keyboardType: keyboardType,
-          inputFormatters: inputFormatters,
+          inputFormatters: formatters.isEmpty ? null : formatters,
           validator: validator,
           maxLines: maxLines,
           obscureText: obscureText,
@@ -735,6 +765,9 @@ class _InputField extends StatelessWidget {
             hintText: hint,
             hintStyle: TextStyle(color: const Color(0xFF8C7B6E).withAlpha(153), fontSize: 14),
             prefixIcon: Icon(icon, size: 20, color: const Color(0xFF8C7B6E)),
+            counter: maxBytes == null
+                ? null
+                : Utf8ByteCounter(controller: controller, maxBytes: maxBytes!, asciiOnly: asciiOnly),
             filled: true,
             fillColor: const Color(0xFFFEFDF9),
             border: OutlineInputBorder(

@@ -1,5 +1,6 @@
 import 'package:uuid/uuid.dart';
 
+import 'field_caps.dart';
 import 'health_survey.dart';
 
 const _uuid = Uuid();
@@ -69,11 +70,12 @@ class HealthReport {
 
   /// `health_reports/{uid}` 的內容。欄位必須與 firestore.rules 的 detailTierKeys() 一致，
   /// 規則會擋下任何多出來的欄位——這份文件大家都讀得到。
+  /// 既有的超長文字欄位在 UTF-8 字元邊界截斷後才寫進後端，不擋住送出（ADR-0015）。
   Map<String, dynamic> toDetailJson() => {
         'id': id,
         'reporterId': reporterId,
-        'name': name,
-        'area': area,
+        'name': truncateUtf8(name, FieldCaps.name),
+        'area': truncateUtf8OrNull(area, FieldCaps.area),
         'status': status,
         'description': description,
         'lat': lat,
@@ -87,14 +89,16 @@ class HealthReport {
       };
 
   /// `health_report_sensitive/{uid}` 的內容。
+  /// 既有的超長文字欄位在 UTF-8 字元邊界截斷後才寫進後端，不擋住送出（ADR-0015）。
   Map<String, dynamic> toSensitiveJson() => {
         'reporterId': reporterId,
-        'phone': phone,
+        'phone': truncateUtf8OrNull(phone, FieldCaps.phone),
         'bloodType': bloodType,
-        'medicalInfo': medicalInfo,
-        'emergencyContactName': emergencyContactName,
-        'emergencyContactPhone': emergencyContactPhone,
-        'emergencyContactRelation': emergencyContactRelation,
+        'medicalInfo': truncateUtf8OrNull(medicalInfo, FieldCaps.medicalInfo),
+        'emergencyContactName': truncateUtf8OrNull(emergencyContactName, FieldCaps.emergencyContactName),
+        'emergencyContactPhone': truncateUtf8OrNull(emergencyContactPhone, FieldCaps.emergencyContactPhone),
+        'emergencyContactRelation':
+            truncateUtf8OrNull(emergencyContactRelation, FieldCaps.emergencyContactRelation),
         // 與 Detail Tier 的 survey 刻意不同名：兩份文件不共用任何個人資料欄位。
         'surveySensitive': survey?.toSensitiveMap(),
       };

@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/bridge/bitchat_bridge.dart';
+import 'package:flutter_ui/models/admin_envelope_fields.dart';
+import 'package:flutter_ui/models/field_caps.dart';
 import 'package:flutter_ui/models/health_survey.dart';
 import 'package:flutter_ui/models/user.dart';
 import 'package:flutter_ui/services/health_report_publisher.dart';
@@ -24,8 +27,16 @@ final _user = AppUser(
   registeredAt: DateTime(2024),
 );
 
-/// 一份交給 mesh 的 Broadcast Tier。
-typedef _Broadcast = ({String handle, String status, double? lat, double? lng, bool sos, DateTime reportTime});
+/// 一份交給 mesh 的 Health Report（Broadcast Tier ＋ Admin Envelope 明文欄位）。
+typedef _Broadcast = ({
+  String handle,
+  String status,
+  double? lat,
+  double? lng,
+  bool sos,
+  DateTime reportTime,
+  AdminEnvelopeFields adminEnvelope,
+});
 
 void main() {
   late InMemoryHealthReportStore store;
@@ -51,11 +62,20 @@ void main() {
           required double? lng,
           required bool sos,
           required DateTime reportTime,
+          required AdminEnvelopeFields adminEnvelope,
         }) async {
           final error = broadcastError;
           if (error != null) throw error;
           if (broadcastGates.isNotEmpty) await broadcastGates.removeAt(0).future;
-          broadcasts.add((handle: reporterHandle, status: status, lat: lat, lng: lng, sos: sos, reportTime: reportTime));
+          broadcasts.add((
+            handle: reporterHandle,
+            status: status,
+            lat: lat,
+            lng: lng,
+            sos: sos,
+            reportTime: reportTime,
+            adminEnvelope: adminEnvelope,
+          ));
         },
   );
 
@@ -79,13 +99,21 @@ void main() {
       expect(store.detail['helperId'], isNull);
     });
 
-    test('調查的 Status 改變，任務回到等待中', () async {
-      store.detail = {'status': '輕傷', 'taskStatus': 'accepted', 'helperId': 'bob'};
+    test('調查的 Status 改變，任務回到等待中，Helper 按下的時間一起清掉', () async {
+      store.detail = {
+        'status': '輕傷',
+        'taskStatus': 'done',
+        'helperId': 'bob',
+        'acceptedAt': DateTime.utc(2026, 12, 1, 8),
+        'doneAt': DateTime.utc(2026, 12, 1, 9),
+      };
 
       await publisher.submitSurvey(_user, status: '重傷', survey: const HealthSurvey());
 
       expect(store.detail['taskStatus'], 'waiting');
       expect(store.detail['helperId'], isNull);
+      expect(store.detail['acceptedAt'], isNull);
+      expect(store.detail['doneAt'], isNull);
     });
 
     test('調查的傷勢細項改變，任務回到等待中', () async {
@@ -102,13 +130,21 @@ void main() {
       expect(store.detail['description'], '骨折');
     });
 
-    test('重送相同內容，路上的協助者不會丟掉任務', () async {
-      store.detail = {'status': '輕傷', 'description': null, 'taskStatus': 'accepted', 'helperId': 'bob'};
+    test('重送相同內容，路上的協助者不會丟掉任務，接下的時間也還在', () async {
+      final acceptedAt = DateTime.utc(2026, 12, 1, 8);
+      store.detail = {
+        'status': '輕傷',
+        'description': null,
+        'taskStatus': 'accepted',
+        'helperId': 'bob',
+        'acceptedAt': acceptedAt,
+      };
 
       await publisher.submitSurvey(_user, status: '輕傷', survey: const HealthSurvey());
 
       expect(store.detail['taskStatus'], 'accepted');
       expect(store.detail['helperId'], 'bob');
+      expect(store.detail['acceptedAt'], acceptedAt);
     });
 
     test('舉起 SOS、Status 沒變，協助者的認領不受影響', () async {
@@ -688,4 +724,448 @@ void main() {
       expect(DateTime.parse(store.detail['reportTime'] as String), broadcasts.last.reportTime);
     });
   });
+
+  group('既有的超長個人檔案：送出健康回報與 SOS 都會成功，寫入截斷在字元邊界的值（ADR-0015）', () {
+    final overlongUser = AppUser(
+      id: 'alice',
+      name: 'a王小明王大明王', // 22B → 16B ('a王小明王大')
+      phone: '0912-345-678-901234', // 19B → 16B
+      area: '😀${'南' * 10}', // 34B → 4 + 24 = 28B ('😀' + 8 個「南」)
+      emergencyContactName: '一二三四五六七', // 21B → 18B
+      emergencyContactPhone: '0987-654-321-012345', // 19B → 16B
+      emergencyContactRelation: '表哥的鄰居', // 15B → 12B
+      bloodType: 'O 型',
+      medicalInfo: 'a${'病' * 25}', // 76B → 58B ('a' + 19 個「病」)
+      registeredAt: DateTime(2024),
+    );
+
+    void expectAllCapped(Map<String, Object?> detail, Map<String, Object?> sensitive) {
+      expect(detail['name'], 'a王小明王大');
+      expect(detail['area'], '😀${'南' * 8}');
+      expect(sensitive['phone'], '0912-345-678-901');
+      expect(sensitive['medicalInfo'], 'a${'病' * 19}');
+      expect(sensitive['emergencyContactName'], '一二三四五六');
+      expect(sensitive['emergencyContactPhone'], '0987-654-321-012');
+      expect(sensitive['emergencyContactRelation'], '表哥的鄰');
+
+      for (final entry in {
+        detail['name'] as String: FieldCaps.name,
+        detail['area'] as String: FieldCaps.area,
+        sensitive['phone'] as String: FieldCaps.phone,
+        sensitive['medicalInfo'] as String: FieldCaps.medicalInfo,
+        sensitive['emergencyContactName'] as String: FieldCaps.emergencyContactName,
+        sensitive['emergencyContactPhone'] as String: FieldCaps.emergencyContactPhone,
+        sensitive['emergencyContactRelation'] as String: FieldCaps.emergencyContactRelation,
+      }.entries) {
+        final encoded = utf8.encode(entry.key);
+        expect(encoded.length, lessThanOrEqualTo(entry.value));
+        expect(utf8.decode(encoded), entry.key);
+      }
+    }
+
+    test('送出健康回報時截斷個人檔案與超長補充說明', () async {
+      final sent = await publisher.submitSurvey(
+        overlongUser,
+        status: '輕傷',
+        survey: HealthSurvey(notes: 'a${'說' * 25}'), // 76B → 73B
+      );
+
+      expect(sent.delivery.complete, isTrue);
+      expectAllCapped(store.detail, store.sensitive);
+      expect((store.sensitive['surveySensitive'] as Map)['notes'], 'a${'說' * 24}');
+    });
+
+    test('舉起 SOS、補位置與撤回 SOS 都成功且寫入截斷後的值，且 Sensitive 寫入不含 surveySensitive', () async {
+      // 模擬後端已有舊版超長 surveySensitive.notes：SOS 以 merge 寫入且不帶 surveySensitive，
+      // 保留舊調查、所有寫出的欄位皆在上限內。
+      store.sensitive = {
+        'surveySensitive': {'notes': '說' * 300},
+      };
+
+      final raised = await publisher.raiseSos(overlongUser);
+      expect(raised.delivery.complete, isTrue);
+      expectAllCapped(store.detail, store.sensitive);
+
+      // patch 路徑（補位置）同樣寫入截斷後的值
+      final located = await publisher.addSosLocation(overlongUser, lat: 25.0, lng: 121.5);
+      expect(located.delivery.complete, isTrue);
+      expectAllCapped(store.detail, store.sensitive);
+
+      final withdrawn = await publisher.withdrawSos(overlongUser);
+      expect(withdrawn.delivery.complete, isTrue);
+      expectAllCapped(store.detail, store.sensitive);
+
+      expect(store.sensitiveWrites, hasLength(3));
+      for (final write in store.sensitiveWrites) {
+        expect(write.merge, isTrue);
+        expect(write.data.containsKey('surveySensitive'), isFalse);
+        expect(write.data['phone'], '0912-345-678-901');
+        expect(write.data['medicalInfo'], 'a${'病' * 19}');
+        expect(write.data['emergencyContactName'], '一二三四五六');
+        expect(write.data['emergencyContactPhone'], '0987-654-321-012');
+        expect(write.data['emergencyContactRelation'], '表哥的鄰');
+      }
+      expect((store.sensitive['surveySensitive'] as Map)['notes'], '說' * 300);
+    });
+
+    test('廣播給 Kotlin 的 Admin Envelope 帶原值與去空白後的補充說明，讓 Kotlin 截斷並設截斷旗標', () async {
+      await publisher.submitSurvey(
+        overlongUser,
+        status: '輕傷',
+        survey: HealthSurvey(notes: '  a${'說' * 25}  '),
+      );
+
+      final envMap = broadcasts.single.adminEnvelope.toBridgeMap();
+      expect(envMap['name'], overlongUser.name);
+      expect(envMap['area'], overlongUser.area);
+      expect(envMap['phone'], overlongUser.phone);
+      expect(envMap['medicalInfo'], overlongUser.medicalInfo);
+      expect(envMap['emergencyContactName'], overlongUser.emergencyContactName);
+      expect(envMap['emergencyContactPhone'], overlongUser.emergencyContactPhone);
+      expect(envMap['emergencyContactRelation'], overlongUser.emergencyContactRelation);
+      expect((envMap['survey'] as Map)['notes'], 'a${'說' * 25}');
+    });
+  });
+
+  group('Admin Envelope 明文欄位（ADR-0015、ADMIN_ENVELOPE_V1 第 5 節）', () {
+    final userWithMedical = AppUser(
+      id: 'alice',
+      name: '陳小明',
+      phone: '0912-345-678',
+      area: '台北市中正區',
+      emergencyContactName: '陳大明',
+      emergencyContactPhone: '0987-654-321',
+      emergencyContactRelation: '父親',
+      bloodType: 'O 型',
+      medicalInfo: '高血壓',
+      registeredAt: DateTime(2024),
+    );
+
+    const sampleSurvey = HealthSurvey(
+      injuries: ['四肢骨折', '擦傷'],
+      mobility: '需要協助才能移動',
+      location: '家中',
+      companions: 2,
+      housing: '輕微損壞，仍可居住',
+      needs: ['飲用水', '醫療協助'],
+      vulnerable: ['長者'],
+      selfVulnerable: ['慢性病患'],
+      notes: '  家中長者需要降血壓藥  ',
+    );
+
+    test('表單送出：個人檔案與表單調查全部帶進 Admin Envelope', () async {
+      await publisher.submitSurvey(userWithMedical, status: '重傷', survey: sampleSurvey, lat: 25.0, lng: 121.5);
+
+      final env = broadcasts.single.adminEnvelope.toBridgeMap();
+      expect(env, {
+        'uid': 'alice',
+        'name': '陳小明',
+        'area': '台北市中正區',
+        'phone': '0912-345-678',
+        'bloodType': 'O 型',
+        'medicalInfo': '高血壓',
+        'emergencyContactName': '陳大明',
+        'emergencyContactPhone': '0987-654-321',
+        'emergencyContactRelation': '父親',
+        'survey': {
+          'injuries': ['四肢骨折', '擦傷'],
+          'mobility': '需要協助才能移動',
+          'location': '家中',
+          'companions': 2,
+          'housing': '輕微損壞，仍可居住',
+          'needs': ['飲用水', '醫療協助'],
+          'vulnerable': ['長者'],
+          'selfVulnerable': ['慢性病患'],
+          'notes': '家中長者需要降血壓藥',
+        },
+      });
+    });
+
+    test('舉起 SOS、補位置與撤回 SOS：沿用上一次的狀況調查，撤回成安全時清掉傷勢', () async {
+      await publisher.submitSurvey(userWithMedical, status: '重傷', survey: sampleSurvey);
+
+      await publisher.raiseSos(userWithMedical);
+      final raisedEnv = broadcasts.last.adminEnvelope.toBridgeMap();
+      expect((raisedEnv['survey'] as Map)['injuries'], ['四肢骨折', '擦傷']);
+      expect((raisedEnv['survey'] as Map)['mobility'], '需要協助才能移動');
+      expect((raisedEnv['survey'] as Map)['notes'], '家中長者需要降血壓藥');
+
+      // 補位置時內容不變，送出相同的 Admin Envelope 欄位讓 Kotlin 沿用上一份密文
+      await publisher.addSosLocation(userWithMedical, lat: 25.033, lng: 121.5654);
+      expect(broadcasts.last.adminEnvelope.toBridgeMap(), raisedEnv);
+
+      // 撤回 SOS → Status 變「安全」，後端清掉 description，Admin Envelope 同步清掉 injuries 但保留其餘調查
+      await publisher.withdrawSos(userWithMedical);
+      final withdrawnSurvey = broadcasts.last.adminEnvelope.toBridgeMap()['survey'] as Map;
+      expect(withdrawnSurvey['injuries'], isEmpty);
+      expect(withdrawnSurvey['mobility'], '需要協助才能移動');
+      expect(withdrawnSurvey['notes'], '家中長者需要降血壓藥');
+    });
+
+    test('重啟後記憶體沒有紀錄時，舉起 SOS 從後端／離線快取還原上一次的狀況調查', () async {
+      store.detail = {
+        'reporterId': 'alice',
+        'status': '重傷',
+        'description': '四肢骨折、擦傷',
+        'survey': {
+          'mobility': '無法移動',
+          'location': '家中',
+          'companions': 1,
+          'housing': '嚴重損壞，暫時無法居住',
+          'needs': ['醫療協助'],
+        },
+      };
+      store.sensitive = {
+        'surveySensitive': {
+          'vulnerable': ['幼童'],
+          'selfVulnerable': ['長者'],
+          'notes': '受困二樓',
+        },
+      };
+      await OwnStatusCache.save('alice', '重傷', '四肢骨折、擦傷');
+
+      await publisher.raiseSos(userWithMedical);
+
+      final surveyMap = broadcasts.single.adminEnvelope.toBridgeMap()['survey'] as Map;
+      expect(surveyMap['injuries'], ['四肢骨折', '擦傷']);
+      expect(surveyMap['mobility'], '無法移動');
+      expect(surveyMap['location'], '家中');
+      expect(surveyMap['companions'], 1);
+      expect(surveyMap['housing'], '嚴重損壞，暫時無法居住');
+      expect(surveyMap['needs'], ['醫療協助']);
+      expect(surveyMap['vulnerable'], ['幼童']);
+      expect(surveyMap['selfVulnerable'], ['長者']);
+      expect(surveyMap['notes'], '受困二樓');
+    });
+
+    test('從未填過狀況調查時，舉起與撤回 SOS 的 survey 為 null（presence bit1 = 0）', () async {
+      await publisher.raiseSos(userWithMedical);
+      expect(broadcasts.single.adminEnvelope.survey, isNull);
+      expect(broadcasts.single.adminEnvelope.toBridgeMap()['survey'], isNull);
+
+      await publisher.withdrawSos(userWithMedical);
+      expect(broadcasts.last.adminEnvelope.survey, isNull);
+    });
+
+    test('未登入（uid 為空）時 uid 留空、其餘本機欄位照填，藍牙回報照常送出', () async {
+      final signedOut = AppUser(
+        id: '',
+        name: '林小美',
+        phone: '0911-222-333',
+        area: '南投縣埔里鎮',
+        emergencyContactName: '林大強',
+        emergencyContactPhone: '0922-333-444',
+        emergencyContactRelation: '配偶',
+        bloodType: 'B 型',
+        medicalInfo: '氣喘',
+        registeredAt: DateTime(2024),
+      );
+
+      final sent = await publisher.raiseSos(signedOut, lat: 23.97, lng: 120.97);
+
+      expect(sent.delivery.failed, isFalse);
+      expect(sent.delivery.broadcastFailure, isNull);
+      expect(store.detailWrites, isEmpty);
+      final env = broadcasts.single.adminEnvelope.toBridgeMap();
+      expect(env['uid'], isNull);
+      expect(env['name'], '林小美');
+      expect(env['phone'], '0911-222-333');
+      expect(env['bloodType'], 'B 型');
+      expect(env['medicalInfo'], '氣喘');
+      expect(env['survey'], isNull);
+    });
+
+    test('伺服器讀取永不完成時，舉起 SOS 只讀本機快取並立即廣播，帶著快取的狀況調查', () async {
+      final hangingStore = _HangingServerStore(
+        cachedDetail: {
+          'reporterId': 'alice',
+          'status': '重傷',
+          'description': '四肢骨折、擦傷',
+          'survey': {
+            'mobility': '無法移動',
+            'location': '家中',
+            'companions': 1,
+            'housing': '嚴重損壞，暫時無法居住',
+            'needs': ['醫療協助'],
+          },
+        },
+        cachedSensitive: {
+          'surveySensitive': {
+            'vulnerable': ['幼童'],
+            'selfVulnerable': ['長者'],
+            'notes': '受困二樓',
+          },
+        },
+      );
+      await OwnStatusCache.save('alice', '重傷', '四肢骨折、擦傷');
+      final offlinePublisher = HealthReportPublisher(
+        store: hangingStore,
+        uploadTimeout: const Duration(milliseconds: 200),
+        broadcast:
+            ({
+              required String reporterHandle,
+              required String status,
+              required double? lat,
+              required double? lng,
+              required bool sos,
+              required DateTime reportTime,
+              required AdminEnvelopeFields adminEnvelope,
+            }) async {
+              broadcasts.add((
+                handle: reporterHandle,
+                status: status,
+                lat: lat,
+                lng: lng,
+                sos: sos,
+                reportTime: reportTime,
+                adminEnvelope: adminEnvelope,
+              ));
+            },
+      );
+
+      var settled = false;
+      final raising = offlinePublisher.raiseSos(userWithMedical).whenComplete(() => settled = true);
+      await pumpEventQueue();
+
+      // 在上傳逾時計時器到期之前，廣播已經立刻送出，絕不等待伺服器。
+      expect(settled, isFalse);
+      expect(broadcasts, hasLength(1));
+      expect(hangingStore.cacheReadCount, 1);
+      final surveyMap = broadcasts.single.adminEnvelope.toBridgeMap()['survey'] as Map;
+      expect(surveyMap['injuries'], ['四肢骨折', '擦傷']);
+      expect(surveyMap['mobility'], '無法移動');
+      expect(surveyMap['notes'], '受困二樓');
+
+      final sent = await raising;
+      expect(sent.delivery.broadcastFailure, isNull);
+      expect(sent.delivery.uploadQueued, isTrue);
+    });
+
+    test('伺服器讀取永不完成且本機快取拋錯時，舉起 SOS 仍立即廣播且 survey 為 null', () async {
+      final hangingStore = _HangingServerStore(cacheError: StateError('cache unavailable'));
+      final offlinePublisher = HealthReportPublisher(
+        store: hangingStore,
+        uploadTimeout: const Duration(milliseconds: 200),
+        broadcast:
+            ({
+              required String reporterHandle,
+              required String status,
+              required double? lat,
+              required double? lng,
+              required bool sos,
+              required DateTime reportTime,
+              required AdminEnvelopeFields adminEnvelope,
+            }) async {
+              broadcasts.add((
+                handle: reporterHandle,
+                status: status,
+                lat: lat,
+                lng: lng,
+                sos: sos,
+                reportTime: reportTime,
+                adminEnvelope: adminEnvelope,
+              ));
+            },
+      );
+
+      var settled = false;
+      final raising = offlinePublisher.raiseSos(userWithMedical).whenComplete(() => settled = true);
+      await pumpEventQueue();
+
+      expect(settled, isFalse);
+      expect(broadcasts, hasLength(1));
+      expect(hangingStore.cacheReadCount, 1);
+      expect(broadcasts.single.adminEnvelope.survey, isNull);
+      expect(broadcasts.single.adminEnvelope.toBridgeMap()['survey'], isNull);
+
+      final sent = await raising;
+      expect(sent.delivery.failed, isFalse);
+      expect(sent.delivery.broadcastFailure, isNull);
+      expect(sent.delivery.uploadQueued, isTrue);
+    });
+
+    test('表單送出直接用表單調查並立即廣播，不讀快取也不等伺服器', () async {
+      final hangingStore = _HangingServerStore(cacheError: StateError('should not read cache'));
+      final offlinePublisher = HealthReportPublisher(
+        store: hangingStore,
+        uploadTimeout: const Duration(milliseconds: 200),
+        broadcast:
+            ({
+              required String reporterHandle,
+              required String status,
+              required double? lat,
+              required double? lng,
+              required bool sos,
+              required DateTime reportTime,
+              required AdminEnvelopeFields adminEnvelope,
+            }) async {
+              broadcasts.add((
+                handle: reporterHandle,
+                status: status,
+                lat: lat,
+                lng: lng,
+                sos: sos,
+                reportTime: reportTime,
+                adminEnvelope: adminEnvelope,
+              ));
+            },
+      );
+
+      var settled = false;
+      final submitting = offlinePublisher
+          .submitSurvey(userWithMedical, status: '重傷', survey: sampleSurvey)
+          .whenComplete(() => settled = true);
+      await pumpEventQueue();
+
+      expect(settled, isFalse);
+      expect(broadcasts, hasLength(1));
+      expect(hangingStore.cacheReadCount, 0);
+      final surveyMap = broadcasts.single.adminEnvelope.toBridgeMap()['survey'] as Map;
+      expect(surveyMap['injuries'], ['四肢骨折', '擦傷']);
+      expect(surveyMap['mobility'], '需要協助才能移動');
+      expect(surveyMap['notes'], '家中長者需要降血壓藥');
+
+      final sent = await submitting;
+      expect(sent.delivery.broadcastFailure, isNull);
+      expect(sent.delivery.uploadQueued, isTrue);
+    });
+  });
+}
+
+/// 模擬離線時伺服器讀取永遠不會完成的 [HealthReportStore]，驗證 SOS 只碰本機快取、絕不等網路。
+class _HangingServerStore implements HealthReportStore {
+  _HangingServerStore({
+    this.cachedDetail,
+    this.cachedSensitive,
+    this.cacheError,
+  });
+
+  final Map<String, dynamic>? cachedDetail;
+  final Map<String, dynamic>? cachedSensitive;
+  final Object? cacheError;
+  int cacheReadCount = 0;
+
+  @override
+  Future<Map<String, dynamic>?> readOwnDetail(String uid) => Completer<Map<String, dynamic>?>().future;
+
+  @override
+  Future<Map<String, dynamic>?> readOwnSensitive(String uid) => Completer<Map<String, dynamic>?>().future;
+
+  @override
+  Future<({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive})> readCachedOwnReport(String uid) async {
+    cacheReadCount++;
+    if (cacheError != null) throw cacheError!;
+    return (detail: cachedDetail, sensitive: cachedSensitive);
+  }
+
+  @override
+  Stream<Map<String, dynamic>?> watchOwnDetail(String uid) => const Stream.empty();
+
+  @override
+  Future<void> write(
+    String uid, {
+    required Map<String, Object?> detail,
+    required Map<String, Object?> sensitive,
+    required bool mergeSensitive,
+  }) => Completer<void>().future;
 }

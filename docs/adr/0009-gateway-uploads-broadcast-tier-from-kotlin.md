@@ -1,5 +1,7 @@
 # Gateway 只代傳 Broadcast Tier，由 Kotlin 端直接寫 Firestore
 
+> **決定 1 已由 [ADR-0015](0015-health-report-carries-admin-envelope.md) 修改**：Gateway 另外原樣代傳 Admin Envelope（加密給 Administrator 的 uid、Detail Tier 與 Sensitive Tier），自己解不開；管理後台解開後替 Reporter 寫回後端。Considered Options 第一項的三個否決理由，ADR-0015 逐一說明為何不再成立。
+
 目前沒有任何手機會替別人上網：有網路的手機收到別人的 Health Report，只會顯示在自己的互助任務裡。舊的 `PacketUplinkManager` 從未真正上傳過，已在 `1949fdcb` 移除。整段期間都沒有網路的 Reporter，管理後台（另一組以 Flutter Web 開發，只透過 Firestore 與本專案銜接）完全看不到。
 
 我們新增 **Gateway**：已登入、有網路的手機把經 mesh 收到、驗簽通過的 Health Report **原樣的 Broadcast Tier** 寫進 Firestore 的 `mesh_reports/{reporterHandle}`，供管理後台統計各區需要協助的人數，並派人前往個別的 Reporter。有三個決定：

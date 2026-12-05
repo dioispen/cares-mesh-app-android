@@ -17,7 +17,7 @@ void main() {
       calls.add('native');
       if (nativeError != null) throw nativeError;
     },
-    clearMutualAidTasks: () => calls.add('tasks'),
+    clearMutualAidTasks: () async => calls.add('tasks'),
     clearNoticeKey: () async {
       calls.add('noticeKey');
       if (noticeKeyError != null) throw noticeKeyError;

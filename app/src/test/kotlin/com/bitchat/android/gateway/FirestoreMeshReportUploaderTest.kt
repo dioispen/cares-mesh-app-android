@@ -4,11 +4,13 @@ import android.os.Build
 import com.bitchat.android.protocol.HealthReportPayload
 import com.bitchat.android.protocol.HealthStatus
 import com.bitchat.android.protocol.ReportLocation
+import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.Blob
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.FirebaseFirestoreException.Code
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -19,9 +21,9 @@ import org.robolectric.annotation.Config
 import java.io.IOException
 
 /**
- * The thin Firestore adapter of the Gateway (#111): the document it writes matches what
- * `firestore.rules` accepts for `mesh_reports`, and Firestore's errors are sorted into success,
- * PERMISSION_DENIED and transient. The write itself is left to the device acceptance tests.
+ * The thin Firestore adapter of the Gateway (#111, #165): the `mesh_reports` document matches what
+ * `firestore.rules` accepts, and Firestore's errors are sorted into success, PERMISSION_DENIED and
+ * transient. The real Firestore write itself is left to the device acceptance tests.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.P], manifest = Config.NONE)
@@ -29,19 +31,22 @@ class FirestoreMeshReportUploaderTest {
 
     private val raw = byteArrayOf(0x01, 0x30, 0x07)
     private val announce = byteArrayOf(0x01, 0x01, 0x07)
+    private val envelope = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES) { ((it * 7) and 0xFF).toByte() }
+        .also { it[0] = 0x01 }
 
     @Test
-    fun `the document carries exactly the fields the rules accept`() {
+    fun `the document carries exactly the 13 fields the rules accept`() {
         val document = meshReportDocument(report(), "uid-gateway")
 
         assertEquals(
             setOf(
                 "schemaVersion", "reporterHandle", "status", "sos", "lat", "lng", "reportTime",
-                "uploadedAt", "gatewayUid", "senderPeerId", "rawPacket", "announcement"
+                "uploadedAt", "gatewayUid", "senderPeerId", "rawPacket", "announcement",
+                "adminEnvelope"
             ),
             document.keys
         )
-        assertEquals(2, document["schemaVersion"])
+        assertEquals(3, document["schemaVersion"])
         assertEquals("abcdef012345", document["reporterHandle"])
         assertEquals("重傷", document["status"])
         assertEquals(true, document["sos"])
@@ -53,6 +58,7 @@ class FirestoreMeshReportUploaderTest {
         assertEquals("0102030405060708", document["senderPeerId"])
         assertArrayEquals(raw, (document["rawPacket"] as Blob).toBytes())
         assertArrayEquals(announce, (document["announcement"] as Blob).toBytes())
+        assertArrayEquals(envelope, (document["adminEnvelope"] as Blob).toBytes())
     }
 
     @Test
@@ -79,6 +85,63 @@ class FirestoreMeshReportUploaderTest {
     }
 
     @Test
+    fun `upload writes only mesh_reports, keyed by the Reporter Handle`() = runTest {
+        val writes = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val uploader = FirestoreMeshReportUploader(
+            setDocument = { path, document ->
+                writes += path to document
+                TaskCompletionSource<Unit>().apply { setResult(Unit) }.task
+            }
+        )
+
+        val result = uploader.upload(report(), "uid-gateway")
+
+        assertEquals(UploadResult.UPLOADED, result)
+        val (path, reportDoc) = writes.single()
+        assertEquals("mesh_reports/abcdef012345", path)
+        assertEquals(13, reportDoc.size)
+        assertEquals(3, reportDoc["schemaVersion"])
+        assertArrayEquals(envelope, (reportDoc["adminEnvelope"] as Blob).toBytes())
+    }
+
+    @Test
+    fun `write PERMISSION_DENIED and transient errors are classified`() = runTest {
+        val denied = FirestoreMeshReportUploader(
+            setDocument = { _, _ ->
+                TaskCompletionSource<Unit>().apply { setException(firestoreError(Code.PERMISSION_DENIED)) }.task
+            }
+        )
+        assertEquals(UploadResult.PERMISSION_DENIED, denied.upload(report(), "uid-gateway"))
+
+        for (code in listOf(Code.UNAVAILABLE, Code.DEADLINE_EXCEEDED, Code.UNAUTHENTICATED, Code.INTERNAL, Code.ABORTED)) {
+            val failed = FirestoreMeshReportUploader(
+                setDocument = { _, _ ->
+                    TaskCompletionSource<Unit>().apply { setException(firestoreError(code)) }.task
+                }
+            )
+            assertEquals(code.name, UploadResult.TRANSIENT_FAILURE, failed.upload(report(), "uid-gateway"))
+        }
+
+        val ioFailed = FirestoreMeshReportUploader(
+            setDocument = { _, _ ->
+                TaskCompletionSource<Unit>().apply { setException(IOException("offline")) }.task
+            }
+        )
+        assertEquals(UploadResult.TRANSIENT_FAILURE, ioFailed.upload(report(), "uid-gateway"))
+    }
+
+    @Test
+    fun `a write that never completes times out as a transient failure`() = runTest {
+        val pending = TaskCompletionSource<Unit>()
+        val uploader = FirestoreMeshReportUploader(
+            setDocument = { _, _ -> pending.task },
+            timeoutMs = 1_000L
+        )
+
+        assertEquals(UploadResult.TRANSIENT_FAILURE, uploader.upload(report(), "uid-gateway"))
+    }
+
+    @Test
     fun `PERMISSION_DENIED is told apart from transient errors`() {
         assertEquals(UploadResult.PERMISSION_DENIED, classifyUploadFailure(firestoreError(Code.PERMISSION_DENIED)))
 
@@ -94,9 +157,10 @@ class FirestoreMeshReportUploaderTest {
         status: HealthStatus = HealthStatus.SEVERE,
         sos: Boolean = true,
         location: ReportLocation? = ReportLocation(250_330_000, 1_215_654_000),
-        announcement: ByteArray? = announce
+        announcement: ByteArray? = announce,
+        adminEnvelope: ByteArray = envelope
     ) = GatewayReport(
-        payload = HealthReportPayload("abcdef012345", status, location, 1_700_000_000_000L, sos),
+        payload = HealthReportPayload("abcdef012345", status, location, 1_700_000_000_000L, sos, adminEnvelope),
         senderPeerID = "0102030405060708",
         rawPacket = raw,
         announcement = announcement

@@ -124,6 +124,8 @@ class MeshGatewayRuntimeTest {
     @Test
     fun `a verified report reaches the gateway as received, with the sender's announcement`() = runTest {
         val announce = announcePacket()
+        val envelope = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES) { ((it * 11) and 0xFF).toByte() }
+            .also { it[0] = 0x01 }
         val gateway = MeshGateway(uploader, { 1_700_000_100_000L }, backgroundScope)
         val runtime = MeshGatewayRuntime(
             auth, connectivity, gateway, backgroundScope,
@@ -132,7 +134,7 @@ class MeshGatewayRuntimeTest {
         runtime.start()
         gateway.onSignedIn("uid-gateway")
         gateway.onNetworkChanged(true)
-        val packet = healthReportPacket()
+        val packet = healthReportPacket(adminEnvelope = envelope)
 
         VerifiedHealthReportBridge.publish(verified(packet))
         runCurrent()
@@ -143,6 +145,7 @@ class MeshGatewayRuntimeTest {
         assertEquals(BroadcastContentTag.HEALTH_REPORT.value, received.payload.first())
         assertArrayEquals(packet.signature, received.signature)
         assertArrayEquals(packet.senderID, received.senderID)
+        assertArrayEquals(envelope, uploaded.adminEnvelope)
         assertEquals(SENDER, uploaded.senderPeerID)
         val announcement = BitchatPacket.fromBinaryData(uploaded.announcement!!)!!
         assertEquals(MessageType.ANNOUNCE.value, announcement.type)
@@ -181,13 +184,23 @@ class MeshGatewayRuntimeTest {
         senderPeerID = SENDER
     )
 
-    private fun healthReportPacket(reportTimeMs: Long = 1_700_000_000_000L) = BitchatPacket(
+    private fun healthReportPacket(
+        reportTimeMs: Long = 1_700_000_000_000L,
+        adminEnvelope: ByteArray = HealthReportPayload.noKeyAdminEnvelope()
+    ) = BitchatPacket(
         version = 1u,
         type = MessageType.HEALTH_REPORT.value,
         senderID = ByteArray(8) { (it + 1).toByte() },
         timestamp = reportTimeMs.toULong(),
         payload = byteArrayOf(BroadcastContentTag.HEALTH_REPORT.value) +
-            HealthReportPayload("abcdef012345", HealthStatus.SEVERE, ReportLocation(250_330_000, 1_215_654_000), reportTimeMs, sos = true).encode(),
+            HealthReportPayload(
+                "abcdef012345",
+                HealthStatus.SEVERE,
+                ReportLocation(250_330_000, 1_215_654_000),
+                reportTimeMs,
+                sos = true,
+                adminEnvelope = adminEnvelope
+            ).encode(),
         signature = ByteArray(64) { 7 },
         ttl = 3u
     )

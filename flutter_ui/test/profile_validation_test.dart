@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_ui/models/field_caps.dart';
 import 'package:flutter_ui/models/profile_validation.dart';
 
 void main() {
@@ -50,5 +51,47 @@ void main() {
 
   test('blood types are the ones registration offers', () {
     expect(ProfileValidation.bloodTypes, ['A 型', 'B 型', 'O 型', 'AB 型', '不清楚']);
+  });
+
+  group('UTF-8 位元組長度上限（ADR-0015）', () {
+    final textFields = <String, ({String? Function(String?) validate, int cap})>{
+      '姓名': (validate: ProfileValidation.name, cap: FieldCaps.name),
+      '居住區域': (validate: ProfileValidation.area, cap: FieldCaps.area),
+      '病史': (validate: ProfileValidation.medicalInfo, cap: FieldCaps.medicalInfo),
+      '聯絡人姓名': (validate: ProfileValidation.emergencyContactName, cap: FieldCaps.emergencyContactName),
+      '與你的關係': (validate: ProfileValidation.emergencyContactRelation, cap: FieldCaps.emergencyContactRelation),
+    };
+
+    for (final MapEntry(key: label, value: (:validate, :cap)) in textFields.entries) {
+      test('$label：中文、英文與混合輸入剛好在 $cap bytes 通過，多 1 byte 被擋', () {
+        final cjkAtCap = '中' * (cap ~/ 3);
+        final asciiAtCap = 'a' * cap;
+        final mixedAtCap = '${'中' * ((cap ~/ 3) - 1)}abc'; // 剛好 cap bytes
+
+        expect(validate(cjkAtCap), isNull);
+        expect(validate(asciiAtCap), isNull);
+        expect(validate(mixedAtCap), isNull);
+
+        expect(validate('${cjkAtCap}a'), isNotNull);
+        expect(validate('${asciiAtCap}a'), isNotNull);
+        expect(validate('${mixedAtCap}a'), isNotNull);
+        expect(validate('$cjkAtCap中'), isNotNull);
+      });
+    }
+
+    test('電話與緊急聯絡人電話剛好 16 bytes 通過，17 bytes 被擋', () {
+      for (final validate in [ProfileValidation.phone, ProfileValidation.emergencyContactPhone]) {
+        expect(validate('0912-345-678-901'), isNull); // 16 bytes
+        expect(validate('0912345678901234'), isNull); // 16 bytes
+        expect(validate('0912-345-678-9012'), isNotNull); // 17 bytes
+        expect(validate('09123456789012345'), isNotNull); // 17 bytes
+      }
+    });
+
+    test('病史為選填，null 與空白都通過', () {
+      expect(ProfileValidation.medicalInfo(null), isNull);
+      expect(ProfileValidation.medicalInfo(''), isNull);
+      expect(ProfileValidation.medicalInfo('   '), isNull);
+    });
   });
 }

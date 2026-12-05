@@ -1,5 +1,5 @@
 <!--
-  分支與 commit 規範見 CONTRIBUTING.md，架構見 AGENTS.md，領域用詞見 CONTEXT.md。
+  分支與 commit 規範見 CONTRIBUTING.md，架構見 AGENTS.md，領域用詞見 GLOSSARY.md。
   reviewer 不一定熟悉你負責的模組 — 下面三段的目的，是讓他不用讀懂全部也能給出有用的意見。
 -->
 

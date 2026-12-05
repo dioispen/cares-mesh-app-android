@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../models/field_caps.dart';
 import '../models/health_survey.dart';
+import 'utf8_byte_input.dart';
 
 /// 健康回報的完整調查表。
 ///
@@ -94,6 +96,11 @@ class _HealthSurveyFormState extends State<HealthSurveyForm> {
     }
     if (status != '安全' && _survey.injuries.isEmpty) {
       setState(() => _error = '請勾選至少一項傷勢或不適');
+      return;
+    }
+    final notesError = HealthSurvey.validateNotes(_notesCtrl.text);
+    if (notesError != null) {
+      setState(() => _error = '補充說明：$notesError');
       return;
     }
     final survey = _survey.forStatus(status).copyWith(notes: _notesCtrl.text);
@@ -220,13 +227,17 @@ class _HealthSurveyFormState extends State<HealthSurveyForm> {
             hint: '選填',
             child: TextField(
               controller: _notesCtrl,
-              onChanged: (_) => _dirty = true,
+              onChanged: (_) {
+                _dirty = true;
+                if (_error != null) setState(() => _error = null);
+              },
               maxLines: 4,
               minLines: 3,
-              maxLength: 300,
+              inputFormatters: const [Utf8ByteLengthLimitingFormatter(FieldCaps.notes)],
               decoration: InputDecoration(
                 hintText: '例如：家中長者需要每日服用的藥快用完了',
                 hintStyle: const TextStyle(fontSize: 13, color: _textSecondary),
+                counter: Utf8ByteCounter(controller: _notesCtrl, maxBytes: FieldCaps.notes),
                 filled: true,
                 fillColor: _card,
                 border: OutlineInputBorder(
@@ -273,7 +284,7 @@ class _HealthSurveyFormState extends State<HealthSurveyForm> {
         ),
         const SizedBox(height: 8),
         const Text(
-          '狀況會向附近的人廣播。傷勢、行動能力、所在地點、人數、住家與需要的協助，登入的使用者都看得到，方便附近的人前來幫忙；需要特別照顧的情況（本人與同行的人）與補充說明，只有接下任務的認證救援者看得到。',
+          '狀況會向附近的人廣播。傷勢、行動能力、所在地點、人數、住家與需要的協助，登入的使用者都看得到，方便附近的人前來幫忙；需要特別照顧的情況（本人與同行的人）與補充說明，只有接下任務的認證救援者看得到。你的聯絡與醫療資訊會加密附在藍牙回報裡，只有管理員能讀。',
           textAlign: TextAlign.center,
           style: TextStyle(fontSize: 11, color: _textSecondary, height: 1.5),
         ),

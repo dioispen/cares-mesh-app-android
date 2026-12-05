@@ -3,7 +3,7 @@
 > 狀態：已實作（#135–#143），待實機驗收（#144）。Firestore 規則（`admin_notices`、`admin_notice_records`、回條的 `receipts`）與 Python 發送工具（#135 廣播；#141 定向公告；#139 更正與撤回）。App 端：Gateway 的 listener、`AdminNoticeInbox` 的驗證與去重、本機儲存與通知（#136）；mesh 收件與 Gateway 注入（#137）；App 內的公告列表與首頁未讀數（#142）；gossip sync（#138）；定向公告的解密與呈現（#141）；取代與撤回（#139）；定向公告的送達與已讀回條（#143）。管理後台的發送頁面與 Dart 加解密是否由另一組實作，確認中；若不接，改由本專案以 `tools/admin-notice/` 的 Python 工具發送（[操作手冊](../tools/admin-notice/README.md)）。
 > 決策紀錄：[ADR-0011](adr/0011-admin-notice-trusts-admin-signature-only.md)（只信任管理端簽章、新封包類型 0x31）。
 > 前提：ADR-0006（驗簽 key 快取只用於 Health Report）、ADR-0009（Administrator、Kotlin 端的 Firestore）、[MESH_GATEWAY.md](MESH_GATEWAY.md)（Gateway 送出 mesh 的方向、`reporter_handles`）。
-> 領域語彙見 [CONTEXT.md](../CONTEXT.md)；本文新增 **Admin Notice**（下稱公告），並用到雙向的 **Gateway**。
+> 領域語彙見 [GLOSSARY.md](../GLOSSARY.md)；本文新增 **Admin Notice**（下稱公告），並用到雙向的 **Gateway**。
 
 Administrator 從管理端（管理後台，Flutter Web）發公告給用戶端：廣播給所有人，或指定帳號、Reporter Handle 單播、組播。有網路的用戶端從 Firestore 收到後注入 BLE mesh，再由 mesh 洪泛與 gossip sync 送到離線的人手上。信任只來自管理端簽章，理由見 ADR-0011。
 
@@ -32,7 +32,7 @@ v1 不做：
 | 角色 | 說明 |
 |---|---|
 | 管理端 | 另一組以 Flutter Web 開發的管理後台（[MESH_GATEWAY.md](MESH_GATEWAY.md) 第 1 節），由 Administrator（`admins/{uid}`，ADR-0009）登入操作。後台只是靜態網頁、直接連 Firestore，沒有伺服器可以保管私鑰，所以簽章與加密都在瀏覽器裡進行，私鑰由操作者每次載入（見「金鑰」） |
-| Gateway | 見 [CONTEXT.md](../CONTEXT.md)：Gateway 是雙向的，送出 mesh 的方向見 [MESH_GATEWAY.md](MESH_GATEWAY.md)，本文只談注入 mesh 的方向。mesh 服務在跑、已登入、Firestore listener 連得上的裝置就是 Gateway，誰是 Gateway 隨網路狀況變動，不需要指定。「代傳附近的求救與回報」開關只管送出的方向，不影響注入：注入的封包是正規化的，不會記下是哪支手機注入的（ADR-0011） |
+| Gateway | 見 [GLOSSARY.md](../GLOSSARY.md)：Gateway 是雙向的，送出 mesh 的方向見 [MESH_GATEWAY.md](MESH_GATEWAY.md)，本文只談注入 mesh 的方向。mesh 服務在跑、已登入、Firestore listener 連得上的裝置就是 Gateway，誰是 Gateway 隨網路狀況變動，不需要指定。「代傳附近的求救與回報」開關只管送出的方向，不影響注入：注入的封包是正規化的，不會記下是哪支手機注入的（ADR-0011） |
 | 中繼 | mesh 裡任何轉送 0x31 的節點，包括看不懂 0x31 的舊版 App |
 | 收件者 | 廣播是所有人；單播與組播是解得開內容的裝置。收件對象可以指定帳號（uid，涵蓋它登記過的每台裝置）或 Reporter Handle（一台裝置，例如在 `mesh_reports` 上看到的） |
 

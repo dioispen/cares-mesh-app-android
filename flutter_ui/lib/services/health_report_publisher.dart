@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../bridge/bitchat_bridge.dart';
+import '../models/admin_envelope_fields.dart';
 import '../models/health_report.dart';
 import '../models/health_report_delivery.dart';
 import '../models/health_survey.dart';
@@ -21,6 +22,10 @@ abstract interface class HealthReportStore {
 
   /// 自己的 `health_report_sensitive` 文件；讀不到（離線、還沒回報過）時回傳 null。
   Future<Map<String, dynamic>?> readOwnSensitive(String uid);
+
+  /// 只從本機快取（Firestore `Source.cache`）讀自己的兩份文件，絕不連網、絕不等待伺服器逾時。
+  /// 供舉起／撤回 SOS 組 Admin Envelope 時沿用上一次的狀況調查；快取沒有或讀不到時該份回傳 null。
+  Future<({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive})> readCachedOwnReport(String uid);
 
   /// 監聽自己的 `health_reports` 文件；文件不存在時收到 null。
   Stream<Map<String, dynamic>?> watchOwnDetail(String uid);
@@ -71,6 +76,25 @@ class _FirestoreHealthReportStore implements HealthReportStore {
   }
 
   @override
+  Future<({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive})> readCachedOwnReport(String uid) async {
+    Future<Map<String, dynamic>?> readCached(String collection) async {
+      try {
+        final doc = await _db.collection(collection).doc(uid).get(const GetOptions(source: Source.cache));
+        return doc.data();
+      } catch (e) {
+        debugPrint('cached $collection unavailable: $e');
+        return null;
+      }
+    }
+
+    final (detail, sensitive) = await (
+      readCached('health_reports'),
+      readCached('health_report_sensitive'),
+    ).wait;
+    return (detail: detail, sensitive: sensitive);
+  }
+
+  @override
   Stream<Map<String, dynamic>?> watchOwnDetail(String uid) =>
       _db.collection('health_reports').doc(uid).snapshots().map((doc) => doc.data());
 
@@ -87,7 +111,8 @@ class _FirestoreHealthReportStore implements HealthReportStore {
           .commit();
 }
 
-/// 把一份 Broadcast Tier 交給 mesh；沒有送出時往上拋（[BitchatBridge.sendHealthReport]）。
+/// 把一份 Health Report（Broadcast Tier ＋ Admin Envelope 明文欄位）交給 mesh；沒有送出時往上拋
+/// （[BitchatBridge.sendHealthReport]）。
 typedef HealthReportBroadcast =
     Future<void> Function({
       required String reporterHandle,
@@ -96,6 +121,7 @@ typedef HealthReportBroadcast =
       required double? lng,
       required bool sos,
       required DateTime reportTime,
+      required AdminEnvelopeFields adminEnvelope,
     });
 
 /// 自己目前的回報，以後端為準。[survey] 已把 Detail Tier 與 Sensitive Tier 兩份併回去（ADR-0007）。
@@ -156,6 +182,9 @@ class _ReporterActions {
 
   /// 前一個動作的雲端寫入已經發出（進了本機佇列）。不等伺服器確認，那在離線時不會完成。
   Future<void> cloudIssued = Future.value();
+
+  /// 送出中的表單調查，讓同時發動的 SOS 能沿用這份調查。全部完成後清掉。
+  HealthSurvey? latestSurvey;
 }
 
 /// Reporter 發布自己的 Health Report：SOS 的轉移（ADR-0004）、經 mesh 廣播 Broadcast Tier、寫進
@@ -191,6 +220,10 @@ class HealthReportPublisher {
   /// Detail Tier 每次更新都要把它併回去。
   final Map<String, Map<String, dynamic>> _ownSensitiveSurvey = {};
 
+  /// 各帳號最近一次已知的狀況調查：送出表單或監聽自己回報時記下，舉起／撤回 SOS 組 Admin Envelope
+  /// 時沿用（docs/ADMIN_ENVELOPE_V1.md 第 5 節）。尚未記下時改由 [_store]（含離線快取）讀取。
+  final Map<String, HealthSurvey> _lastSurvey = {};
+
   /// 這次安裝的 Reporter Handle。接收端比對它來過濾自己的回報。
   Future<String> reporterHandle() async => loadOrCreateReporterHandle(await SharedPreferences.getInstance());
 
@@ -215,14 +248,18 @@ class HealthReportPublisher {
       if (doc == null) return;
       final survey = doc['survey'];
       final subInjury = doc['description'] as String?;
+      final merged = HealthSurvey.fromMaps(
+        description: subInjury,
+        detail: survey is Map ? Map<String, dynamic>.from(survey) : null,
+        sensitive: _ownSensitiveSurvey[uid],
+      );
+      if (survey is Map || _ownSensitiveSurvey[uid] != null) {
+        _lastSurvey[uid] = merged;
+      }
       controller.add((
         status: doc['status'] as String,
         subInjury: subInjury,
-        survey: HealthSurvey.fromMaps(
-          description: subInjury,
-          detail: survey is Map ? Map<String, dynamic>.from(survey) : null,
-          sensitive: _ownSensitiveSurvey[uid],
-        ),
+        survey: merged,
       ));
     }
 
@@ -231,7 +268,10 @@ class HealthReportPublisher {
       final survey = (await _store.readOwnSensitive(uid))?['surveySensitive'];
       // 讀的這段時間又送出過調查的話，這份已經是舊的。
       if (survey is! Map || controller.isClosed || !identical(_ownSensitiveSurvey[uid], before)) return;
-      _ownSensitiveSurvey[uid] = Map<String, dynamic>.from(survey);
+      final map = Map<String, dynamic>.from(survey);
+      _ownSensitiveSurvey[uid] = map;
+      // 即使 detail 還沒到，也先用已知的 Sensitive Tier 預熱 _lastSurvey，等 detail 到了會再完整合併。
+      _lastSurvey.putIfAbsent(uid, () => HealthSurvey.fromMaps(sensitive: map));
       emit();
     }
 
@@ -269,6 +309,7 @@ class HealthReportPublisher {
       user,
       lat: lat,
       lng: lng,
+      survey: survey,
       transition: (local) => healthReportTransition(local.sos, status, raise: raiseSos, now: _now()),
       subInjury: (_, _) => survey.injurySummary,
       cloudWrite: (report, current, reportTime) {
@@ -298,10 +339,11 @@ class HealthReportPublisher {
           taskStatus: current.taskStatus,
         );
         return (
-          // toDetailJson() 每個欄位都會寫（含 null），所以 merge 只會保留 taskStatus／helperId。
+          // toDetailJson() 每個欄位都會寫（含 null），所以 merge 只會保留任務進度（taskStatus、helperId
+          // 與 Helper 按下的時間 acceptedAt／doneAt）。重置時四個一起清。
           detail: {
             ...full.toDetailJson(),
-            if (reset) ...{'taskStatus': 'waiting', 'helperId': null},
+            if (reset) ...taskResetFields,
           },
           sensitive: full.toSensitiveJson(),
           mergeSensitive: false,
@@ -373,6 +415,7 @@ class HealthReportPublisher {
     AppUser user, {
     required double? lat,
     required double? lng,
+    HealthSurvey? survey,
     required SosTransition Function(_Local local) transition,
     required String? Function(_Local local, SosReport report) subInjury,
     required _CloudWrite Function(SosReport report, _Current current, DateTime reportTime) cloudWrite,
@@ -383,6 +426,7 @@ class HealthReportPublisher {
     // 到第一個 await 之前都是同步的，所以序號、狀態的接續與雲端的順序都照發動的順序排定。
     final sequence = ++actions.started;
     actions.inFlight++;
+    if (survey != null) actions.latestSurvey = survey;
     final base = _currentLocal(uid);
     final planned = base.then((before) {
       final next = transition(before);
@@ -399,8 +443,17 @@ class HealthReportPublisher {
       final report = next.report;
       // 後端與 mesh 用同一個回報時間：互助任務以座標與時間認出兩邊的同一份 Health Report（ADR-0010）。
       final reportTime = _now();
+      // 表單送出時用表單內容；舉起或撤回 SOS 時沿用上一次的狀況調查（沒有就 null，presence bit1 = 0）。
+      final envelopeSurvey = survey ?? sosAdminEnvelopeSurvey(await _loadLastSurvey(uid), report.status);
+      final envelopeFields = AdminEnvelopeFields.fromUser(user, survey: envelopeSurvey);
 
-      final broadcast = _sendBroadcast(report, lat: lat, lng: lng, reportTime: reportTime);
+      final broadcast = _sendBroadcast(
+        report,
+        lat: lat,
+        lng: lng,
+        reportTime: reportTime,
+        adminEnvelope: envelopeFields,
+      );
       final upload = _upload(uid, before, report, reportTime, cloudWrite, previousCloudWrite, cloudIssued);
       final uploadResult = _awaitUpload(upload);
       final broadcastFailure = await broadcast;
@@ -418,6 +471,7 @@ class HealthReportPublisher {
 
       if (sequence > actions.committed) {
         actions.committed = sequence;
+        if (envelopeSurvey != null) _lastSurvey[uid] = envelopeSurvey;
         await OwnStatusCache.save(uid, report.status, after.subInjury);
         await SosStore.save(uid, after.sos);
       }
@@ -434,7 +488,10 @@ class HealthReportPublisher {
       );
     } finally {
       if (!cloudIssued.isCompleted) cloudIssued.complete();
-      if (--actions.inFlight == 0) actions.latest = null;
+      if (--actions.inFlight == 0) {
+        actions.latest = null;
+        actions.latestSurvey = null;
+      }
     }
   }
 
@@ -445,23 +502,56 @@ class HealthReportPublisher {
     return (sos: await SosStore.load(uid), status: last.status, subInjury: last.subInjury);
   }
 
+  /// 取得 [uid] 上一次的狀況調查：先看記憶體快取，沒有時只讀 Firestore 本機快取（絕不碰網路，
+  /// 不拖慢離線 SOS）。快取沒有、未登入或讀取失敗一律回傳 null（`presence` bit1 = 0），絕不擋住 SOS。
+  Future<HealthSurvey?> _loadLastSurvey(String uid) async {
+    final cached = _actions[uid]?.latestSurvey ?? _lastSurvey[uid];
+    if (cached != null) return cached;
+    if (uid.isEmpty) return null;
+
+    final ({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive}) local;
+    try {
+      local = await _store.readCachedOwnReport(uid);
+    } catch (e) {
+      debugPrint('cached own survey read failed: $e');
+      return null;
+    }
+
+    final detail = local.detail;
+    final sensitive = local.sensitive;
+    final ownDetail = detail != null && (detail['reporterId'] == null || detail['reporterId'] == uid) ? detail : null;
+    final hasDetailSurvey = ownDetail?['survey'] is Map;
+    final hasSensitiveSurvey = sensitive?['surveySensitive'] is Map;
+    if (!hasDetailSurvey && !hasSensitiveSurvey) return null;
+
+    final survey = HealthSurvey.fromMaps(
+      description: ownDetail?['description'] as String?,
+      detail: hasDetailSurvey ? Map<String, dynamic>.from(ownDetail!['survey'] as Map) : null,
+      sensitive: hasSensitiveSurvey ? Map<String, dynamic>.from(sensitive!['surveySensitive'] as Map) : null,
+    );
+    _lastSurvey[uid] = survey;
+    return survey;
+  }
+
   /// 交給 mesh；沒有送出時回傳給使用者看的原因。不會拋錯。
   Future<String?> _sendBroadcast(
     SosReport report, {
     required double? lat,
     required double? lng,
     required DateTime reportTime,
+    required AdminEnvelopeFields adminEnvelope,
   }) async {
     try {
       await _broadcast(
-        // BLE 只送 Broadcast Tier：隨機的 handle、Status、SOS、回報時間，以及與後端同一份的精確座標
-        // （ADR-0008）。姓名／電話／血型／自由文字一律不進入廣播（ADR-0003）。
+        // BLE 廣播帶 Broadcast Tier（隨機 handle、Status、SOS、回報時間與精確座標）加上
+        // 加密給 Administrator 的 Admin Envelope（ADR-0015）；Kotlin 負責截斷、編碼與加密。
         reporterHandle: await reporterHandle(),
         status: report.status,
         lat: lat,
         lng: lng,
         sos: report.sos,
         reportTime: reportTime,
+        adminEnvelope: adminEnvelope,
       );
       return null;
     } catch (e) {
@@ -484,7 +574,20 @@ class HealthReportPublisher {
     final Future<void> ack;
     try {
       await previousCloudWrite;
+      if (uid.isEmpty) {
+        throw StateError('尚未登入');
+      }
       final doc = await _store.readOwnDetail(uid);
+      if (_lastSurvey[uid] == null &&
+          doc != null &&
+          (doc['reporterId'] == null || doc['reporterId'] == uid) &&
+          doc['survey'] is Map) {
+        _lastSurvey[uid] = HealthSurvey.fromMaps(
+          description: doc['description'] as String?,
+          detail: Map<String, dynamic>.from(doc['survey'] as Map),
+          sensitive: _ownSensitiveSurvey[uid],
+        );
+      }
       final write = cloudWrite(
         report,
         doc == null
