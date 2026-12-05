@@ -9,7 +9,7 @@
 - 一把 **X25519** 加密金鑰對，專門用來解密 Health Report 裡的 Admin Envelope，與 Admin Notice 的 Ed25519 簽章金鑰完全分開。
 - App 內建 `keyId → 32 bytes 公鑰` 的對照表，來源是 [`admin_envelope_public_keys.json`](admin_envelope_public_keys.json)（對應 Kotlin 的 `AdminEnvelopeKeyTable.PRODUCTION`）。加密時 App 一律使用表上最大的 `keyId`。
 - 私鑰檔是一行 64 個小寫十六進位字元（32 bytes X25519 私鑰），每次在管理後台選檔載入，只放在該分頁的記憶體裡，不得存進瀏覽器儲存空間或 Firestore。
-- 目前 `admin_envelope_public_keys.json` 裡的 `0x01` 是開發階段用的測試公鑰。正式上線前由 Administrator 以 `keygen` 產生正式金鑰後替換（比照 Admin Notice 換 `0x01` 公鑰的做法）；**測試向量的私鑰是公開的，絕不能放進公鑰對照表**。
+- `admin_envelope_public_keys.json` 裡的 `0x01` 是 Administrator 以 `keygen` 產生的正式公鑰（2026-12-05 換上），私鑰由 Administrator 保管。換金鑰見下面「存放與換金鑰」；**測試向量的私鑰是公開的，絕不能放進公鑰對照表**。
 
 ### 產生金鑰（`keygen`）
 

@@ -40,12 +40,12 @@ class AdminEnvelopeKeyTable(keys: Map<Int, ByteArray>) {
          * App 內建的對照表，與 `tools/admin-envelope/admin_envelope_public_keys.json` 保持完全一致
          * （由 `AdminEnvelopeKeyTableTest` 鎖住）。
          *
-         * 目前先放開發用測試公鑰；正式金鑰由 Administrator 以 `keygen` 產生後替換，比照 Admin Notice
-         * 換 0x01 公鑰的做法。測試向量的私鑰是公開的，絕不能放進這張表。
+         * 0x01 是 Administrator 以 `keygen` 產生的正式公鑰，私鑰由 Administrator 保管，不在 repo 裡。
+         * 換金鑰時新增更大的 keyId，比照 Admin Notice 的做法。測試向量的私鑰是公開的，絕不能放進這張表。
          */
         val PRODUCTION = AdminEnvelopeKeyTable(
             mapOf(
-                0x01 to "f37e75dd1431637bfcc629ecd0b03162cc543c0b502b62d7f101baf0f1cdd510".dataFromHexString()!!
+                0x01 to "5cabfa991aaed16b8b777ec0ca2d9607157da9b9f6b039d24f6937ae6abde62e".dataFromHexString()!!
             )
         )
     }
