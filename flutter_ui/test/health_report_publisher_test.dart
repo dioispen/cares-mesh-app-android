@@ -99,13 +99,21 @@ void main() {
       expect(store.detail['helperId'], isNull);
     });
 
-    test('調查的 Status 改變，任務回到等待中', () async {
-      store.detail = {'status': '輕傷', 'taskStatus': 'accepted', 'helperId': 'bob'};
+    test('調查的 Status 改變，任務回到等待中，Helper 按下的時間一起清掉', () async {
+      store.detail = {
+        'status': '輕傷',
+        'taskStatus': 'done',
+        'helperId': 'bob',
+        'acceptedAt': DateTime.utc(2026, 12, 1, 8),
+        'doneAt': DateTime.utc(2026, 12, 1, 9),
+      };
 
       await publisher.submitSurvey(_user, status: '重傷', survey: const HealthSurvey());
 
       expect(store.detail['taskStatus'], 'waiting');
       expect(store.detail['helperId'], isNull);
+      expect(store.detail['acceptedAt'], isNull);
+      expect(store.detail['doneAt'], isNull);
     });
 
     test('調查的傷勢細項改變，任務回到等待中', () async {
@@ -122,13 +130,21 @@ void main() {
       expect(store.detail['description'], '骨折');
     });
 
-    test('重送相同內容，路上的協助者不會丟掉任務', () async {
-      store.detail = {'status': '輕傷', 'description': null, 'taskStatus': 'accepted', 'helperId': 'bob'};
+    test('重送相同內容，路上的協助者不會丟掉任務，接下的時間也還在', () async {
+      final acceptedAt = DateTime.utc(2026, 12, 1, 8);
+      store.detail = {
+        'status': '輕傷',
+        'description': null,
+        'taskStatus': 'accepted',
+        'helperId': 'bob',
+        'acceptedAt': acceptedAt,
+      };
 
       await publisher.submitSurvey(_user, status: '輕傷', survey: const HealthSurvey());
 
       expect(store.detail['taskStatus'], 'accepted');
       expect(store.detail['helperId'], 'bob');
+      expect(store.detail['acceptedAt'], acceptedAt);
     });
 
     test('舉起 SOS、Status 沒變，協助者的認領不受影響', () async {

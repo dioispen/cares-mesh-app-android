@@ -75,6 +75,17 @@ service cloud.firestore {
     function detailSurveyKeys() {
       return ['mobility', 'location', 'companions', 'housing', 'needs'];
     }
+    // Helper 按下「接受」與「完成」的時間（acceptedAt／doneAt，#176、docs/ADMIN_ENVELOPE_V1.md 第 11 節）。
+    // 是 Helper 手機的時鐘：離線時按下、之後才寫進來的時間可以很早，但不能比伺服器時間晚超過
+    // 10 分鐘（與 task/current 的 reportTime 同一個容忍度）。
+    function validTaskTime(value) {
+      return value is timestamp && value <= request.time + duration.value(10, 'm');
+    }
+    // 整份文件寫入時（本人、管理後台回填）只檢查型別：可以不存在、為 null 或 timestamp。
+    function taskTimesTyped(data) {
+      return (data.get('acceptedAt', null) == null || data.acceptedAt is timestamp)
+          && (data.get('doneAt', null) == null || data.doneAt is timestamp);
+    }
     function sensitiveSurveyKeys() {
       return ['vulnerable', 'selfVulnerable', 'notes'];
     }
@@ -94,7 +105,8 @@ service cloud.firestore {
 
     // health_reports：Health Report 的 Detail Tier（ADR-0005）——姓名、居住區域、Status 與
     // 傷勢細項、精確座標、回報時間、SOS（ADR-0004：SOS 是 Health Report 上的標記，不另開
-    // collection），以及互助任務的 taskStatus／helperId。文件 ID 是 Reporter 的 uid，一人一份。
+    // collection），以及互助任務的 taskStatus／helperId 與 Helper 按下的時間 acceptedAt／doneAt。
+    // 文件 ID 是 Reporter 的 uid，一人一份。
     //
     // 任何登入帳號都能讀：互助任務要讓附近的人知道誰需要幫忙、在哪裡，才能趕過去。
     // 這是刻意的決定（ADR-0005），取代 issue #33 對這份文件「只給本人與救援者」的限制。
@@ -106,9 +118,13 @@ service cloud.firestore {
       function newStatus() { return request.resource.data.get('taskStatus', 'waiting'); }
       function curHelper() { return resource.data.get('helperId', null); }
       function newHelper() { return request.resource.data.get('helperId', null); }
+      function curAcceptedAt() { return resource.data.get('acceptedAt', null); }
+      function newAcceptedAt() { return request.resource.data.get('acceptedAt', null); }
+      function newDoneAt() { return request.resource.data.get('doneAt', null); }
       function detailTierKeys() {
         return ['id', 'reporterId', 'name', 'area', 'status', 'description',
-                'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId', 'survey'];
+                'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId', 'survey',
+                'acceptedAt', 'doneAt'];
       }
       function sosIsBool() { return request.resource.data.get('sos', false) is bool; }
       function validDetailFieldCaps(data) {
@@ -125,7 +141,8 @@ service cloud.firestore {
                     && request.resource.data.keys().hasOnly(detailTierKeys())
                     && sosIsBool()
                     && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
-                    && validDetailFieldCaps(request.resource.data);
+                    && validDetailFieldCaps(request.resource.data)
+                    && taskTimesTyped(request.resource.data);
       // update 不得改動 reporterId：轉手給他人等於把這份回報和它的 Sensitive Tier
       // 讀取權交給對方。
       allow update: if request.auth != null
@@ -134,7 +151,8 @@ service cloud.firestore {
                     && request.resource.data.keys().hasOnly(detailTierKeys())
                     && sosIsBool()
                     && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
-                    && validDetailFieldCaps(request.resource.data);
+                    && validDetailFieldCaps(request.resource.data)
+                    && taskTimesTyped(request.resource.data);
       // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）：Administrator 解開
       // Admin Envelope、核對 reporter_handles 與 rawPacket 簽章後，整份寫入對應 uid 的
       // Detail Tier。文件 ID 必須等於 reporterId，欄位、survey 與長度上限檢查同本人建立。
@@ -143,37 +161,49 @@ service cloud.firestore {
                             && request.resource.data.keys().hasOnly(detailTierKeys())
                             && sosIsBool()
                             && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
-                            && validDetailFieldCaps(request.resource.data);
+                            && validDetailFieldCaps(request.resource.data)
+                            && taskTimesTyped(request.resource.data);
       allow delete: if request.auth != null
                     && resource.data.reporterId == request.auth.uid;
 
       // 互助任務狀態：協助者不是回報者，卻必須能改動「別人的文件」才能認領任務。
       //
       // 這裡不能放寬成整份文件可寫——姓名、傷勢、座標都在同一份文件裡。
-      // 因此比照 supply_items 的 pledgedQty 做欄位層級限制：只開放 taskStatus 與
-      // helperId 兩個欄位，其餘一律不可竄改。
+      // 因此比照 supply_items 的 pledgedQty 做欄位層級限制：只開放 taskStatus、helperId，
+      // 以及 Helper 按下的時間 acceptedAt／doneAt（#176），其餘一律不可竄改。
       //
       // 狀態機同時擋掉三種搗亂：搶走別人已認領的任務、冒名把 helperId 填成第三人、
       // 把任務從「已完成」翻回去。認領不需要救援者認證；沒認證的協助者一樣能接任務，
       // 只是讀不到 Sensitive Tier。
+      //
+      // Rescuer 在 mesh 上接下的任務，合併到後端那筆時由他自己的 App 依序補寫（#176）：
+      // 走的也是這幾步，所以落後兩步時寫兩次（等待中 → 已接受 → 已完成）。
       allow update: if request.auth != null
                     && request.resource.data.diff(resource.data)
-                         .affectedKeys().hasOnly(['taskStatus', 'helperId'])
+                         .affectedKeys().hasOnly(['taskStatus', 'helperId', 'acceptedAt', 'doneAt'])
                     && (
-                         // 認領：等待中 → 已接受，且只能把自己填為協助者
+                         // 認領：等待中 → 已接受，且只能把自己填為協助者；記下接受的時間
                          (curStatus() == 'waiting'
                           && newStatus() == 'accepted'
-                          && newHelper() == request.auth.uid)
-                         // 完成：已接受 → 已完成，限當初認領的本人
+                          && newHelper() == request.auth.uid
+                          && validTaskTime(newAcceptedAt())
+                          && newDoneAt() == null)
+                         // 完成：已接受 → 已完成，限當初認領的本人；接受的時間不能改，完成的時間
+                         // 不早於它（較早的文件可能沒有接受的時間）
                          || (curStatus() == 'accepted'
                              && newStatus() == 'done'
                              && curHelper() == request.auth.uid
-                             && newHelper() == request.auth.uid)
-                         // 放棄：已接受 → 等待中，限本人，並且要把 helperId 清掉
+                             && newHelper() == request.auth.uid
+                             && newAcceptedAt() == curAcceptedAt()
+                             && validTaskTime(newDoneAt())
+                             && (curAcceptedAt() == null || newDoneAt() >= curAcceptedAt()))
+                         // 放棄：已接受 → 等待中，限本人，並且要把 helperId 與兩個時間清掉
                          || (curStatus() == 'accepted'
                              && newStatus() == 'waiting'
                              && curHelper() == request.auth.uid
-                             && newHelper() == null)
+                             && newHelper() == null
+                             && newAcceptedAt() == null
+                             && newDoneAt() == null)
                        );
     }
 
@@ -374,14 +404,15 @@ service cloud.firestore {
       allow update: if validMeshReport(handle)
                     && request.resource.data.reportTime > resource.data.reportTime;
 
-      // mesh_reports/{handle}/task/current（#163、docs/ADMIN_ENVELOPE_V1.md 第 11 節）：
-      // Rescuer 接下、完成或放棄只在 mesh 上看到的 Mutual-aid Task 時寫入的進度。
+      // mesh_reports/{handle}/task/current（#163、#176、docs/ADMIN_ENVELOPE_V1.md 第 11 節）：
+      // Rescuer 接下、完成或放棄只在 mesh 上看到的 Mutual-aid Task 時寫入的進度，連同按下的
+      // 時間（acceptedAt／doneAt，規則與 health_reports 相同）。
       // 只有 Administrator 讀得到（管理後台回填 health_reports 時會一併帶入）；其他 Rescuer
       // 看不到這份進度，App 也不讀取它，直接整份 set() 寫入。
       match /task/{docId} {
         function validMeshTask() {
           let data = request.resource.data;
-          let fields = ['taskStatus', 'helperId', 'reportTime', 'updatedAt'];
+          let fields = ['taskStatus', 'helperId', 'reportTime', 'updatedAt', 'acceptedAt', 'doneAt'];
           return request.auth != null
               && docId == 'current'
               && handle.matches('^[0-9a-f]{12}$')
@@ -395,35 +426,46 @@ service cloud.firestore {
         function newStatus() { return request.resource.data.taskStatus; }
         function curHelper() { return resource.data.helperId; }
         function newHelper() { return request.resource.data.helperId; }
+        function curAcceptedAt() { return resource.data.get('acceptedAt', null); }
+        function newAcceptedAt() { return request.resource.data.acceptedAt; }
+        function newDoneAt() { return request.resource.data.doneAt; }
+        // 自己接下：記下接受的時間，還沒有完成的時間。
+        function acceptsNow() {
+          return newStatus() == 'accepted'
+              && newHelper() == request.auth.uid
+              && validTaskTime(newAcceptedAt())
+              && newDoneAt() == null;
+        }
 
         allow read, delete: if isAdmin();
-        allow create: if validMeshTask()
-                      && newStatus() == 'accepted'
-                      && newHelper() == request.auth.uid;
+        allow create: if validMeshTask() && acceptsNow();
         allow update: if validMeshTask()
                       && (
                            // 同一個 reportTime：狀態機與 health_reports 相同
                            (request.resource.data.reportTime == resource.data.reportTime
                             && (
                                  // 認領：等待中 → 已接受，且只能把自己填為 Helper
-                                 (curStatus() == 'waiting'
-                                  && newStatus() == 'accepted'
-                                  && newHelper() == request.auth.uid)
-                                 // 完成：已接受 → 已完成，限原本的 Helper
+                                 (curStatus() == 'waiting' && acceptsNow())
+                                 // 完成：已接受 → 已完成，限原本的 Helper；接受的時間不能改，
+                                 // 完成的時間不早於它
                                  || (curStatus() == 'accepted'
                                      && newStatus() == 'done'
                                      && curHelper() == request.auth.uid
-                                     && newHelper() == request.auth.uid)
-                                 // 放棄：已接受 → 等待中，限原本的 Helper，helperId 清為 null
+                                     && newHelper() == request.auth.uid
+                                     && newAcceptedAt() == curAcceptedAt()
+                                     && validTaskTime(newDoneAt())
+                                     && (curAcceptedAt() == null || newDoneAt() >= curAcceptedAt()))
+                                 // 放棄：已接受 → 等待中，限原本的 Helper，helperId 與兩個時間清為 null
                                  || (curStatus() == 'accepted'
                                      && newStatus() == 'waiting'
                                      && curHelper() == request.auth.uid
-                                     && newHelper() == null)
+                                     && newHelper() == null
+                                     && newAcceptedAt() == null
+                                     && newDoneAt() == null)
                                ))
                            // 較新的 reportTime：只能是自己接下新的回報，而且原本不是別人 accepted 中
                            || (request.resource.data.reportTime > resource.data.reportTime
-                               && newStatus() == 'accepted'
-                               && newHelper() == request.auth.uid
+                               && acceptsNow()
                                && (curStatus() != 'accepted' || curHelper() == request.auth.uid))
                          );
       }

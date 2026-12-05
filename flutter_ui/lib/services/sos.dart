@@ -91,7 +91,7 @@ abstract final class SosStore {
 /// SOS 畫面寫 `health_reports/{uid}` 的方式。兩種都以 merge 寫入：文件不存在時照樣建立，
 /// 存在時沒列出的欄位保持原樣。
 enum CloudSosWrite {
-  /// 回報的內容變了：任務回到等待中（`taskStatus`／`helperId`），舊的傷勢細項清掉。
+  /// 回報的內容變了：任務回到等待中（[taskResetFields]），舊的傷勢細項清掉。
   replace,
 
   /// 只改 Status、SOS、位置與時間：協助者已經在路上時，舉起或撤回 SOS、補送位置都不該讓
@@ -148,10 +148,18 @@ Map<String, Object?> cloudSosFields(
       if (mode == CloudSosWrite.replace) ...{
         'id': const Uuid().v4(),
         'description': null,
-        'taskStatus': 'waiting',
-        'helperId': null,
+        ...taskResetFields,
       },
     };
+
+/// 任務回到等待中時寫進 `health_reports` 的欄位。兩條寫入路徑都以 merge 寫，所以 Helper 按下的時間
+/// （`acceptedAt`／`doneAt`，#176）要明寫成 null 才會清掉。
+const Map<String, Object?> taskResetFields = {
+  'taskStatus': 'waiting',
+  'helperId': null,
+  'acceptedAt': null,
+  'doneAt': null,
+};
 
 /// 舉起或撤回 SOS 時，放進 Admin Envelope 的狀況調查（docs/ADMIN_ENVELOPE_V1.md 第 5 節）。
 ///

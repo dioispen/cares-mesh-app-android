@@ -4,7 +4,7 @@
 
 ADR-0003 把 Health Report 分成 Broadcast Tier 與 Detail Tier，後端則由 issue #33 把 `health_reports` 整份收斂為「只有 Reporter 本人與救援者可讀」。但互助任務的前提是一般使用者也能看到附近誰需要幫忙、在哪裡，#33 的規則讓非救援者一進互助任務頁就讀取失敗。經團隊討論，後端改成兩份文件：
 
-- **Detail Tier**（`health_reports/{uid}`）：姓名、居住區域、Status 與傷勢細項、**精確座標**、回報時間，以及互助任務的 `taskStatus`／`helperId`。**任何登入帳號都能讀**。
+- **Detail Tier**（`health_reports/{uid}`）：姓名、居住區域、Status 與傷勢細項、**精確座標**、回報時間，以及互助任務的 `taskStatus`／`helperId`（#176 起也有 Helper 按下接受與完成的時間 `acceptedAt`／`doneAt`）。**任何登入帳號都能讀**。
 - **Sensitive Tier**（`health_report_sensitive/{uid}`）：電話、血型、病史、緊急聯絡人。只有 Reporter 本人，以及**此刻正擔任這筆 Mutual-aid Task 之 Helper 的 Verified Rescuer** 讀得到；放棄或完成任務後就讀不到。只解鎖自己接的那幾筆。
 - **Administrator**（ADR-0015）：規則仍不給 Administrator 讀 `health_report_sensitive`，但每一份 Health Report 都帶著加密給 Administrator 的 Admin Envelope，內含 uid、Detail Tier 與 Sensitive Tier。Administrator 因此讀得到每一位 Reporter 的 Sensitive Tier，也能在驗證過的情況下，替整段期間沒有網路的 Reporter 寫回這兩份文件，讓 Rescuer 與 Verified Rescuer 照常讀到。
 

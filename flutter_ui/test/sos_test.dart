@@ -177,6 +177,11 @@ void main() {
       expect(fields['taskStatus'], 'waiting');
       expect(fields.containsKey('helperId'), isTrue);
       expect(fields['helperId'], isNull);
+      // merge 寫入，Helper 按下的時間要明寫 null 才會清掉（#176）。
+      expect(fields.containsKey('acceptedAt'), isTrue);
+      expect(fields['acceptedAt'], isNull);
+      expect(fields.containsKey('doneAt'), isTrue);
+      expect(fields['doneAt'], isNull);
       expect(fields.containsKey('description'), isTrue);
       expect(fields['description'], isNull);
       expect(fields['name'], 'Alice');
@@ -189,6 +194,8 @@ void main() {
 
       expect(fields.keys, isNot(contains('taskStatus')));
       expect(fields.keys, isNot(contains('helperId')));
+      expect(fields.keys, isNot(contains('acceptedAt')));
+      expect(fields.keys, isNot(contains('doneAt')));
       expect(fields.keys, isNot(contains('description')));
     });
 
@@ -199,7 +206,7 @@ void main() {
       expect(
         fields.keys.toSet().difference({
           'id', 'reporterId', 'name', 'area', 'status', 'description',
-          'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId',
+          'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId', 'acceptedAt', 'doneAt',
         }),
         isEmpty,
       );

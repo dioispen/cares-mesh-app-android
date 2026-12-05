@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart' show TargetPlatform;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/models/health_report.dart';
@@ -889,6 +891,206 @@ void main() {
         _about5km.lng,
       );
       expect(km, closeTo(5.0, 0.3));
+    });
+  });
+
+  // #176：合併時把 Rescuer 自己在 BLE 那筆上的進度補寫回 health_reports。
+  group('本機進度與合併時的補寫', () {
+    final reportTime = DateTime.utc(2023, 11, 14, 22, 13, 20);
+    final acceptedAt = DateTime.utc(2023, 11, 14, 22, 30);
+    final doneAt = DateTime.utc(2023, 11, 14, 22, 45);
+
+    BleTaskProgress progress({TaskStatus status = TaskStatus.accepted, String? helperId = 'me'}) => BleTaskProgress(
+      report: BroadcastHealthReport(
+        reporterHandle: 'bbbbbbbbbbbb',
+        status: '重傷',
+        sos: true,
+        lat: 25.033,
+        lng: 121.5654,
+        reportTime: reportTime,
+      ),
+      status: status,
+      taskReportTime: reportTime,
+      helperId: helperId,
+      acceptedAt: status == TaskStatus.waiting ? null : acceptedAt,
+      doneAt: status == TaskStatus.done ? doneAt : null,
+    );
+
+    /// 與 [progress] 是同一份 Health Report 的後端那筆（後端存到毫秒）。
+    ReportEntry backend({String reportTime = '2023-11-14T22:13:20.456Z', String? taskStatus, String? helperId}) =>
+        _report(
+          id: 'alice',
+          status: '重傷',
+          sos: true,
+          lat: 25.033,
+          lng: 121.5654,
+          reportTime: reportTime,
+          taskStatus: taskStatus,
+          helperId: helperId,
+        );
+
+    group('planProgressSync', () {
+      final (waiting, accepted, done) = (TaskStatus.waiting, TaskStatus.accepted, TaskStatus.done);
+      final (discard, writeBack, inSync, takenByOther) = (
+        ProgressSyncAction.discard,
+        ProgressSyncAction.writeBack,
+        ProgressSyncAction.inSync,
+        ProgressSyncAction.takenByOther,
+      );
+
+      // (後端進度, 後端 Helper, 本機進度) → (動作, 依序補寫的步驟)
+      final cases = <(TaskStatus, String?, TaskStatus), (ProgressSyncAction, List<TaskStatus>)>{
+        // 後端停在等待中（回填沒帶到進度，或 Reporter 後到的寫入把任務蓋回 waiting）。
+        (waiting, null, waiting): (discard, []),
+        (waiting, null, accepted): (writeBack, [accepted]),
+        (waiting, null, done): (writeBack, [accepted, done]),
+        // 後端是自己的進度。
+        (accepted, 'me', waiting): (writeBack, [waiting]),
+        (accepted, 'me', accepted): (inSync, []),
+        (accepted, 'me', done): (writeBack, [done]),
+        (done, 'me', waiting): (discard, []),
+        (done, 'me', accepted): (discard, []),
+        (done, 'me', done): (inSync, []),
+        // 後端由別人接下或完成；Helper 不明的也一樣。
+        (accepted, 'carol', waiting): (discard, []),
+        (accepted, 'carol', accepted): (takenByOther, []),
+        (accepted, 'carol', done): (takenByOther, []),
+        (done, 'carol', accepted): (takenByOther, []),
+        (done, 'carol', done): (takenByOther, []),
+        (accepted, null, accepted): (takenByOther, []),
+      };
+      for (final MapEntry(key: (backendStatus, backendHelper, local), value: (action, steps)) in cases.entries) {
+        test('後端 ${backendStatus.name}（${backendHelper ?? '無 Helper'}）、本機 ${local.name} → ${action.name} $steps', () {
+          final plan = planProgressSync(
+            backendStatus: backendStatus,
+            backendHelper: backendHelper,
+            local: local,
+            uid: 'me',
+          );
+          expect(plan.action, action);
+          expect(plan.steps, steps);
+        });
+      }
+    });
+
+    test('taskStepFields：接下記 acceptedAt、清掉 doneAt；完成只記 doneAt；放棄兩個時間都清掉', () {
+      expect(taskStepFields((status: TaskStatus.accepted, helperId: 'me', at: acceptedAt)), {
+        'taskStatus': 'accepted',
+        'helperId': 'me',
+        'acceptedAt': acceptedAt,
+        'doneAt': null,
+      });
+      expect(taskStepFields((status: TaskStatus.done, helperId: 'me', at: doneAt)), {
+        'taskStatus': 'done',
+        'helperId': 'me',
+        'doneAt': doneAt,
+      });
+      expect(taskStepFields((status: TaskStatus.waiting, helperId: null, at: null)), {
+        'taskStatus': 'waiting',
+        'helperId': null,
+        'acceptedAt': null,
+        'doneAt': null,
+      });
+    });
+
+    test('notBefore：完成的時間不早於接受的時間', () {
+      expect(notBefore(doneAt, acceptedAt), doneAt);
+      expect(notBefore(acceptedAt, doneAt), doneAt);
+      expect(notBefore(acceptedAt, null), acceptedAt);
+    });
+
+    test('BleTaskProgress 存進磁碟再讀回來內容不變；格式不對的那筆讀成 null', () {
+      for (final original in [
+        progress(status: TaskStatus.done),
+        progress(status: TaskStatus.waiting, helperId: null),
+      ]) {
+        final restored = BleTaskProgress.fromJson(jsonDecode(jsonEncode(original.toJson())))!;
+        expect(restored.toJson(), original.toJson());
+        expect(restored.report.reportTime, reportTime);
+        expect(restored.acceptedAt, original.acceptedAt);
+        expect(restored.doneAt, original.doneAt);
+      }
+
+      final valid = progress().toJson();
+      expect(BleTaskProgress.fromJson('not a map'), isNull);
+      expect(BleTaskProgress.fromJson({...valid, 'taskStatus': 'unknown'}), isNull);
+      expect(BleTaskProgress.fromJson({...valid, 'reportTime': '2023-11-14'}), isNull);
+      expect(BleTaskProgress.fromJson({...valid, 'helperId': 42}), isNull);
+      expect(BleTaskProgress.fromJson({...valid, 'lat': 'north'}), isNull);
+      expect(BleTaskProgress.fromJson({...valid}..remove('handle')), isNull);
+    });
+
+    test('進度只適用於同一份 Health Report：後端那筆比 ADR-0010 的條件，BLE 那筆比 Handle 與回報時間（到秒）', () {
+      final own = progress();
+      List<MutualAidTask> backendTasks(ReportEntry entry) => backendMutualAidTasks([entry], currentUserId: 'me');
+
+      expect(own.appliesTo(backendTasks(backend()).single), isTrue);
+      expect(own.appliesTo(backendTasks(backend(reportTime: '2023-11-14T22:23:20Z')).single), isFalse);
+
+      final ble = bleTaskFrom(own.report, myLat: null, myLng: null);
+      expect(own.appliesTo(ble), isTrue);
+      final newer = BroadcastHealthReport(
+        reporterHandle: 'bbbbbbbbbbbb',
+        status: '重傷',
+        sos: true,
+        lat: 25.033,
+        lng: 121.5654,
+        reportTime: reportTime.add(const Duration(minutes: 10)),
+      );
+      expect(own.appliesTo(bleTaskFrom(newer, myLat: null, myLng: null)), isFalse);
+      expect(own.withReport(newer).appliesTo(bleTaskFrom(newer, myLat: null, myLng: null)), isTrue);
+      expect(own.withReport(newer).taskReportTime, reportTime, reason: 'task/current 仍對應接下時那份回報');
+    });
+
+    test('belongsTo：按下時的帳號，或當時還沒登入', () {
+      expect(progress().belongsTo('me'), isTrue);
+      expect(progress().belongsTo('someone-else'), isFalse);
+      expect(progress(helperId: null).belongsTo('someone-else'), isTrue);
+    });
+
+    group('buildMutualAidTasks 套用自己的本機進度', () {
+      List<MutualAidTask> build(ReportEntry entry, List<BleTaskProgress> progress, {String uid = 'me'}) =>
+          buildMutualAidTasks(
+            reports: [entry],
+            bleTasks: [for (final p in progress) bleTaskFrom(p.report, myLat: null, myLng: null)],
+            currentUserId: uid,
+            myLat: null,
+            myLng: null,
+            progress: progress,
+          );
+
+      test('後端落後時先以自己的進度顯示，不跑回「待救援」', () {
+        final task = build(backend(taskStatus: 'waiting'), [progress(status: TaskStatus.done)]).single;
+        expect(task.isBle, isFalse);
+        expect(task.status, TaskStatus.done);
+        expect(task.helperId, 'me');
+      });
+
+      test('自己放棄、後端還記著自己接下：顯示等待中', () {
+        final task = build(backend(taskStatus: 'accepted', helperId: 'me'), [progress(status: TaskStatus.waiting)]).single;
+        expect(task.status, TaskStatus.waiting);
+        expect(task.helperId, isNull);
+      });
+
+      test('後端由別人接下、或已經跟上：顯示後端', () {
+        expect(build(backend(taskStatus: 'accepted', helperId: 'carol'), [progress()]).single.helperId, 'carol');
+        expect(build(backend(taskStatus: 'done', helperId: 'me'), [progress()]).single.status, TaskStatus.done);
+      });
+
+      test('別的帳號的進度、或另一份回報的進度不套用', () {
+        expect(build(backend(taskStatus: 'waiting'), [progress()], uid: 'someone-else').single.status, TaskStatus.waiting);
+        final tasks = build(backend(reportTime: '2023-11-14T22:23:20Z', taskStatus: 'waiting'), [progress()]);
+        expect(tasks.firstWhere((t) => !t.isBle).status, TaskStatus.waiting);
+      });
+    });
+
+    test('backendMutualAidTasks 讀出 acceptedAt／doneAt；不是 DateTime 的一律當作沒有', () {
+      final entry = backend(taskStatus: 'done', helperId: 'carol');
+      final task = backendMutualAidTasks([
+        (id: entry.id, data: {...entry.data, 'acceptedAt': acceptedAt, 'doneAt': '2023-11-14T22:45:00Z'}),
+      ], currentUserId: 'me').single;
+      expect(task.acceptedAt, acceptedAt);
+      expect(task.doneAt, isNull);
     });
   });
 }

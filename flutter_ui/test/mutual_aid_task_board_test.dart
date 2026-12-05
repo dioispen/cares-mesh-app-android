@@ -50,31 +50,90 @@ ReportEntry _report(String uid, {String status = '重傷', String? taskStatus, S
   },
 );
 
+/// 後端那筆：與 [_bobSos] 是同一份 Health Report（ADR-0010：同一組座標，reportTime 同一秒，Status 與 SOS
+/// 相同）。管理後台回填的（到秒）與 Reporter 本人上傳的（到毫秒）都是這個形狀。
+ReportEntry _alice({
+  String reportTime = '2023-11-14T22:13:20Z',
+  String? taskStatus,
+  String? helperId,
+  DateTime? acceptedAt,
+  DateTime? doneAt,
+}) => (
+  id: 'alice',
+  data: {
+    'reporterId': 'alice',
+    'name': '名字alice',
+    'status': '重傷',
+    'sos': true,
+    'lat': 25.033,
+    'lng': 121.5654,
+    'reportTime': reportTime,
+    'taskStatus': ?taskStatus,
+    'helperId': ?helperId,
+    'acceptedAt': ?acceptedAt,
+    'doneAt': ?doneAt,
+  },
+);
+
+/// 經 mesh 收到的同一份回報（1700000000 秒 = 2023-11-14T22:13:20Z）。
+List<int> _bobSos({int secs = 1700000000}) => _payload(handle: 'bbbbbbbbbbbb', status: 2, sos: true, secs: secs);
+
 void main() {
   late InMemoryMutualAidTaskStore store;
+  late InMemoryBleTaskProgressStore progressStore;
   late StreamController<Map<String, dynamic>> events;
   late MutualAidTaskBoard board;
 
+  /// 手機的時鐘；測試自己往前撥。從 BLE 回報送出後 17 分鐘開始。
+  late DateTime clock;
+
+  /// 登入 Firebase 的帳號（補寫時用）；null 表示沒登入。
+  String? signedIn;
+
+  MutualAidTaskBoard newBoard({
+    Future<HealthReportPayload?> Function(List<int> payload)? decode,
+    int bleCapacity = maxBleReports,
+  }) => MutualAidTaskBoard(
+    store: store,
+    progressStore: progressStore,
+    events: () => events.stream,
+    ownHandle: () async => _myHandle,
+    decode: decode ?? (bytes) async => HealthReportPayload.decode(bytes),
+    signedInUid: () => signedIn,
+    now: () => clock,
+    bleCapacity: bleCapacity,
+  );
+
   setUp(() {
     store = InMemoryMutualAidTaskStore();
+    progressStore = InMemoryBleTaskProgressStore();
     events = StreamController.broadcast();
-    board = MutualAidTaskBoard(
-      store: store,
-      events: () => events.stream,
-      ownHandle: () async => _myHandle,
-      decode: (bytes) async => HealthReportPayload.decode(bytes),
-    );
+    clock = DateTime.utc(2023, 11, 14, 22, 30);
+    signedIn = 'me';
+    board = newBoard();
   });
 
   tearDown(() => events.close());
+
+  /// 開著的清單（[watch]），[closeLists] 一起關掉。
+  final openLists = <StreamSubscription<MutualAidTaskList>>[];
 
   /// 開著清單，回傳最近一次的內容。
   Future<MutualAidTaskList Function()> watch() async {
     MutualAidTaskList? latest;
     final subscription = board.watch().listen((list) => latest = list);
+    openLists.add(subscription);
     addTearDown(subscription.cancel);
     await pumpEventQueue();
     return () => latest!;
+  }
+
+  /// 關掉所有開著的清單，例如 App 重開之前。
+  Future<void> closeLists() async {
+    for (final subscription in openLists) {
+      await subscription.cancel();
+    }
+    openLists.clear();
   }
 
   Future<void> receive(Map<String, dynamic> event) async {
@@ -240,7 +299,7 @@ void main() {
         await board.updateStatus(merged, TaskStatus.done, currentUserId: 'rescuer-bob'),
         TaskUpdate.updated,
       );
-      expect(store.updates, [(reportId: uid, status: TaskStatus.done, helperId: 'rescuer-bob')]);
+      expect(store.updates, [(reportId: uid, status: TaskStatus.done, helperId: 'rescuer-bob', at: clock)]);
       expect(store.meshUpdates, isEmpty);
     });
 
@@ -273,6 +332,9 @@ void main() {
       final list = await watch();
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', secs: 1700000000)));
       final reportTime = DateTime.fromMillisecondsSinceEpoch(1700000000 * 1000, isUtc: true);
+      final t0 = clock;
+      final t2 = t0.add(const Duration(minutes: 2));
+      final t3 = t0.add(const Duration(minutes: 3));
 
       expect(
         await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me'),
@@ -280,16 +342,19 @@ void main() {
       );
       expect(list().tasksNear().single.status, TaskStatus.accepted);
 
+      clock = t0.add(const Duration(minutes: 1));
       expect(
         await board.updateStatus(list().tasksNear().single, TaskStatus.waiting, currentUserId: 'me'),
         TaskUpdate.updated,
       );
       expect(list().tasksNear().single.status, TaskStatus.waiting);
 
+      clock = t2;
       expect(
         await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me'),
         TaskUpdate.updated,
       );
+      clock = t3;
       expect(
         await board.updateStatus(list().tasksNear().single, TaskStatus.done, currentUserId: 'me'),
         TaskUpdate.updated,
@@ -298,12 +363,56 @@ void main() {
 
       expect(list().tasksNear().single.status, TaskStatus.done);
       expect(store.updates, isEmpty);
+      // 每一步都記下按下的時間；放棄時兩個時間都清掉，完成時沿用接下的時間。
       expect(store.meshUpdates, [
-        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.accepted, helperId: 'me', reportTime: reportTime),
-        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.waiting, helperId: null, reportTime: reportTime),
-        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.accepted, helperId: 'me', reportTime: reportTime),
-        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.done, helperId: 'me', reportTime: reportTime),
+        (
+          reporterHandle: 'bbbbbbbbbbbb',
+          status: TaskStatus.accepted,
+          helperId: 'me',
+          reportTime: reportTime,
+          acceptedAt: t0,
+          doneAt: null,
+        ),
+        (
+          reporterHandle: 'bbbbbbbbbbbb',
+          status: TaskStatus.waiting,
+          helperId: null,
+          reportTime: reportTime,
+          acceptedAt: null,
+          doneAt: null,
+        ),
+        (
+          reporterHandle: 'bbbbbbbbbbbb',
+          status: TaskStatus.accepted,
+          helperId: 'me',
+          reportTime: reportTime,
+          acceptedAt: t2,
+          doneAt: null,
+        ),
+        (
+          reporterHandle: 'bbbbbbbbbbbb',
+          status: TaskStatus.done,
+          helperId: 'me',
+          reportTime: reportTime,
+          acceptedAt: t2,
+          doneAt: t3,
+        ),
       ]);
+    });
+
+    test('手機時鐘倒退時，完成的時間不早於接下的時間（規則要求 doneAt >= acceptedAt）', () async {
+      board.startCollecting();
+      final list = await watch();
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb')));
+
+      await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
+      final acceptedAt = clock;
+      clock = clock.subtract(const Duration(minutes: 5));
+      await board.updateStatus(list().tasksNear().single, TaskStatus.done, currentUserId: 'me');
+      await pumpEventQueue();
+
+      expect(store.meshUpdates.last.acceptedAt, acceptedAt);
+      expect(store.meshUpdates.last.doneAt, acceptedAt);
     });
 
     test('未登入時操作 BLE 任務仍更新本機進度，不寫入 Firestore', () async {
@@ -402,23 +511,40 @@ void main() {
       final list = await watch();
       final t1 = DateTime.fromMillisecondsSinceEpoch(1700000000 * 1000, isUtc: true);
       final t3 = DateTime.fromMillisecondsSinceEpoch(1700000200 * 1000, isUtc: true);
+      final (c0, c1, c2) = (clock, clock.add(const Duration(minutes: 1)), clock.add(const Duration(minutes: 2)));
 
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', status: 2, secs: 1700000000)));
       await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
 
-      // 相同 Status 的較新回報不重開任務，完成時仍對應當初接下的 t1。
+      // 相同 Status 的較新回報不重開任務，完成時仍對應當初接下的 t1，接下的時間也沿用。
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', status: 2, secs: 1700000100)));
+      clock = c1;
       await board.updateStatus(list().tasksNear().single, TaskStatus.done, currentUserId: 'me');
 
       // 舉起 SOS 重開任務，重新接下時用新的 t3。
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', status: 2, sos: true, secs: 1700000200)));
+      clock = c2;
       await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
       await pumpEventQueue();
 
       expect(store.meshUpdates, [
-        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.accepted, helperId: 'me', reportTime: t1),
-        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.done, helperId: 'me', reportTime: t1),
-        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.accepted, helperId: 'me', reportTime: t3),
+        (
+          reporterHandle: 'bbbbbbbbbbbb',
+          status: TaskStatus.accepted,
+          helperId: 'me',
+          reportTime: t1,
+          acceptedAt: c0,
+          doneAt: null,
+        ),
+        (reporterHandle: 'bbbbbbbbbbbb', status: TaskStatus.done, helperId: 'me', reportTime: t1, acceptedAt: c0, doneAt: c1),
+        (
+          reporterHandle: 'bbbbbbbbbbbb',
+          status: TaskStatus.accepted,
+          helperId: 'me',
+          reportTime: t3,
+          acceptedAt: c2,
+          doneAt: null,
+        ),
       ]);
     });
 
@@ -449,8 +575,8 @@ void main() {
       await pumpEventQueue();
 
       expect(store.updates, [
-        (reportId: 'alice', status: TaskStatus.accepted, helperId: 'me'),
-        (reportId: 'alice', status: TaskStatus.done, helperId: 'me'),
+        (reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: clock),
+        (reportId: 'alice', status: TaskStatus.done, helperId: 'me', at: clock),
       ]);
       expect(store.meshUpdates, isEmpty);
     });
@@ -464,10 +590,30 @@ void main() {
       expect(await board.updateStatus(task, TaskStatus.accepted, currentUserId: 'me'), TaskUpdate.updated);
       expect(await board.updateStatus(task, TaskStatus.waiting, currentUserId: 'me'), TaskUpdate.updated);
 
+      // 接下時記下 acceptedAt；放棄時不帶時間（兩個時間都清掉，見 taskStepFields）。
       expect(store.updates, [
-        (reportId: 'alice', status: TaskStatus.accepted, helperId: 'me'),
-        (reportId: 'alice', status: TaskStatus.waiting, helperId: null),
+        (reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: clock),
+        (reportId: 'alice', status: TaskStatus.waiting, helperId: null, at: null),
       ]);
+    });
+
+    test('完成 Firestore 任務時記下 doneAt，不早於後端記著的 acceptedAt', () async {
+      final list = await watch();
+      final acceptedAt = clock.add(const Duration(minutes: 10));
+      store.pushReports([
+        (
+          id: 'alice',
+          data: {..._report('alice').data, 'taskStatus': 'accepted', 'helperId': 'me', 'acceptedAt': acceptedAt},
+        ),
+      ]);
+      await pumpEventQueue();
+      final task = list().tasksNear(currentUserId: 'me').single;
+      expect(task.acceptedAt, acceptedAt);
+
+      // 這支手機的時鐘比接下的那支慢。
+      expect(await board.updateStatus(task, TaskStatus.done, currentUserId: 'me'), TaskUpdate.updated);
+
+      expect(store.updates, [(reportId: 'alice', status: TaskStatus.done, helperId: 'me', at: acceptedAt)]);
     });
 
     test('沒有帳號不能接 Firestore 任務，也不送出必定被擋的寫入', () async {
@@ -621,9 +767,9 @@ void main() {
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb')));
       await board.updateStatus(list().tasksNear().single, TaskStatus.accepted, currentUserId: 'me');
 
-      board.clear();
-      await pumpEventQueue();
+      await board.clear();
       expect(list().tasksNear(), isEmpty);
+      expect(progressStore.saved, isEmpty, reason: '磁碟上的進度也一起清掉，下一個登入的人看不到');
 
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb')));
       expect(list().tasksNear().single.status, TaskStatus.waiting);
@@ -631,10 +777,7 @@ void main() {
 
     test('清除前收到、清除後才解碼完的回報不留下來', () async {
       final decoding = Completer<void>();
-      board = MutualAidTaskBoard(
-        store: store,
-        events: () => events.stream,
-        ownHandle: () async => _myHandle,
+      board = newBoard(
         decode: (bytes) async {
           await decoding.future;
           return HealthReportPayload.decode(bytes);
@@ -652,13 +795,7 @@ void main() {
     });
 
     test('Reporter 太多時丟掉回報最舊的那位，連同本機進度', () async {
-      board = MutualAidTaskBoard(
-        store: store,
-        events: () => events.stream,
-        ownHandle: () async => _myHandle,
-        decode: (bytes) async => HealthReportPayload.decode(bytes),
-        bleCapacity: 2,
-      );
+      board = newBoard(bleCapacity: 2);
       board.startCollecting();
       final list = await watch();
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', secs: 1700000000)));
@@ -670,6 +807,292 @@ void main() {
       expect(list().tasksNear().map((t) => t.userId).toSet(), {'cccccccccccc', 'dddddddddddd'});
       await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', secs: 1700000300)));
       expect(list().tasksNear().firstWhere((t) => t.userId == 'bbbbbbbbbbbb').status, TaskStatus.waiting);
+    });
+  });
+
+  // #176：合併時（ADR-0010），Rescuer 自己的 App 把在 BLE 那筆上的進度補寫回 health_reports。
+  group('合併時補寫自己在 mesh 上的任務進度（#176）', () {
+    /// 收到 [_bobSos]，依序按下 [steps]（每一步之間時鐘往前撥一分鐘），回傳每一步按下的時間。
+    Future<List<DateTime>> pressOnBle(MutualAidTaskList Function() list, List<TaskStatus> steps, {String? uid = 'me'}) async {
+      await receive(_packet(_bobSos()));
+      final pressed = <DateTime>[];
+      for (final step in steps) {
+        final task = list().tasksNear(currentUserId: 'me').singleWhere((t) => t.isBle);
+        pressed.add(clock);
+        expect(await board.updateStatus(task, step, currentUserId: uid), TaskUpdate.updated);
+        clock = clock.add(const Duration(minutes: 1));
+      }
+      return pressed;
+    }
+
+    Future<void> pushBackend(ReportEntry report) async {
+      store.pushReports([report]);
+      await pumpEventQueue();
+    }
+
+    Future<List<BleTaskSyncFailure>> watchFailures() async {
+      final failures = <BleTaskSyncFailure>[];
+      final subscription = board.watchBleSyncFailures().listen(failures.add);
+      addTearDown(subscription.cancel);
+      return failures;
+    }
+
+    test('順序一：回填時只讀到 waiting（Rescuer 還沒連網），之後依序補寫接下與完成，帶按下的時間', () async {
+      board.startCollecting();
+      final list = await watch();
+      final [acceptedAt, doneAt] = await pressOnBle(list, [TaskStatus.accepted, TaskStatus.done]);
+      clock = clock.add(const Duration(hours: 2));
+
+      await pushBackend(_alice(taskStatus: 'waiting'));
+
+      expect(store.updates, [
+        (reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: acceptedAt),
+        (reportId: 'alice', status: TaskStatus.done, helperId: 'me', at: doneAt),
+      ]);
+      // 後端還沒跟上之前，合併的那筆也不跑回「待救援」。
+      final merged = list().tasksNear(currentUserId: 'me').single;
+      expect(merged.isBle, isFalse);
+      expect(merged.status, TaskStatus.done);
+      expect(merged.helperId, 'me');
+
+      // 後端跟上之後不再寫。
+      await pushBackend(_alice(taskStatus: 'done', helperId: 'me', acceptedAt: acceptedAt, doneAt: doneAt));
+      expect(store.updates, hasLength(2));
+      expect(list().tasksNear(currentUserId: 'me').single.status, TaskStatus.done);
+    });
+
+    test('順序二：回填已帶入自己的進度，Reporter 離線時送出的寫入後到、把任務蓋回 waiting，再補寫一次', () async {
+      board.startCollecting();
+      final list = await watch();
+      final [acceptedAt] = await pressOnBle(list, [TaskStatus.accepted]);
+
+      // 回填從 task/current 帶入了自己的進度：不寫。
+      await pushBackend(_alice(taskStatus: 'accepted', helperId: 'me', acceptedAt: acceptedAt));
+      expect(store.updates, isEmpty);
+      expect(list().tasksNear(currentUserId: 'me').single.status, TaskStatus.accepted);
+
+      // Reporter 本人的寫入後到（毫秒精度、依 reportResetsTask 重置任務）。
+      await pushBackend(_alice(reportTime: '2023-11-14T22:13:20.456Z'));
+
+      expect(store.updates, [(reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: acceptedAt)]);
+      expect(list().tasksNear(currentUserId: 'me').single.status, TaskStatus.accepted);
+    });
+
+    test('順序三：Reporter 本人的寫入先到（回填沒帶入進度），補寫後接著直接在後端那筆完成', () async {
+      board.startCollecting();
+      final list = await watch();
+      final [acceptedAt] = await pressOnBle(list, [TaskStatus.accepted]);
+
+      await pushBackend(_alice(reportTime: '2023-11-14T22:13:20.456Z', taskStatus: 'waiting'));
+      expect(store.updates, [(reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: acceptedAt)]);
+
+      await pushBackend(
+        _alice(reportTime: '2023-11-14T22:13:20.456Z', taskStatus: 'accepted', helperId: 'me', acceptedAt: acceptedAt),
+      );
+      final merged = list().tasksNear(currentUserId: 'me').single;
+      expect(merged.status, TaskStatus.accepted);
+      expect(await board.updateStatus(merged, TaskStatus.done, currentUserId: 'me'), TaskUpdate.updated);
+
+      expect(store.updates.last, (reportId: 'alice', status: TaskStatus.done, helperId: 'me', at: clock));
+      // 之後以後端為準：本機進度丟掉，不再補寫（自己放棄後端那筆時也不會被補寫回已接受）。
+      await pumpEventQueue();
+      expect(progressStore.saved, isEmpty);
+      expect(store.meshUpdates.where((u) => u.status == TaskStatus.done), isEmpty);
+    });
+
+    test('在 BLE 那筆接下又放棄，回填帶到的是接下：補寫放棄', () async {
+      board.startCollecting();
+      final list = await watch();
+      final [acceptedAt, _] = await pressOnBle(list, [TaskStatus.accepted, TaskStatus.waiting]);
+
+      await pushBackend(_alice(taskStatus: 'accepted', helperId: 'me', acceptedAt: acceptedAt));
+
+      expect(store.updates, [(reportId: 'alice', status: TaskStatus.waiting, helperId: null, at: null)]);
+      expect(list().tasksNear(currentUserId: 'me').single.status, TaskStatus.waiting);
+
+      await pushBackend(_alice(taskStatus: 'waiting'));
+      expect(store.updates, hasLength(1));
+      expect(progressStore.saved, isEmpty);
+    });
+
+    test('後端已由別人接下：不覆蓋、丟掉本機進度，提示可能已被其他夥伴先接走', () async {
+      board.startCollecting();
+      final list = await watch();
+      final failures = await watchFailures();
+      await pressOnBle(list, [TaskStatus.accepted]);
+
+      await pushBackend(_alice(taskStatus: 'accepted', helperId: 'carol', acceptedAt: clock));
+
+      expect(store.updates, isEmpty);
+      final merged = list().tasksNear(currentUserId: 'me').single;
+      expect(merged.status, TaskStatus.accepted);
+      expect(merged.helperId, 'carol');
+      expect(failures, hasLength(1));
+      expect(failures.single.takenByOther, isTrue);
+      expect(failures.single.taskName, '名字alice');
+      expect(failures.single.status, TaskStatus.accepted);
+      expect(progressStore.saved, isEmpty);
+
+      // 對方之後放棄也不會替自己接回來：已經提示過了。
+      await pushBackend(_alice(taskStatus: 'waiting'));
+      expect(store.updates, isEmpty);
+    });
+
+    test('自己已經放棄、後端由別人接下：什麼都不說', () async {
+      board.startCollecting();
+      final list = await watch();
+      final failures = await watchFailures();
+      await pressOnBle(list, [TaskStatus.accepted, TaskStatus.waiting]);
+
+      await pushBackend(_alice(taskStatus: 'done', helperId: 'carol'));
+      await pumpEventQueue();
+
+      expect(store.updates, isEmpty);
+      expect(failures, isEmpty);
+      expect(progressStore.saved, isEmpty);
+    });
+
+    test('補寫時被規則擋下（這段期間別人先接走）：提示並丟掉本機進度', () async {
+      board.startCollecting();
+      final list = await watch();
+      final failures = await watchFailures();
+      await pressOnBle(list, [TaskStatus.accepted]);
+      store.updateError = const TaskAccessDenied();
+
+      await pushBackend(_alice(taskStatus: 'waiting'));
+      await pumpEventQueue();
+
+      expect(failures.single.takenByOther, isTrue);
+      expect(progressStore.saved, isEmpty);
+    });
+
+    test('補寫遇到其他錯誤：本機進度留著，下次收到 health_reports 時再補寫', () async {
+      board.startCollecting();
+      final list = await watch();
+      final failures = await watchFailures();
+      final [acceptedAt] = await pressOnBle(list, [TaskStatus.accepted]);
+      store.updateError = StateError('unavailable');
+
+      await pushBackend(_alice(taskStatus: 'waiting'));
+      expect(failures, isEmpty);
+      expect(progressStore.saved, hasLength(1));
+      expect(list().tasksNear(currentUserId: 'me').single.status, TaskStatus.accepted);
+
+      store.updateError = null;
+      await pushBackend(_alice(taskStatus: 'waiting'));
+      expect(store.updates, [(reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: acceptedAt)]);
+    });
+
+    test('App 重開後本機進度仍在：合併時照樣補寫，也不跑回「待救援」', () async {
+      board.startCollecting();
+      final list = await watch();
+      final [acceptedAt, doneAt] = await pressOnBle(list, [TaskStatus.accepted, TaskStatus.done]);
+      await pumpEventQueue();
+      expect(progressStore.saved.single.status, TaskStatus.done);
+
+      // 重開：記憶體裡收到的 BLE 回報都不在了，磁碟上的進度還在。
+      await closeLists();
+      board = newBoard();
+      board.startCollecting();
+      final reopened = await watch();
+      clock = clock.add(const Duration(days: 1));
+      await pushBackend(_alice(taskStatus: 'waiting'));
+
+      expect(store.updates, [
+        (reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: acceptedAt),
+        (reportId: 'alice', status: TaskStatus.done, helperId: 'me', at: doneAt),
+      ]);
+      expect(reopened().tasksNear(currentUserId: 'me').single.status, TaskStatus.done);
+    });
+
+    test('重開時，回報時間超過保留期限的進度丟掉', () async {
+      board.startCollecting();
+      final list = await watch();
+      await pressOnBle(list, [TaskStatus.accepted]);
+      await pumpEventQueue();
+
+      clock = clock.add(bleTaskProgressRetention + const Duration(days: 1));
+      await closeLists();
+      board = newBoard();
+      final reopened = await watch();
+      await pushBackend(_alice(taskStatus: 'waiting'));
+
+      expect(store.updates, isEmpty);
+      expect(reopened().tasksNear(currentUserId: 'me').single.status, TaskStatus.waiting);
+      expect(progressStore.saved, isEmpty);
+    });
+
+    test('未登入時按下的進度，登入後以當下的帳號補寫', () async {
+      signedIn = null;
+      board.startCollecting();
+      final list = await watch();
+      final [acceptedAt] = await pressOnBle(list, [TaskStatus.accepted], uid: null);
+      await pushBackend(_alice(taskStatus: 'waiting'));
+      expect(store.updates, isEmpty, reason: '沒登入時不補寫，本機進度留著');
+
+      signedIn = 'me';
+      await pushBackend(_alice(taskStatus: 'waiting'));
+
+      expect(store.updates, [(reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: acceptedAt)]);
+    });
+
+    test('前一個帳號留下的進度不以現在的帳號補寫', () async {
+      board.startCollecting();
+      final list = await watch();
+      await pressOnBle(list, [TaskStatus.accepted]);
+
+      signedIn = 'someone-else';
+      await pushBackend(_alice(taskStatus: 'waiting'));
+
+      expect(store.updates, isEmpty);
+      expect(progressStore.saved, isEmpty);
+    });
+
+    test('本機進度只適用於同一份回報：Reporter 之後上傳的另一份回報不補寫', () async {
+      board.startCollecting();
+      final list = await watch();
+      await pressOnBle(list, [TaskStatus.accepted]);
+
+      // 同一位 Reporter 十分鐘後送出的回報：reportTime 不同，不是同一份 Health Report。
+      await pushBackend(_alice(reportTime: '2023-11-14T22:23:20Z', taskStatus: 'waiting'));
+
+      expect(store.updates, isEmpty);
+      final tasks = list().tasksNear(currentUserId: 'me');
+      expect(tasks.firstWhere((t) => !t.isBle).status, TaskStatus.waiting);
+      expect(tasks.firstWhere((t) => t.isBle).status, TaskStatus.accepted);
+    });
+
+    test('對方送出讓任務重置的新回報：本機進度丟掉，不帶到新的那份', () async {
+      board.startCollecting();
+      final list = await watch();
+      await pressOnBle(list, [TaskStatus.accepted]);
+
+      // Status 改變（重傷 → 輕傷）的新回報。
+      await receive(_packet(_payload(handle: 'bbbbbbbbbbbb', status: 1, sos: true, secs: 1700000600)));
+      await pumpEventQueue();
+
+      expect(progressStore.saved, isEmpty);
+      expect(list().tasksNear(currentUserId: 'me').single.status, TaskStatus.waiting);
+    });
+
+    test('清單關著時不拿之前收到的 health_reports 補寫；再打開、收到最新的才補寫', () async {
+      board.startCollecting();
+      final first = board.watch().listen((_) {});
+      await pumpEventQueue();
+      await pushBackend(_alice(taskStatus: 'waiting'));
+      await first.cancel();
+
+      // 清單關著時在 BLE 那筆按下接受（例如從通知進入詳情頁）。
+      await receive(_packet(_bobSos()));
+      final ble = bleTaskFrom(HealthReportPayload.decode(_bobSos())!.toBroadcastReport(), myLat: null, myLng: null);
+      final acceptedAt = clock;
+      await board.updateStatus(ble, TaskStatus.accepted, currentUserId: 'me');
+      await pumpEventQueue();
+      expect(store.updates, isEmpty);
+
+      await watch();
+      await pushBackend(_alice(taskStatus: 'waiting'));
+      expect(store.updates, [(reportId: 'alice', status: TaskStatus.accepted, helperId: 'me', at: acceptedAt)]);
     });
   });
 }

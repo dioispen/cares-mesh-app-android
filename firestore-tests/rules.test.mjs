@@ -774,9 +774,11 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
     it('★ 實際流程：認領 → 讀得到 → 放棄 → 讀不到', async () => {
       await seed(ALICE);
       const ref = doc(dbFor(RESCUER), `health_reports/${ALICE}`);
-      await assertSucceeds(updateDoc(ref, { taskStatus: 'accepted', helperId: RESCUER }));
+      await assertSucceeds(updateDoc(ref, {
+        taskStatus: 'accepted', helperId: RESCUER, acceptedAt: Timestamp.now(), doneAt: null,
+      }));
       await assertSucceeds(sensitiveOf(RESCUER, ALICE));
-      await assertSucceeds(updateDoc(ref, { taskStatus: 'waiting', helperId: null }));
+      await assertSucceeds(updateDoc(ref, { taskStatus: 'waiting', helperId: null, acceptedAt: null, doneAt: null }));
       await assertFails(sensitiveOf(RESCUER, ALICE));
     });
 
@@ -975,13 +977,15 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
       notes: '三樓樓梯受損，請由後門進入',
     };
 
-    it('★ Administrator 可以以合法欄位建立與更新 health_reports（含 survey、sos、taskStatus／helperId）', async () => {
+    it('★ Administrator 可以以合法欄位建立與更新 health_reports（含 survey、sos、taskStatus／helperId、acceptedAt／doneAt）', async () => {
       const ref = doc(dbFor(ADMIN), `health_reports/${BOB}`);
       await assertSucceeds(setDoc(ref, detailTier(BOB, {
         sos: true,
         survey: detailSurvey,
         taskStatus: 'accepted',
         helperId: RESCUER,
+        acceptedAt: Timestamp.fromMillis(Date.now() - 3_600_000),
+        doneAt: null,
       })));
       await assertSucceeds(setDoc(ref, detailTier(BOB, {
         status: '輕傷',
@@ -990,6 +994,18 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
         survey: detailSurvey,
         taskStatus: 'waiting',
         helperId: null,
+        acceptedAt: null,
+        doneAt: null,
+      })));
+    });
+
+    it('★ 回填帶入的 acceptedAt／doneAt 必須是 timestamp 或 null（#176）', async () => {
+      const ref = doc(dbFor(ADMIN), `health_reports/${BOB}`);
+      await assertFails(setDoc(ref, detailTier(BOB, {
+        taskStatus: 'accepted', helperId: RESCUER, acceptedAt: new Date().toISOString(),
+      })));
+      await assertFails(setDoc(ref, detailTier(BOB, {
+        taskStatus: 'done', helperId: RESCUER, acceptedAt: Timestamp.now(), doneAt: Date.now(),
       })));
     });
 
@@ -1700,18 +1716,26 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
     });
   });
 
-  // mesh_reports/{handle}/task/current（#163、docs/ADMIN_ENVELOPE_V1.md 第 11 節）：
-  // Rescuer 在 mesh 上接下、完成或放棄 BLE 任務時寫入的進度，只給 Administrator 讀。
+  // mesh_reports/{handle}/task/current（#163、#176、docs/ADMIN_ENVELOPE_V1.md 第 11 節）：
+  // Rescuer 在 mesh 上接下、完成或放棄 BLE 任務時寫入的進度與按下的時間，只給 Administrator 讀。
   describe('task/current（#163：mesh 任務進度，只給 Administrator 讀）', () => {
     const taskRef = (db, handle = HANDLE, docId = 'current') =>
       doc(db, `mesh_reports/${handle}/task/${docId}`);
-    const taskDoc = (extra = {}) => ({
-      taskStatus: 'accepted',
-      helperId: BOB,
-      reportTime: minutesFromNow(-5),
-      updatedAt: serverTimestamp(),
-      ...extra,
-    });
+    // Helper 按下的時間（#176）：接受時記 acceptedAt，完成時另記 doneAt，放棄時兩者都清掉。
+    const ACCEPTED_AT = minutesFromNow(-3);
+    const DONE_AT = minutesFromNow(-1);
+    const taskDoc = (extra = {}) => {
+      const status = extra.taskStatus ?? 'accepted';
+      return {
+        taskStatus: 'accepted',
+        helperId: BOB,
+        reportTime: minutesFromNow(-5),
+        updatedAt: serverTimestamp(),
+        acceptedAt: status === 'waiting' ? null : ACCEPTED_AT,
+        doneAt: status === 'done' ? DONE_AT : null,
+        ...extra,
+      };
+    };
     const writeTask = (data, uid = BOB, handle = HANDLE, docId = 'current') =>
       setDoc(taskRef(dbFor(uid), handle, docId), data);
     const seedTask = async (extra = {}) => {
@@ -1777,7 +1801,7 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
 
       it('★ 欄位多或少都被擋', async () => {
         await assertFails(writeTask(taskDoc({ extra: 'x' })));
-        for (const field of ['taskStatus', 'helperId', 'reportTime', 'updatedAt']) {
+        for (const field of ['taskStatus', 'helperId', 'reportTime', 'updatedAt', 'acceptedAt', 'doneAt']) {
           const { [field]: _, ...missing } = taskDoc();
           await assertFails(writeTask(missing));
         }
@@ -1792,6 +1816,14 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
         await assertFails(writeTask(taskDoc({ reportTime: minutesFromNow(11) })));
         await assertFails(writeTask(taskDoc({ reportTime: new Date().toISOString() })));
         await assertFails(writeTask(taskDoc({ reportTime: Date.now() })));
+      });
+
+      it('★ 接下時要記下接受的時間（#176）：沒有、不是 timestamp 或比伺服器時間晚 10 分鐘以上被擋；不能帶完成的時間', async () => {
+        await assertFails(writeTask(taskDoc({ acceptedAt: null })));
+        await assertFails(writeTask(taskDoc({ acceptedAt: new Date().toISOString() })));
+        await assertFails(writeTask(taskDoc({ acceptedAt: minutesFromNow(11) })));
+        await assertFails(writeTask(taskDoc({ doneAt: DONE_AT })));
+        await assertSucceeds(writeTask(taskDoc({ acceptedAt: minutesFromNow(-600) })));
       });
 
       it('文件 ID 不是 current 或 Handle 格式不符被擋', async () => {
@@ -1845,6 +1877,25 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
         await assertFails(writeTask(taskDoc({ reportTime: t, taskStatus: 'done', helperId: BOB, updatedAt: Timestamp.now() }), BOB));
       });
 
+      it('★ 完成時（#176）：接受的時間不能改，完成的時間必填、不晚於伺服器時間 10 分鐘、不早於接受的時間', async () => {
+        const t = await seedTask({ taskStatus: 'accepted', helperId: BOB });
+        const done = (extra) => taskDoc({ reportTime: t, taskStatus: 'done', helperId: BOB, ...extra });
+        await assertFails(writeTask(done({ acceptedAt: minutesFromNow(-4) }), BOB));
+        await assertFails(writeTask(done({ acceptedAt: null }), BOB));
+        await assertFails(writeTask(done({ doneAt: null }), BOB));
+        await assertFails(writeTask(done({ doneAt: minutesFromNow(11) }), BOB));
+        await assertFails(writeTask(done({ doneAt: Timestamp.fromMillis(ACCEPTED_AT.toMillis() - 1000) }), BOB));
+        await assertSucceeds(writeTask(done({ doneAt: ACCEPTED_AT }), BOB));
+      });
+
+      it('★ 放棄時（#176）兩個時間都要清掉', async () => {
+        const t = await seedTask({ taskStatus: 'accepted', helperId: BOB });
+        const release = (extra) => taskDoc({ reportTime: t, taskStatus: 'waiting', helperId: null, ...extra });
+        await assertFails(writeTask(release({ acceptedAt: ACCEPTED_AT }), BOB));
+        await assertFails(writeTask(release({ doneAt: DONE_AT }), BOB));
+        await assertSucceeds(writeTask(release(), BOB));
+      });
+
       it('實際流程：Bob 接下 → 放棄 → Carol 接下 → 完成', async () => {
         const t = minutesFromNow(-5);
         await assertSucceeds(writeTask(taskDoc({ reportTime: t, taskStatus: 'accepted', helperId: BOB }), BOB));
@@ -1889,6 +1940,14 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
         await assertFails(writeTask(taskDoc({ reportTime: t2, taskStatus: 'accepted', helperId: CAROL }), BOB));
         await assertFails(writeTask(taskDoc({ reportTime: t2, taskStatus: 'done', helperId: BOB }), BOB));
         await assertFails(writeTask(taskDoc({ reportTime: t2, taskStatus: 'waiting', helperId: null }), BOB));
+      });
+
+      it('接下較新的 reportTime 也要記下接受的時間，不能帶完成的時間', async () => {
+        const t1 = await seedTask({ taskStatus: 'done', helperId: BOB, reportTime: minutesFromNow(-10) });
+        const t2 = Timestamp.fromMillis(t1.toMillis() + 60_000);
+        await assertFails(writeTask(taskDoc({ reportTime: t2, helperId: CAROL, acceptedAt: null }), CAROL));
+        await assertFails(writeTask(taskDoc({ reportTime: t2, helperId: CAROL, doneAt: DONE_AT }), CAROL));
+        await assertSucceeds(writeTask(taskDoc({ reportTime: t2, helperId: CAROL }), CAROL));
       });
 
       it('較新的 reportTime 晚於伺服器時間 10 分鐘以上被擋', async () => {
@@ -2725,92 +2784,146 @@ describe('health_reports 互助任務狀態', () => {
       });
     });
   };
+  const reportRef = (uid) => doc(dbFor(uid), 'health_reports/report-alice');
+
+  // Helper 按下的時間（#176）：手機的時鐘，離線按下、之後才寫進來時可以很早。
+  const minutesAgo = (m) => Timestamp.fromMillis(Date.now() - m * 60_000);
+  const ACCEPTED_AT = minutesAgo(30);
+  // App 寫的欄位（mutual_aid_tasks.dart 的 taskStepFields）
+  const accept = (helperId, acceptedAt = ACCEPTED_AT) => ({ taskStatus: 'accepted', helperId, acceptedAt, doneAt: null });
+  const complete = (helperId, doneAt = minutesAgo(5)) => ({ taskStatus: 'done', helperId, doneAt });
+  const release = () => ({ taskStatus: 'waiting', helperId: null, acceptedAt: null, doneAt: null });
 
   it('未登入不能改任務狀態', async () => {
     await seed();
-    await assertFails(updateDoc(doc(anonDb(), 'health_reports/report-alice'), {
-      taskStatus: 'accepted',
-      helperId: BOB,
-    }));
+    await assertFails(updateDoc(doc(anonDb(), 'health_reports/report-alice'), accept(BOB)));
   });
 
   it('協助者可以認領別人的回報（含還沒有 taskStatus 欄位的文件）', async () => {
     await seed();
-    await assertSucceeds(updateDoc(doc(dbFor(BOB), 'health_reports/report-alice'), {
-      taskStatus: 'accepted',
-      helperId: BOB,
-    }));
+    await assertSucceeds(updateDoc(reportRef(BOB), accept(BOB)));
   });
 
   it('不能冒名把 helperId 填成第三人', async () => {
     await seed();
-    await assertFails(updateDoc(doc(dbFor(BOB), 'health_reports/report-alice'), {
-      taskStatus: 'accepted',
-      helperId: CAROL,
-    }));
+    await assertFails(updateDoc(reportRef(BOB), accept(CAROL)));
   });
 
   it('認領時不得順手竄改傷勢或聯絡資訊', async () => {
     await seed();
-    const db = dbFor(BOB);
-    await assertFails(updateDoc(doc(db, 'health_reports/report-alice'), {
-      taskStatus: 'accepted',
-      helperId: BOB,
-      status: '安全',
-    }));
-    await assertFails(updateDoc(doc(db, 'health_reports/report-alice'), {
-      taskStatus: 'accepted',
-      helperId: BOB,
-      phone: '0900000000',
-    }));
+    await assertFails(updateDoc(reportRef(BOB), { ...accept(BOB), status: '安全' }));
+    await assertFails(updateDoc(reportRef(BOB), { ...accept(BOB), phone: '0900000000' }));
   });
 
   it('已被接走的任務不能被別人搶走', async () => {
-    await seed({ taskStatus: 'accepted', helperId: BOB });
-    await assertFails(updateDoc(doc(dbFor(CAROL), 'health_reports/report-alice'), {
-      taskStatus: 'accepted',
-      helperId: CAROL,
-    }));
+    await seed({ taskStatus: 'accepted', helperId: BOB, acceptedAt: ACCEPTED_AT });
+    await assertFails(updateDoc(reportRef(CAROL), accept(CAROL)));
   });
 
   it('只有當初認領的人能標記完成', async () => {
-    await seed({ taskStatus: 'accepted', helperId: BOB });
-    await assertFails(updateDoc(doc(dbFor(CAROL), 'health_reports/report-alice'), {
-      taskStatus: 'done',
-      helperId: CAROL,
-    }));
-    await assertSucceeds(updateDoc(doc(dbFor(BOB), 'health_reports/report-alice'), {
-      taskStatus: 'done',
-      helperId: BOB,
-    }));
+    await seed({ taskStatus: 'accepted', helperId: BOB, acceptedAt: ACCEPTED_AT });
+    await assertFails(updateDoc(reportRef(CAROL), complete(CAROL)));
+    await assertSucceeds(updateDoc(reportRef(BOB), complete(BOB)));
   });
 
   it('認領者可以放棄任務，任務回到等待中', async () => {
-    await seed({ taskStatus: 'accepted', helperId: BOB });
-    await assertSucceeds(updateDoc(doc(dbFor(BOB), 'health_reports/report-alice'), {
-      taskStatus: 'waiting',
-      helperId: null,
-    }));
+    await seed({ taskStatus: 'accepted', helperId: BOB, acceptedAt: ACCEPTED_AT });
+    await assertSucceeds(updateDoc(reportRef(BOB), release()));
   });
 
   it('放棄之後，另一位夥伴可以接手（helperId 明確為 null 的狀態）', async () => {
-    await seed({ taskStatus: 'accepted', helperId: BOB });
-    await assertSucceeds(updateDoc(doc(dbFor(BOB), 'health_reports/report-alice'), {
-      taskStatus: 'waiting',
-      helperId: null,
-    }));
-    await assertSucceeds(updateDoc(doc(dbFor(CAROL), 'health_reports/report-alice'), {
-      taskStatus: 'accepted',
-      helperId: CAROL,
-    }));
+    await seed({ taskStatus: 'accepted', helperId: BOB, acceptedAt: ACCEPTED_AT });
+    await assertSucceeds(updateDoc(reportRef(BOB), release()));
+    await assertSucceeds(updateDoc(reportRef(CAROL), accept(CAROL, minutesAgo(1))));
   });
 
   it('已完成的任務不能被翻回等待中', async () => {
-    await seed({ taskStatus: 'done', helperId: BOB });
-    await assertFails(updateDoc(doc(dbFor(BOB), 'health_reports/report-alice'), {
-      taskStatus: 'waiting',
-      helperId: null,
-    }));
+    await seed({ taskStatus: 'done', helperId: BOB, acceptedAt: ACCEPTED_AT, doneAt: minutesAgo(5) });
+    await assertFails(updateDoc(reportRef(BOB), release()));
+  });
+
+  describe('Helper 按下的時間 acceptedAt／doneAt（#176）', () => {
+    it('★ 認領要記下接受的時間：沒有、不是 timestamp 或比伺服器時間晚 10 分鐘以上被擋', async () => {
+      await seed();
+      await assertFails(updateDoc(reportRef(BOB), { taskStatus: 'accepted', helperId: BOB }));
+      await assertFails(updateDoc(reportRef(BOB), accept(BOB, null)));
+      await assertFails(updateDoc(reportRef(BOB), accept(BOB, new Date().toISOString())));
+      await assertFails(updateDoc(reportRef(BOB), accept(BOB, Timestamp.fromMillis(Date.now() + 11 * 60_000))));
+      await assertSucceeds(updateDoc(reportRef(BOB), accept(BOB, Timestamp.fromMillis(Date.now() + 9 * 60_000))));
+    });
+
+    it('★ 離線時按下、幾小時後才寫進來的接受時間照收', async () => {
+      await seed();
+      await assertSucceeds(updateDoc(reportRef(BOB), accept(BOB, minutesAgo(600))));
+    });
+
+    it('認領時不能帶完成的時間', async () => {
+      await seed();
+      await assertFails(updateDoc(reportRef(BOB), { ...accept(BOB), doneAt: minutesAgo(1) }));
+    });
+
+    it('★ 完成時要記下完成的時間：沒有、太晚或早於接受的時間被擋', async () => {
+      await seed({ taskStatus: 'accepted', helperId: BOB, acceptedAt: ACCEPTED_AT });
+      await assertFails(updateDoc(reportRef(BOB), { taskStatus: 'done', helperId: BOB }));
+      await assertFails(updateDoc(reportRef(BOB), complete(BOB, null)));
+      await assertFails(updateDoc(reportRef(BOB), complete(BOB, Timestamp.fromMillis(Date.now() + 11 * 60_000))));
+      await assertFails(updateDoc(reportRef(BOB), complete(BOB, Timestamp.fromMillis(ACCEPTED_AT.toMillis() - 1000))));
+      await assertSucceeds(updateDoc(reportRef(BOB), complete(BOB, ACCEPTED_AT)));
+    });
+
+    it('★ 完成時不能改接受的時間', async () => {
+      await seed({ taskStatus: 'accepted', helperId: BOB, acceptedAt: ACCEPTED_AT });
+      await assertFails(updateDoc(reportRef(BOB), { ...complete(BOB), acceptedAt: minutesAgo(60) }));
+      await assertFails(updateDoc(reportRef(BOB), { ...complete(BOB), acceptedAt: null }));
+    });
+
+    it('沒有接受時間的文件（例如較早的回填）也可以完成', async () => {
+      await seed({ taskStatus: 'accepted', helperId: BOB });
+      await assertSucceeds(updateDoc(reportRef(BOB), complete(BOB)));
+    });
+
+    it('★ 放棄時兩個時間都要清掉', async () => {
+      await seed({ taskStatus: 'accepted', helperId: BOB, acceptedAt: ACCEPTED_AT });
+      await assertFails(updateDoc(reportRef(BOB), { taskStatus: 'waiting', helperId: null }));
+      await assertFails(updateDoc(reportRef(BOB), { ...release(), acceptedAt: ACCEPTED_AT }));
+      await assertSucceeds(updateDoc(reportRef(BOB), release()));
+    });
+
+    it('★ 合併時補寫（#176）：Rescuer 依序寫入缺少的兩步，等待中 → 已接受 → 已完成', async () => {
+      // 回填只帶到 waiting，或 Reporter 本人後到的寫入把任務蓋回 waiting。
+      await seed({ taskStatus: 'waiting', helperId: null });
+      const acceptedAt = minutesAgo(120);
+      await assertSucceeds(updateDoc(reportRef(BOB), accept(BOB, acceptedAt)));
+      await assertSucceeds(updateDoc(reportRef(BOB), complete(BOB, minutesAgo(60))));
+      const snap = await readBypassingRules('health_reports/report-alice');
+      assert.equal(snap.taskStatus, 'done');
+      assert.equal(snap.helperId, BOB);
+      assert.equal(snap.acceptedAt.toMillis(), acceptedAt.toMillis());
+    });
+
+    it('★ 合併時補寫：任務已由別人接下時，補寫的第一步就被擋', async () => {
+      await seed({ taskStatus: 'accepted', helperId: CAROL, acceptedAt: ACCEPTED_AT });
+      await assertFails(updateDoc(reportRef(BOB), accept(BOB, minutesAgo(120))));
+    });
+
+    it('★ Reporter 本人重置任務時以 merge 清掉兩個時間（sos.dart 的 taskResetFields）', async () => {
+      await seed({ taskStatus: 'done', helperId: BOB, acceptedAt: ACCEPTED_AT, doneAt: minutesAgo(5) });
+      await assertSucceeds(setDoc(doc(dbFor(ALICE), 'health_reports/report-alice'), {
+        status: '輕傷',
+        taskStatus: 'waiting',
+        helperId: null,
+        acceptedAt: null,
+        doneAt: null,
+      }, { merge: true }));
+    });
+
+    it('Reporter 本人寫的 acceptedAt／doneAt 也必須是 timestamp 或 null', async () => {
+      await seed();
+      await assertFails(updateDoc(doc(dbFor(ALICE), 'health_reports/report-alice'), { acceptedAt: 'yesterday' }));
+      await assertFails(setDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), {
+        ...seedReport, doneAt: 123,
+      }));
+    });
   });
 
   it('回報者本人仍然可以完整更新與刪除自己的回報', async () => {
@@ -2938,7 +3051,7 @@ describe('SOS（#83：health_reports 的 sos 欄位，移除 sos_requests）', (
     await seed({ status: '重傷', taskStatus: 'accepted', helperId: BOB });
     const ref = doc(dbFor(BOB), `health_reports/${ALICE}`);
     await assertFails(updateDoc(ref, { sos: false }));
-    await assertFails(updateDoc(ref, { taskStatus: 'done', helperId: BOB, sos: false }));
+    await assertFails(updateDoc(ref, { taskStatus: 'done', helperId: BOB, doneAt: Timestamp.now(), sos: false }));
   });
 
   // App 還在實驗階段、測試前會清空資料，不保留舊集合的規則：沒有 match 的路徑一律拒絕。

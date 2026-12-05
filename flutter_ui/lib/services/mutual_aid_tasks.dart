@@ -49,6 +49,11 @@ class MutualAidTask {
   /// 回報有多舊，才不會把幾小時前的狀況當成現況。
   final DateTime? reportTime;
 
+  /// Helper 按下「接受」與「完成」的時間（Helper 手機的時鐘，#176）。只有後端的任務有；沒有記錄、
+  /// 放棄或重置之後為 null。
+  final DateTime? acceptedAt;
+  final DateTime? doneAt;
+
   const MutualAidTask({
     required this.id,
     required this.name,
@@ -65,9 +70,16 @@ class MutualAidTask {
     this.isBle = false,
     this.sos = false,
     this.reportTime,
+    this.acceptedAt,
+    this.doneAt,
   });
 
   MutualAidTask copyWith({TaskStatus? status, double? distanceKm}) =>
+      withTaskState(status: status ?? this.status, helperId: helperId, distanceKm: distanceKm);
+
+  /// 換掉進度與 Helper（[helperId] 可以是 null）。合併時以 Rescuer 自己的本機進度顯示後端落後的那筆
+  /// 用得到（[buildMutualAidTasks]）。
+  MutualAidTask withTaskState({required TaskStatus status, required String? helperId, double? distanceKm}) =>
       MutualAidTask(
         id: id,
         name: name,
@@ -79,11 +91,13 @@ class MutualAidTask {
         lng: lng,
         distanceKm: distanceKm ?? this.distanceKm,
         note: note,
-        status: status ?? this.status,
+        status: status,
         helperId: helperId,
         isBle: isBle,
         sos: sos,
         reportTime: reportTime,
+        acceptedAt: acceptedAt,
+        doneAt: doneAt,
       );
 
   /// 距離未知時不編故事：顯示「距離未知」而不是 0 公里。
@@ -148,8 +162,10 @@ typedef ReportEntry = ({String id, Map<String, dynamic> data});
 /// * 排除自己的回報——自己的狀態在「我的狀態」頁，不該出現在待救援清單。
 ///   [currentUserId] 還沒讀到時一律不顯示任何 Firestore 任務，否則會閃出自己那筆。
 /// * 後端與 BLE 上的同一份 Health Report 只列一筆（[sameHealthReport]，ADR-0010）：列後端那筆，
-///   它有姓名，進度也是其他 Rescuer 看得到的那一份。BLE 那筆在本機的進度不再使用。兩邊是不同的
-///   Health Report 時（例如 Reporter 上傳後只能經 mesh 更新），同一位 Reporter 仍是兩筆。
+///   它有姓名，進度也是其他 Rescuer 看得到的那一份。兩邊是不同的 Health Report 時（例如 Reporter
+///   上傳後只能經 mesh 更新），同一位 Reporter 仍是兩筆。
+/// * 合併的那筆若有 Rescuer 自己在 BLE 那筆上的本機進度（[progress]），而後端落後（[planProgressSync]
+///   要補寫），先以本機進度顯示：剛接下或完成的任務不會跑回「待救援」，補寫完成後後端就跟上了（#176）。
 /// * SOS 排最前面；同一組內近的排前面，距離未知的排最後——未知不等於 0 公里，
 ///   不該插隊到最前面。
 List<MutualAidTask> buildMutualAidTasks({
@@ -159,45 +175,13 @@ List<MutualAidTask> buildMutualAidTasks({
   required double? myLat,
   required double? myLng,
   Map<String, TaskStatus> bleStatusOverrides = const {},
+  List<BleTaskProgress> progress = const [],
 }) {
   final tasks = <MutualAidTask>[];
 
   if (currentUserId != null) {
-    for (final report in latestReportPerReporter(reports)) {
-      final data = report.data;
-      final reporterId = data['reporterId'] as String?;
-      if (reporterId == null || reporterId == currentUserId) continue;
-
-      final injury = data['status'] as String?;
-      final sos = data['sos'] == true;
-      if (injury == null || !isMutualAidTask(injury, sos: sos)) continue;
-
-      final lat = (data['lat'] as num?)?.toDouble();
-      final lng = (data['lng'] as num?)?.toDouble();
-      final hasLocation = lat != null && lng != null;
-
-      tasks.add(MutualAidTask(
-        id: report.id,
-        name: (data['name'] as String?)?.trim().isNotEmpty == true
-            ? data['name'] as String
-            : '未知',
-        userId: reporterId,
-        injury: injury,
-        location: hasLocation ? _locationLabel(lat, lng) : '位置未提供',
-        area: (data['area'] as String?)?.trim().isNotEmpty == true
-            ? data['area'] as String
-            : null,
-        lat: lat,
-        lng: lng,
-        distanceKm: distanceKmBetween(myLat, myLng, lat, lng),
-        note: (data['description'] as String?)?.trim().isNotEmpty == true
-            ? data['description'] as String
-            : '無補充說明',
-        status: taskStatusFromRaw(data['taskStatus']),
-        helperId: data['helperId'] as String?,
-        sos: sos,
-        reportTime: _reportTime(report),
-      ));
+    for (final task in backendMutualAidTasks(reports, currentUserId: currentUserId, myLat: myLat, myLng: myLng)) {
+      tasks.add(_withOwnProgress(task, progress, currentUserId));
     }
   }
 
@@ -221,6 +205,251 @@ List<MutualAidTask> buildMutualAidTasks({
   });
   return tasks;
 }
+
+/// `health_reports` 文件組成的任務：每位 Reporter 只留最新一筆，排除 [currentUserId] 自己與不是任務的
+/// 回報，不排序。[buildMutualAidTasks] 與合併時的補寫（[planProgressSync]）都從這裡取後端那筆。
+List<MutualAidTask> backendMutualAidTasks(
+  List<ReportEntry> reports, {
+  required String currentUserId,
+  double? myLat,
+  double? myLng,
+}) {
+  final tasks = <MutualAidTask>[];
+  for (final report in latestReportPerReporter(reports)) {
+    final data = report.data;
+    final reporterId = data['reporterId'] as String?;
+    if (reporterId == null || reporterId == currentUserId) continue;
+
+    final injury = data['status'] as String?;
+    final sos = data['sos'] == true;
+    if (injury == null || !isMutualAidTask(injury, sos: sos)) continue;
+
+    final lat = (data['lat'] as num?)?.toDouble();
+    final lng = (data['lng'] as num?)?.toDouble();
+    final hasLocation = lat != null && lng != null;
+
+    tasks.add(MutualAidTask(
+      id: report.id,
+      name: (data['name'] as String?)?.trim().isNotEmpty == true
+          ? data['name'] as String
+          : '未知',
+      userId: reporterId,
+      injury: injury,
+      location: hasLocation ? _locationLabel(lat, lng) : '位置未提供',
+      area: (data['area'] as String?)?.trim().isNotEmpty == true
+          ? data['area'] as String
+          : null,
+      lat: lat,
+      lng: lng,
+      distanceKm: distanceKmBetween(myLat, myLng, lat, lng),
+      note: (data['description'] as String?)?.trim().isNotEmpty == true
+          ? data['description'] as String
+          : '無補充說明',
+      status: taskStatusFromRaw(data['taskStatus']),
+      helperId: data['helperId'] as String?,
+      sos: sos,
+      reportTime: _reportTime(report),
+      acceptedAt: _taskTime(data['acceptedAt']),
+      doneAt: _taskTime(data['doneAt']),
+    ));
+  }
+  return tasks;
+}
+
+/// 後端落後於自己的本機進度時，先以本機進度顯示（[buildMutualAidTasks]）。
+MutualAidTask _withOwnProgress(MutualAidTask backend, List<BleTaskProgress> progress, String uid) {
+  final own = progress.where((p) => p.belongsTo(uid) && p.appliesTo(backend)).firstOrNull;
+  if (own == null) return backend;
+  final plan = planProgressSync(backendStatus: backend.status, backendHelper: backend.helperId, local: own.status, uid: uid);
+  if (plan.action != ProgressSyncAction.writeBack) return backend;
+  return backend.withTaskState(status: own.status, helperId: own.status == TaskStatus.waiting ? null : uid);
+}
+
+/// `acceptedAt`／`doneAt`：Firestore store 先把 Timestamp 換成 [DateTime]；其他型別一律當作沒有。
+DateTime? _taskTime(Object? raw) => raw is DateTime ? raw : null;
+
+/// Rescuer 自己在一筆 BLE 任務上按下的進度（#176）。存在磁碟，App 重開後仍在；登出與緊急清除時清掉。
+///
+/// 合併時（後端那筆與 BLE 那筆是同一份 Health Report，ADR-0010），依 [planProgressSync] 比較後端與
+/// 這份進度：後端落後就以自己的身分補寫 `health_reports`；後端與自己相同時留著，之後被蓋回 `waiting`
+/// 時還補寫得回去；後端已經更前面就丟掉；被別人接走就保留後端。
+class BleTaskProgress {
+  const BleTaskProgress({
+    required this.report,
+    required this.status,
+    required this.taskReportTime,
+    this.helperId,
+    this.acceptedAt,
+    this.doneAt,
+  });
+
+  /// 這份進度目前適用的 Health Report：BLE 收到的最新一份。之後收到的較新回報沒讓任務重置
+  /// （[reportResetsTask] 的規則）時跟著換成新的那份；重置時整份進度丟掉，不帶到新的回報。
+  final BroadcastHealthReport report;
+
+  /// 自己目前的進度。[TaskStatus.waiting] 是自己放棄了：後端還記著自己接下時要補寫放棄。
+  final TaskStatus status;
+
+  /// 寫進 `mesh_reports/{handle}/task/current` 的 `reportTime`：接下時那份回報的時間。之後完成或放棄
+  /// 沿用它，免得同 Status 的較新回報進來後被 `task/current` 的規則擋下。
+  final DateTime taskReportTime;
+
+  /// 按下時登入的帳號；未登入時為 null，補寫時以當下登入的帳號寫。
+  final String? helperId;
+
+  /// 按下「接受」與「完成」的時間（自己手機的時鐘）。
+  final DateTime? acceptedAt;
+  final DateTime? doneAt;
+
+  String get reporterHandle => report.reporterHandle;
+
+  /// 這份進度可以由 [uid] 補寫：按下時是同一個帳號，或當時還沒登入。
+  bool belongsTo(String uid) => helperId == null || helperId == uid;
+
+  /// 這份進度屬於 [task] 那份 Health Report：BLE 那筆比 Reporter Handle 與回報時間，後端那筆比
+  /// ADR-0010 的精確座標、回報時間（到秒）、Status 與 SOS（[sameHealthReport]）。
+  bool appliesTo(MutualAidTask task) {
+    if (!task.isBle) return sameHealthReport(task, bleTaskFrom(report, myLat: null, myLng: null));
+    final at = task.reportTime;
+    return task.userId == reporterHandle && at != null && _sameSecond(at, report.reportTime);
+  }
+
+  /// 換成較新、但沒讓任務重置的那份回報。
+  BleTaskProgress withReport(BroadcastHealthReport newer) => BleTaskProgress(
+        report: newer,
+        status: status,
+        taskReportTime: taskReportTime,
+        helperId: helperId,
+        acceptedAt: acceptedAt,
+        doneAt: doneAt,
+      );
+
+  Map<String, Object?> toJson() => {
+        'handle': report.reporterHandle,
+        'reportStatus': report.status,
+        'sos': report.sos,
+        'lat': report.lat,
+        'lng': report.lng,
+        'reportTime': report.reportTime.millisecondsSinceEpoch,
+        'taskStatus': status.name,
+        'taskReportTime': taskReportTime.millisecondsSinceEpoch,
+        'helperId': helperId,
+        'acceptedAt': acceptedAt?.millisecondsSinceEpoch,
+        'doneAt': doneAt?.millisecondsSinceEpoch,
+      };
+
+  /// 讀回 [toJson] 的內容；格式不對時回傳 null（丟掉那一筆，不讓整份進度讀不出來）。
+  static BleTaskProgress? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final handle = json['handle'];
+    final reportStatus = json['reportStatus'];
+    final reportTime = _utcFromMillis(json['reportTime']);
+    final taskReportTime = _utcFromMillis(json['taskReportTime']);
+    final status = TaskStatus.values.where((s) => s.name == json['taskStatus']).firstOrNull;
+    final helperId = json['helperId'];
+    final lat = json['lat'];
+    final lng = json['lng'];
+    if (handle is! String || reportStatus is! String || reportTime == null || taskReportTime == null) return null;
+    if (status == null || (helperId != null && helperId is! String)) return null;
+    if ((lat != null && lat is! num) || (lng != null && lng is! num)) return null;
+    return BleTaskProgress(
+      report: BroadcastHealthReport(
+        reporterHandle: handle,
+        status: reportStatus,
+        sos: json['sos'] == true,
+        lat: (lat as num?)?.toDouble(),
+        lng: (lng as num?)?.toDouble(),
+        reportTime: reportTime,
+      ),
+      status: status,
+      taskReportTime: taskReportTime,
+      helperId: helperId as String?,
+      acceptedAt: _utcFromMillis(json['acceptedAt']),
+      doneAt: _utcFromMillis(json['doneAt']),
+    );
+  }
+
+  static DateTime? _utcFromMillis(Object? raw) =>
+      raw is int ? DateTime.fromMillisecondsSinceEpoch(raw, isUtc: true) : null;
+}
+
+bool _sameSecond(DateTime a, DateTime b) =>
+    a.millisecondsSinceEpoch ~/ 1000 == b.millisecondsSinceEpoch ~/ 1000;
+
+/// 合併時，Rescuer 的本機進度與後端那筆比較的結果（#176）。
+enum ProgressSyncAction {
+  /// 後端已經更前面（例如自己在另一支手機上完成），或兩邊都是等待中：丟掉本機進度。
+  discard,
+
+  /// 後端就是自己的進度（自己接下或完成）：不寫，本機進度留著。Reporter 離線時送出的寫入晚到、依
+  /// [reportResetsTask] 把任務蓋回 `waiting` 時，下次比較就是 [writeBack]。
+  inSync,
+
+  /// 後端落後：依 [ProgressSyncPlan] 的 `steps` 以自己的身分依序補寫 `health_reports`。
+  writeBack,
+
+  /// 後端已由別人接下：保留後端、丟掉本機進度，提示「可能已被其他夥伴先接走」。
+  takenByOther,
+}
+
+/// [planProgressSync] 的結果；`steps` 只有 [ProgressSyncAction.writeBack] 時有內容。
+typedef ProgressSyncPlan = ({ProgressSyncAction action, List<TaskStatus> steps});
+
+/// 比較後端那筆（[backendStatus]、[backendHelper]）與 [uid] 自己的本機進度（[local]），決定怎麼補寫。
+///
+/// 補寫的每一步都是 `health_reports` 規則允許 Helper 走的一步（等待中 → 已接受 → 已完成，或已接受
+/// → 等待中的放棄），所以後端落後兩步時依序寫兩次。
+ProgressSyncPlan planProgressSync({
+  required TaskStatus backendStatus,
+  required String? backendHelper,
+  required TaskStatus local,
+  required String uid,
+}) {
+  const discard = (action: ProgressSyncAction.discard, steps: <TaskStatus>[]);
+  const takenByOther = (action: ProgressSyncAction.takenByOther, steps: <TaskStatus>[]);
+  ProgressSyncPlan writeBack(List<TaskStatus> steps) => (action: ProgressSyncAction.writeBack, steps: steps);
+
+  if (backendStatus == TaskStatus.waiting) {
+    return switch (local) {
+      TaskStatus.waiting => discard,
+      TaskStatus.accepted => writeBack(const [TaskStatus.accepted]),
+      TaskStatus.done => writeBack(const [TaskStatus.accepted, TaskStatus.done]),
+    };
+  }
+  if (backendHelper != uid) {
+    // 別人接下或完成了（Helper 不明的也一樣：規則不讓自己從那裡往下走）。自己已經放棄的就沒什麼好說。
+    return local == TaskStatus.waiting ? discard : takenByOther;
+  }
+  const inSync = (action: ProgressSyncAction.inSync, steps: <TaskStatus>[]);
+  if (backendStatus == TaskStatus.done) return local == TaskStatus.done ? inSync : discard;
+  // 後端是自己已接受。
+  return switch (local) {
+    TaskStatus.waiting => writeBack(const [TaskStatus.waiting]),
+    TaskStatus.accepted => inSync,
+    TaskStatus.done => writeBack(const [TaskStatus.done]),
+  };
+}
+
+/// Helper 改一次任務進度（[MutualAidTaskStore.updateTask]）。[at] 是按下的時間：接受時是 `acceptedAt`，
+/// 完成時是 `doneAt`，放棄時不用。
+typedef TaskStep = ({TaskStatus status, String? helperId, DateTime? at});
+
+/// [step] 寫進 `health_reports` 的欄位，與 firestore.rules 的 Helper 狀態機對應：接受時記下
+/// `acceptedAt`、清掉 `doneAt`；完成時只記 `doneAt`（`acceptedAt` 不能動）；放棄時兩個時間都清掉。
+Map<String, Object?> taskStepFields(TaskStep step) => switch (step.status) {
+      TaskStatus.accepted => {
+          'taskStatus': 'accepted',
+          'helperId': step.helperId,
+          'acceptedAt': step.at,
+          'doneAt': null,
+        },
+      TaskStatus.done => {'taskStatus': 'done', 'helperId': step.helperId, 'doneAt': step.at},
+      TaskStatus.waiting => {'taskStatus': 'waiting', 'helperId': null, 'acceptedAt': null, 'doneAt': null},
+    };
+
+/// 完成的時間不早於接受的時間（規則要求 `doneAt >= acceptedAt`）：兩支手機或改過的時鐘可能倒過來。
+DateTime notBefore(DateTime time, DateTime? earliest) =>
+    earliest != null && time.isBefore(earliest) ? earliest : time;
 
 /// 後端的一筆與 BLE 的一筆是不是同一份 Health Report（ADR-0010）：精確座標、`reportTime`、Status
 /// 與 SOS 全部相同。

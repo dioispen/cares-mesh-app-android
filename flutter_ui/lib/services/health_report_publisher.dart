@@ -339,10 +339,11 @@ class HealthReportPublisher {
           taskStatus: current.taskStatus,
         );
         return (
-          // toDetailJson() 每個欄位都會寫（含 null），所以 merge 只會保留 taskStatus／helperId。
+          // toDetailJson() 每個欄位都會寫（含 null），所以 merge 只會保留任務進度（taskStatus、helperId
+          // 與 Helper 按下的時間 acceptedAt／doneAt）。重置時四個一起清。
           detail: {
             ...full.toDetailJson(),
-            if (reset) ...{'taskStatus': 'waiting', 'helperId': null},
+            if (reset) ...taskResetFields,
           },
           sensitive: full.toSensitiveJson(),
           mergeSensitive: false,

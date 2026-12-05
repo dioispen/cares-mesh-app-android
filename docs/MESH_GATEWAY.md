@@ -126,6 +126,10 @@ Rescuer 接下、完成或放棄只在 mesh 上看到的 Mutual-aid Task 時寫�
 | `helperId` | string 或 null | 接下任務的 Rescuer uid；放棄時為 null |
 | `reportTime` | timestamp | 這份進度對應的 Health Report 回報時間 |
 | `updatedAt` | timestamp | 伺服器時間 |
+| `acceptedAt` | timestamp 或 null | Rescuer 按下「接受」的時間（#176）；放棄時為 null |
+| `doneAt` | timestamp 或 null | Rescuer 按下「完成」的時間（#176）；接受與放棄時為 null |
+
+`acceptedAt`、`doneAt` 是 Rescuer 手機的時鐘，不是伺服器時間：離線時按下、連回網路才送到的，會比 `updatedAt` 早很多。規則只限制不晚於伺服器時間加 10 分鐘、`doneAt` 不早於 `acceptedAt`（第 6 節）。#176 之前的 App 寫的文件沒有這兩個欄位。
 
 ### 5.5 `mesh_backfills/{reporterHandle}`
 
@@ -162,7 +166,7 @@ match /mesh_reports/{handle} {
 
   match /task/{docId} {
     allow read, delete: if isAdmin();
-    allow create: if validMeshTask() && newStatus() == 'accepted' && newHelper() == request.auth.uid;
+    allow create: if validMeshTask() && acceptsNow();  // accepted、helperId 是自己、acceptedAt 合法、doneAt 為 null
     allow update: if validMeshTask() && /* 同 reportTime 狀態機，或較新 reportTime 接下 */;
   }
 }
@@ -205,6 +209,14 @@ match /{path=**}/installations/{handle} {
 - `rawPacket` 是 bytes 且不超過 1 KB；`announcement` 為 null 或不超過 1 KB 的 bytes。
 - `adminEnvelope` 是 bytes 且長度恰好等於 369。
 
+`mesh_reports/{handle}/task/current`（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 11 節）：
+
+- `validMeshTask()`：鍵恰好是 5.4 列出的 6 個；`updatedAt == request.time`；`reportTime` 是 timestamp 且 `<= request.time + 10 分鐘`。
+- 接下（create、同 `reportTime` 的等待中 → 已接受、較新 `reportTime` 的接下）：`helperId` 是自己，`acceptedAt` 是 timestamp 且 `<= request.time + 10 分鐘`，`doneAt` 為 null。
+- 完成：限原本的 Helper，`acceptedAt` 不變，`doneAt` 是 timestamp、`<= request.time + 10 分鐘`，且不早於 `acceptedAt`。
+- 放棄：限原本的 Helper，`helperId`、`acceptedAt`、`doneAt` 都清為 null。
+- `health_reports` 的 Helper 狀態機有相同的時間限制（#176）。
+
 `mesh_backfills/{handle}`：
 
 - 讀、寫（create／update）、刪：只有 Administrator。
@@ -212,7 +224,7 @@ match /{path=**}/installations/{handle} {
 
 `health_reports/{docId}` 與 `health_report_sensitive/{uid}` 的 Administrator 回填權限：
 
-- `allow create, update`：需為 Administrator、`request.resource.data.reporterId == 文件 ID`，且通過與本人建立相同的欄位白名單、`sos` 布林（`health_reports`）、`survey`／`surveySensitive` 鍵白名單，以及**整份文件**的 UTF-8 位元組上限檢查（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 6、9.5 節）。
+- `allow create, update`：需為 Administrator、`request.resource.data.reporterId == 文件 ID`，且通過與本人建立相同的欄位白名單、`sos` 布林（`health_reports`）、`survey`／`surveySensitive` 鍵白名單，以及**整份文件**的 UTF-8 位元組上限檢查（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 6、9.5 節）。`health_reports` 的 `acceptedAt`、`doneAt` 只檢查型別（不存在、null 或 timestamp），回填帶入的是 `task/current` 裡 Rescuer 手機的時間，可能比回填早很多。
 - 不開放 Administrator 讀取 `health_report_sensitive`（回填用不到，相同內容已在 Admin Envelope 內），也不開放刪除這兩份文件。
 
 `validInstallation(handle)`：鍵恰好是 5.3 列出的那些（`hasAll` 與 `hasOnly`）；`handle` 符合 `^[0-9a-f]{12}$` 且等於 `reporterHandle`；`signingPublicKey` 與 `noticePublicKey` 都是 32 bytes；`registeredAt == request.time`。
@@ -420,7 +432,7 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 5. **以 Firestore transaction 回填**：
    - 先在 transaction 內讀 `health_reports/{uid}` 與 `mesh_reports/{handle}/task/current`（Firestore 規定所有 read 必須在 write 之前）。
    - **比較時間**：若 `health_reports/{uid}` 已存在，將其 `reportTime` 字串解析為時間點；若 `health_reports.reportTime >= mesh_reports.reportTime`（含同一秒但後端有毫秒尾數的情況，代表本人已直接上傳），**不寫入** `health_reports` 與 `health_report_sensitive`，記 `outcome: 'backend_newer'`、`uid`（跳至步驟 6）。
-   - **決定任務進度（`taskStatus`、`helperId`）**：依 App 的 `reportResetsTask` 規則（`flutter_ui/lib/services/sos.dart`）判斷是否重置任務：
+   - **決定任務進度（`taskStatus`、`helperId`、`acceptedAt`、`doneAt`）**：依 App 的 `reportResetsTask` 規則（`flutter_ui/lib/services/sos.dart`）判斷是否重置任務：
      ```text
      existingStatus      = existing?.status
      existingDescription = existing?.description
@@ -430,8 +442,9 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
           || (existingDescription != description)
           || (sos && existingTaskStatus == 'done')
      ```
-     - 若 `reset == true`：若 `mesh_reports/{handle}/task/current` 存在且其 `reportTime` 與這份 `mesh_reports.reportTime` 相同（比到秒），帶入它的 `taskStatus` 與 `helperId`；否則設為 `taskStatus: 'waiting'`、`helperId: null`。
-     - 若 `reset == false`：保留 `existing.taskStatus`（缺席時 `'waiting'`）與 `existing.helperId`（缺席時 `null`）。
+     - 若 `reset == true`：若 `mesh_reports/{handle}/task/current` 存在且其 `reportTime` 與這份 `mesh_reports.reportTime` 相同（比到秒），帶入它的 `taskStatus`、`helperId`、`acceptedAt`、`doneAt`（後兩者缺席時寫 `null`：#176 之前的 App 寫的 `task/current` 沒有這兩個欄位）；否則設為 `taskStatus: 'waiting'`、`helperId: null`、`acceptedAt: null`、`doneAt: null`。
+     - 若 `reset == false`：保留 `existing.taskStatus`（缺席時 `'waiting'`）、`existing.helperId`、`existing.acceptedAt`、`existing.doneAt`（後三者缺席時 `null`）。
+     - 回填只在當下讀一次 `task/current`，之後才送到的進度不必重新回填：Rescuer 自己的 App 在互助任務清單上把後端那筆與 BLE 那筆合併時，若後端落後於自己的進度，會以自己的身分補寫 `health_reports`（[ADMIN_ENVELOPE_V1.md](ADMIN_ENVELOPE_V1.md) 第 11.1 節，#176）。
    - **整份覆寫 `health_reports/{uid}`**（不要 merge，規則檢查整份文件）：
      | 欄位 | 值與格式 |
      |---|---|
@@ -447,6 +460,8 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
      | `survey` | 有狀況調查（`presence` bit1 == 1）時為 `{ mobility, location, companions, housing, needs }`（5 個 Detail Tier 鍵）；無狀況調查時為 `null` |
      | `taskStatus` | 依上述規則決定（`'waiting'`／`'accepted'`／`'done'`） |
      | `helperId` | 依上述規則決定（`string` 或 `null`） |
+     | `acceptedAt` | 依上述規則決定（Timestamp 或 `null`）：Helper 按下「接受」的時間（#176） |
+     | `doneAt` | 依上述規則決定（Timestamp 或 `null`）：Helper 按下「完成」的時間（#176） |
    - **同一 transaction 整份覆寫 `health_report_sensitive/{uid}`**（不要 merge；規則不允許 Administrator 讀這份文件，直接寫即可）：
      | 欄位 | 值與格式 |
      |---|---|
@@ -500,8 +515,9 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 | 頻寬約加倍 | 每份 Health Report 補齊後從 256 變 512 bytes | 由實驗量測（ADR-0015） |
 | 既有的長資料被截斷 | 超過 UTF-8 上限的個人檔案／補充說明在字元邊界截斷後寫進 mesh 與後端 | 使用者編輯個人檔案時縮短（ADR-0015） |
 | 離線時接下同一筆 mesh 任務 | 兩位 Rescuer 都在離線時寫 `task/current`，後到者被規則擋下 | — |
-| 回填之後才送到的 mesh 任務進度 | 回填只在當下讀一次 `task/current`。離線的 Rescuer 連回網路前回填已經發生時，他的進度只留在 `task/current`，`health_reports` 停在 `waiting` | Rescuer 的 App 在合併時把自己的進度寫回 `health_reports`（ADMIN_ENVELOPE_V1.md 第 14 節第 6 項，#176） |
-| Reporter 的寫入蓋掉或略過 mesh 任務進度 | Reporter 離線時的寫入在送出當下就決定要不要重置為 `waiting`：回填已帶入進度時，後到的本人寫入會蓋回 `waiting`；本人寫入先到時，回填記為 `backend_newer`，`task/current` 的進度不會帶入 | 同上 |
+| mesh 任務進度靠 Rescuer 的 App 補寫（#176） | 回填之後才送到的進度、被 Reporter 後到的寫入蓋回 `waiting` 的進度，要等 Rescuer 登入並打開互助任務清單、收到後端那筆時才補寫；回報時間超過 7 天、或 Rescuer 登出、緊急清除、重裝 App 時，本機進度就沒了，`health_reports` 停在 `waiting`，進度只留在 `task/current` | 伺服器端處理（需 Blaze 方案） |
+| 合併後直接在後端那筆改的進度不受保護 | 合併後 Rescuer 直接在後端那筆接下或完成時，App 不再留本機進度；Reporter 離線時的寫入之後才到、把任務蓋回 `waiting` 時不會補寫 | — |
+| 任務時間是手機的時鐘 | `acceptedAt`／`doneAt` 只限制不晚於伺服器時間加 10 分鐘；時鐘不準的手機寫進來的時間可能早很多 | — |
 | Handle 冒領 | 攻擊者把聽到的 Handle 登記在自己 uid 底下（回填驗簽會擋下冒領者拿假資料寫進他人文件） | 比對 `signingPublicKey`；長期改用自我認證的 Reporter Handle（ADR-0006） |
 | 管理員可推得 gateway 的大略位置 | 即時 flood 收到的回報，`gatewayUid` 代表該帳號當時在附近 | 預設開啟、可關閉、隱私政策揭露 |
 | 寫到一半斷線的那一筆會落在磁碟佇列 | 短暫違反「只放記憶體」。逾時的那一筆之後再補傳，SDK 佇列裡就有同一份文件的兩次寫入；先到的生效，後到的被規則拒絕 | 若不可接受，改用 REST 寫入（ADR-0009 Considered Options） |
@@ -534,7 +550,8 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 - `ble_packet_decoder` 的版本 4 向量，與 Kotlin 共用。
 - `reporter_handles` 登記：只在已登入時寫入，欄位正確。
 - 互助任務合併：依第 8.5 節契約格式回填寫入的 `health_reports`（含 `reportTime` 到秒與帶入的 `task/current` 進度），與對應的 BLE 回報在互助任務清單上合併成一筆，並顯示帶入的 `taskStatus`／`helperId`。
-- BLE 任務進度寫入 `mesh_reports/{handle}/task/current`。
+- BLE 任務進度寫入 `mesh_reports/{handle}/task/current`，帶按下的時間。
+- 合併時補寫（#176）：回填先於 Rescuer 連網、Reporter 的寫入後到、Reporter 的寫入先到三種順序，`health_reports` 都寫成 Rescuer 的進度與按下的時間；後端已由別人接下時不覆蓋並提示；App 重開後本機進度仍在並照樣補寫。
 
 **規則測試**（`firestore-tests/rules.test.mjs`）
 
@@ -544,7 +561,7 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
   - 登入者可建立格式正確的文件；`gatewayUid` 不是自己時被擋。
   - 多餘欄位、`status` 非法、`安全` 帶 SOS、`未宣告` 不帶 SOS、只有一個座標或座標超出範圍、`schemaVersion` 不是 3、`adminEnvelope` 長度不是 369、`reportTime` 太新或太舊，都被擋。
   - update 時 `reportTime` 沒有嚴格遞增被擋。
-- `mesh_reports/{handle}/task/current`：只有 Administrator 能讀能刪；狀態機、冒名、搶別人進行中的任務都被擋。
+- `mesh_reports/{handle}/task/current`：只有 Administrator 能讀能刪；狀態機、冒名、搶別人進行中的任務都被擋；`acceptedAt`／`doneAt` 晚於伺服器時間加 10 分鐘、`doneAt` 早於 `acceptedAt`、完成時改動 `acceptedAt`、放棄時沒清掉時間都被擋。
 - `health_reports`／`health_report_sensitive`（回填與上限）：
   - Administrator 以合法欄位 create／update 兩份文件允許；`reporterId` 與文件 ID 不符、夾帶非法欄位或超過 UTF-8 長度上限皆被擋。
   - 非 Administrator 寫別人的文件被擋；Administrator 仍讀不到 `health_report_sensitive`，也不能刪除兩份文件。
@@ -559,8 +576,9 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 4. 用非 Administrator 帳號讀 `mesh_reports`、`task/current`、`mesh_backfills` → 皆被拒。
 5. A 曾在有網路時登入 → `reporter_handles/{A 的 uid}/installations/{A 的 Handle}` 存在。
 6. B 在 mesh 上接下 A 的任務 → `mesh_reports/{A 的 Handle}/task/current` 出現。
-7. 管理後台處理後 → `health_reports/{A 的 uid}`（含帶入的 `taskStatus`／`helperId`）、`health_report_sensitive/{A 的 uid}` 與 `mesh_backfills/{A 的 Handle}`（`outcome: 'backfilled'`）出現；D 的互助任務清單看得到 A，B 的清單上後端與 BLE 合併成一筆。
+7. 管理後台處理後 → `health_reports/{A 的 uid}`（含帶入的 `taskStatus`／`helperId`／`acceptedAt`／`doneAt`）、`health_report_sensitive/{A 的 uid}` 與 `mesh_backfills/{A 的 Handle}`（`outcome: 'backfilled'`）出現；D 的互助任務清單看得到 A，B 的清單上後端與 BLE 合併成一筆。
 8. A 連回網路 → 照常上傳，覆蓋同一份 `health_reports/{A 的 uid}`；D 的清單上 A 仍只有一筆。
+9. B 離線時在 mesh 上接下並完成 A 的任務，管理後台在 B 連回網路前回填 → `health_reports` 停在 `waiting`；B 連回網路、打開互助任務清單後，`health_reports` 變成 B 完成，`acceptedAt`／`doneAt` 是 B 按下的時間（#176）。
 
 ## 11. 實作順序
 

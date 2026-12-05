@@ -15,6 +15,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'support/in_memory_health_report_store.dart';
 import 'support/in_memory_mutual_aid_task_store.dart';
 
+/// Rescuer 按下任務按鈕時手機的時鐘（[MutualAidTaskBoard] 的 `now`）。
+final _pressedAt = DateTime.utc(2023, 11, 15, 1, 2, 3);
+
 final _user = AppUser(
   id: 'me',
   name: '我',
@@ -65,9 +68,12 @@ void main() {
     events = StreamController.broadcast();
     board = MutualAidTaskBoard(
       store: tasks,
+      progressStore: InMemoryBleTaskProgressStore(),
       events: () => events.stream,
       ownHandle: () async => 'aaaaaaaaaaaa',
       decode: (bytes) async => HealthReportPayload.decode(bytes),
+      signedInUid: () => 'me',
+      now: () => _pressedAt,
     );
     publisher = HealthReportPublisher(
       store: InMemoryHealthReportStore(),
@@ -214,6 +220,8 @@ void main() {
         status: TaskStatus.accepted,
         helperId: 'me',
         reportTime: DateTime.fromMillisecondsSinceEpoch(0x6553F100 * 1000, isUtc: true),
+        acceptedAt: _pressedAt,
+        doneAt: null,
       ),
     ]);
   });
