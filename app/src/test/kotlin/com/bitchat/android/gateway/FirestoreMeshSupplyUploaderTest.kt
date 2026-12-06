@@ -7,6 +7,9 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.FirebaseFirestoreException.Code
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,9 +51,36 @@ class FirestoreMeshSupplyUploaderTest {
     }
 
     @Test
-    fun `already counted and not in the catalog are final, the rest is retried`() {
+    fun `itemId validation accepts normal Firestore document IDs and rejects slashes, dots, and reserved names`() {
+        for (valid in listOf("water", "milk_powder", "礦泉水", "__x", "x__")) {
+            assertTrue("expected valid itemId: $valid", isValidFirestoreDocumentId(valid))
+        }
+        for (invalid in listOf("water/x", "a//b", ".", "..", "__x__", "____", "")) {
+            assertFalse("expected invalid itemId: $invalid", isValidFirestoreDocumentId(invalid))
+        }
+    }
+
+    @Test
+    fun `count skip decision checks gateway flag, itemId validity, and counted quantity cap`() {
+        assertNull(countSkipReason(packet(quantity = SupplyExchangePacket.MAX_COUNTED_QUANTITY).supply, count = true))
+        assertEquals(9_999L, SupplyExchangePacket.MAX_COUNTED_QUANTITY)
+
+        assertNotNull(countSkipReason(packet(quantity = 12).supply, count = false))
+        assertNotNull(countSkipReason(packet(quantity = 10_000).supply, count = true))
+        assertNotNull(countSkipReason(packet(itemId = "water/x").supply, count = true))
+        assertNotNull(countSkipReason(packet(itemId = "..").supply, count = true))
+        assertNotNull(countSkipReason(packet(itemId = "__x__").supply, count = true))
+    }
+
+    @Test
+    fun `already counted, not in the catalog, and invalid arguments are final, the rest is retried`() {
         assertEquals(UploadResult.PERMISSION_DENIED, classifyCountFailure(firestoreError(Code.PERMISSION_DENIED)))
         assertEquals(UploadResult.PERMISSION_DENIED, classifyCountFailure(firestoreError(Code.NOT_FOUND)))
+        assertEquals(UploadResult.PERMISSION_DENIED, classifyCountFailure(firestoreError(Code.INVALID_ARGUMENT)))
+        assertEquals(
+            UploadResult.PERMISSION_DENIED,
+            classifyCountFailure(IllegalArgumentException("Invalid document reference"))
+        )
 
         for (code in listOf(Code.UNAVAILABLE, Code.DEADLINE_EXCEEDED, Code.UNAUTHENTICATED, Code.ABORTED)) {
             assertEquals(code.name, UploadResult.TRANSIENT_FAILURE, classifyCountFailure(firestoreError(code)))
@@ -65,13 +95,17 @@ class FirestoreMeshSupplyUploaderTest {
 
     private fun firestoreError(code: Code) = FirebaseFirestoreException(code.name, code)
 
-    private fun packet(action: SupplyExchangeAction = SupplyExchangeAction.REQUEST) = GatewaySupplyPacket(
+    private fun packet(
+        action: SupplyExchangeAction = SupplyExchangeAction.REQUEST,
+        itemId: String = "water",
+        quantity: Long = 12
+    ) = GatewaySupplyPacket(
         supply = SupplyExchangePacket(
             action = action,
             exchangeId = EXCHANGE_ID,
-            itemId = "water",
+            itemId = itemId,
             itemName = "礦泉水",
-            quantity = 12,
+            quantity = quantity,
             unit = "瓶"
         ),
         senderPeerID = "0102030405060708",

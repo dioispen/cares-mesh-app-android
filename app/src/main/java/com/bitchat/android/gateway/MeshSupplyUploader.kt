@@ -18,7 +18,11 @@ class GatewaySupplyPacket(
     val createdAtMs: Long
 )
 
-/** Gateway 唯一的輸出：正式環境是 Firestore，測試用假的。 */
+/**
+ * Gateway 唯一的輸出：正式環境是 Firestore，測試用假的。
+ *
+ * [count] 為 false 時只做第 1 步（寫入 `mesh_supply_packets`），不做第 2 步（不計入型錄總量）。
+ */
 interface MeshSupplyUploader {
-    suspend fun upload(packet: GatewaySupplyPacket, gatewayUid: String): UploadResult
+    suspend fun upload(packet: GatewaySupplyPacket, gatewayUid: String, count: Boolean): UploadResult
 }

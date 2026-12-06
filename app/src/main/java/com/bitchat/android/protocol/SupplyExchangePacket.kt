@@ -78,6 +78,13 @@ data class SupplyExchangePacket(
         const val MAX_UNIT_BYTES = 16
         const val MAX_QUANTITY = 0xFFFF_FFFFL
 
+        /**
+         * 計入型錄總量的單筆數量上限，與 `firestore.rules` 的 `supply_counted` 及 Dart 端
+         * `SupplyExchangePacket.maxCountedQuantity` 一致。線路格式的 [MAX_QUANTITY] 不變，超過這個
+         * 數字的封包仍是合法封包、照樣上傳 `mesh_supply_packets`，只是不計入型錄總量。
+         */
+        const val MAX_COUNTED_QUANTITY = 9_999L
+
         /** 1 + 1 + exchangeId + (2 + itemId) + (2 + itemName) + quantity + (1 + unit)。 */
         const val MAX_ENCODED_SIZE =
             1 + 1 + EXCHANGE_ID_BYTES + 2 + MAX_ITEM_ID_BYTES + 2 + MAX_ITEM_NAME_BYTES + 4 + 1 + MAX_UNIT_BYTES
