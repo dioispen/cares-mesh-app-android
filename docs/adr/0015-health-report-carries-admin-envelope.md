@@ -8,7 +8,7 @@ Gateway 只代傳 Broadcast Tier（ADR-0009）。管理後台要知道一份 `me
 - **一個封包、不切段。** 整個封包未補齊前約 478 bytes，補齊後是 512 bytes 的區塊，在 bitchat 切段門檻（512 bytes）之內。為此 Detail Tier 與 Sensitive Tier 的文字欄位設長度上限（姓名 18 bytes、居住區域 30、電話 16、病史 60、緊急聯絡人姓名 18、電話 16、關係 12、補充說明 75，以 UTF-8 計），狀況調查的選項以代碼表示。上限同時套用在 App 的輸入與後端規則，mesh 與後端的內容才會一致。
 - **加密給 Administrator，不是 Noise。** 一次性 X25519 金鑰、HKDF-SHA256、AES-256-GCM，收件者是 App 內建的 Administrator 公鑰；只有內容變更時才重新加密。轉送的裝置與 Gateway 都解不開。
 - **管理後台回填。** Administrator 驗證簽章、解開 Admin Envelope 之後，**只在那個 uid 曾把這個 Reporter Handle 與同一把簽章公鑰登記在自己名下時**，才寫回 `health_reports/{uid}` 與 `health_report_sensitive/{uid}`，而且只在後端那份比較舊時寫。規則新增 Administrator 對這兩份文件的寫入權。
-- **本人照常上傳，以文件 ID 覆蓋。** Reporter 離線時送出的回報照舊交給 Firestore 的離線佇列，連回網路就上傳，不管 Gateway 是否已代傳。`health_reports` 與 `health_report_sensitive` 都以 uid 為文件 ID，本人上傳與管理後台回填寫的是同一份文件，不會多出重複資料：本人的寫入先到，回填看到後端已有同一份或更新的回報就跳過；回填先發生，本人的寫入之後以相同內容覆蓋。
+- **本人照常上傳，以文件 ID 覆蓋。** Reporter 離線時送出的回報照舊交給 Firestore 的離線佇列，連回網路就上傳，不管 Gateway 是否已代傳。`health_reports` 與 `health_report_sensitive` 都以 uid 為文件 ID，本人上傳與管理後台回填寫的是同一份文件，不會多出重複資料：本人的寫入先到，回填看到後端已有同一份或更新的回報就跳過；回填先發生，本人的寫入之後以相同內容覆蓋，但不能把同一份回報的任務進度重置回 `waiting`（規則擋下，App 當作已送達）。
 - **救援進度也給 Administrator。** Rescuer 接下只在 mesh 上看到的 Mutual-aid Task 時，進度寫進 `mesh_reports/{handle}/task/current`，只有 Administrator 讀得到。回填時進度一併帶進 `health_reports`。
 
 ADR-0009 曾否決「Reporter 用後台公鑰加密 Detail Tier、Gateway 上傳密文」，理由有三，現在各自改變：解密不需要伺服器，管理後台本來就在瀏覽器裡處理 Admin Notice 的金鑰（ADR-0011），新增的規則讓 Administrator 能寫回；封包變大是實驗 5 的自變數，我們接受，只要求不切段；後台當時用不到姓名，現在要把 Reporter 對回帳號，並讓網路上的 Rescuer 看得到他。
@@ -34,6 +34,6 @@ ADR-0009 曾否決「Reporter 用後台公鑰加密 Detail Tier、Gateway 上傳
 - **長度看不出內容。** 明文補齊到固定長度，每一份 Admin Envelope 都一樣大。同一位 Reporter 在內容變更前送出的 Admin Envelope 完全相同，但他的回報本來就由 Reporter Handle 串在一起，沒有多出新的連結。
 - **回填只補一直沒有網路的人。** 本人連回網路就自己上傳；整段期間都沒有網路的 Reporter，網路上的 Rescuer 要等管理後台處理過才看得到，沒有 Administrator 開著後台時就一直等。
 - **既有的長資料會被截斷。** 個人檔案裡超過上限的病史等欄位，送出時在字元邊界截斷，mesh 與後端都用截斷後的值；編輯畫面之後依上限檢查。
-- **Rescuer 在 mesh 上的進度可能被蓋掉或沒有帶入。** 本人離線時的寫入在送出當下就依 `reportResetsTask` 決定要不要把任務重置為 `waiting`。回填已帶入 `task/current` 的進度時，本人的寫入後到會蓋回 `waiting`；本人的寫入先到時，回填跳過，`task/current` 的進度也不會帶入。離線的 Rescuer 在回填之後才把進度送到，也是同樣的結果。改由 Rescuer 的 App 在合併時把自己的進度寫回 `health_reports`（#176，ADMIN_ENVELOPE_V1.md 第 11.1 節）：本機進度存到磁碟，後端落後時以自己的身分補寫，與後端相同時留著，之後被蓋回 `waiting` 時再補寫。要等 Rescuer 登入並打開互助任務清單才補寫，本機進度保留 7 天。`health_reports` 與 `task/current` 也記下 Helper 按下的時間（`acceptedAt`／`doneAt`），規則要求帶時間，所有裝置一起更新。
+- **Rescuer 在 mesh 上的進度可能沒有帶入。** 本人離線時的寫入在送出當下就依 `reportResetsTask` 決定要不要把任務重置為 `waiting`。回填已經寫進同一份回報時，本人後到的這種寫入會被規則擋下（只有比後端新的回報才能重置任務，`reportTime` 比到秒），回填帶入的進度、以及回填之後 Rescuer 直接在後端那筆改的進度都不會被蓋回 `waiting`；App 讀到後端已有這份回報就當作已送達。本人的寫入先到時，回填跳過，`task/current` 的進度不會帶入；離線的 Rescuer 在回填之後才把進度送到，也一樣。改由 Rescuer 的 App 在合併時把自己的進度寫回 `health_reports`（#176，ADMIN_ENVELOPE_V1.md 第 11.1 節）：本機進度存到磁碟，後端落後時以自己的身分補寫，與後端相同時留著，作為保險。要等 Rescuer 登入並打開互助任務清單才補寫，本機進度保留 7 天。`health_reports` 與 `task/current` 也記下 Helper 按下的時間（`acceptedAt`／`doneAt`），規則要求帶時間，所有裝置一起更新。
 - **寫入量**：Gateway 每次上傳一筆，回填每份兩筆，Rescuer 接 mesh 上的任務每次一筆，都在 Spark 方案的額度內。
 - **ADR-0003 的 A2**（Detail Tier 經 Noise session 釋出給現場的 Rescuer）仍未實作，也不由本 ADR 取代：Admin Envelope 只給 Administrator。

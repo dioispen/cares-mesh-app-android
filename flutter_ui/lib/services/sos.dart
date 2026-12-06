@@ -113,6 +113,17 @@ bool reportResetsTask({
 }) =>
     previousStatus != status || injuryChanged || (sos && taskStatus == 'done');
 
+/// 後端那份回報（`health_reports.reportTime`，ISO-8601 字串）是不是和 [reportTime] 同一份或更新。
+///
+/// 比到秒，與 `firestore.rules` 的 `reportSecond` 相同：App 寫的帶毫秒，管理後台回填寫的到秒。
+/// 讀不懂的值當作後端沒有這份回報。
+bool backendHasReport(Object? backendReportTime, DateTime reportTime) {
+  if (backendReportTime is! String) return false;
+  final backend = DateTime.tryParse(backendReportTime);
+  if (backend == null) return false;
+  return backend.millisecondsSinceEpoch ~/ 1000 >= reportTime.millisecondsSinceEpoch ~/ 1000;
+}
+
 /// [reportResetsTask] 成立時整份寫入，否則只改那幾個欄位。
 CloudSosWrite cloudSosWriteFor({
   required String? previousStatus,

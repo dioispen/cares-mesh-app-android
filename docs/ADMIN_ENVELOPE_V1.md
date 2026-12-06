@@ -197,7 +197,8 @@ ciphertext ‖ tag = AES-256-GCM(key, nonce, plaintext（320 bytes）, aad)
 - 兩份文件都以 uid 為文件 ID，本人上傳與管理後台回填寫的是同一份文件，不會多出重複資料：
   - 本人的寫入先送到：回填時後端的 `reportTime` 已經相同或較新，記為 `backend_newer`，不寫（第 10 節）。
   - 回填先發生：本人的寫入之後送到，以相同的內容覆蓋。
-- 本人的寫入在送出當下就依 `reportResetsTask` 決定要不要把任務重置為 `waiting`，之後才在佇列裡等網路。所以 Rescuer 在 mesh 上的進度可能被蓋掉或沒有帶入，見第 13 節。
+- 本人的寫入在送出當下就依 `reportResetsTask` 決定要不要把任務重置為 `waiting`，之後才在佇列裡等網路。後端已經是同一份或更新的回報時（回填先發生），這筆要改任務進度的寫入會被規則整筆擋下（第 9.4 節），回填之後 Rescuer 在後端那筆接下或完成的進度不會被蓋回 `waiting`。App 遇到這種拒絕時讀一次後端，已有同一份或更新的回報就當作已送達，不提示上傳失敗（`HealthReportPublisher`）。
+- 本人的寫入先到時，回填記為 `backend_newer`，Rescuer 在 mesh 上的進度不會帶入，見第 13 節。
 
 ## 8. Gateway 端
 
@@ -236,6 +237,7 @@ ciphertext ‖ tag = AES-256-GCM(key, nonce, plaintext（320 bytes）, aad)
 ### 9.4 `health_reports` 與 `health_report_sensitive`
 
 - **長度上限**：本人寫入與 Administrator 寫入都檢查第 6 節的上限（`name`、`area`；`phone`、`medicalInfo`、`emergencyContactName`、`emergencyContactPhone`、`emergencyContactRelation`、`surveySensitive.notes`）。
+- **本人寫入不能蓋掉同一份回報的任務進度**：本人的 `update` 改到 `taskStatus`、`helperId`、`acceptedAt`、`doneAt` 任何一個時，寫入的 `reportTime` 要比後端那份新（ISO-8601 字串的前 19 個字元，比到秒；App 寫的帶毫秒，回填寫的到秒）。同一份或較舊的回報（離線時排進佇列、晚到的寫入）整筆擋下，`health_report_sensitive` 同一個 batch 一起不寫。不改任務欄位的寫入不受限。
 - **Administrator 寫入**（回填）：
   - `health_reports/{docId}`：`allow create, update: if isAdmin() && envelopeTriplet(docId, …) && request.resource.data.reporterId == docId && 欄位與 survey 的檢查同本人寫入`。
   - `health_report_sensitive/{uid}`：同上，`reporterId == uid`，欄位與 surveySensitive 的檢查同本人寫入。
@@ -295,7 +297,7 @@ Rescuer 接下只在 mesh 上看到的 Mutual-aid Task（App 裡的 BLE 任務�
 
 ### 11.1 合併時補寫（#176）
 
-回填只在當下讀一次 `task/current`，Reporter 本人離線時送出的寫入又可能後到、把任務蓋回 `waiting`（第 13 節）。所以由 Rescuer 自己的 App 補寫，不靠管理後台：
+回填只在當下讀一次 `task/current`：回填之後才送到的進度，以及本人的寫入先到、回填記為 `backend_newer` 時的進度，都不會帶入（第 13 節）。所以由 Rescuer 自己的 App 補寫，不靠管理後台：
 
 - **本機進度**：Rescuer 在 BLE 任務上按下的進度，連同那份回報（Reporter Handle、Status、SOS、座標、`reportTime`）與按下的時間，存在 App 的私有儲存空間（SharedPreferences），App 重開後仍在。收到的其他 BLE 回報仍只放記憶體。最多 200 位 Reporter；回報時間超過 7 天的，App 讀回時丟掉；登出與緊急清除時清掉。
 - **跟著同一份回報**：同一位 Reporter 較新、但沒讓任務重置的回報（`reportResetsTask`）進來時，本機進度跟著換過去；重置時丟掉，不帶到新的回報。
@@ -306,7 +308,7 @@ Rescuer 接下只在 mesh 上看到的 Mutual-aid Task（App 裡的 BLE 任務�
   | `waiting` | `accepted`／`done` | 以自己的身分依序補寫缺少的步驟（`accepted`，或 `accepted` 再 `done`），帶本機記下的時間；寫完仍留著本機進度 |
   | 自己 `accepted` | `done` | 補寫 `done` |
   | 自己 `accepted` | `waiting`（自己放棄了） | 補寫放棄 |
-  | 自己 `accepted`／`done`，與本機相同 | 相同 | 不寫，本機進度留著：Reporter 的寫入之後才到、把任務蓋回 `waiting` 時再補寫 |
+  | 自己 `accepted`／`done`，與本機相同 | 相同 | 不寫，本機進度留著：後端之後又回到 `waiting` 時再補寫。規則已不讓 Reporter 晚到的寫入把同一份回報蓋回 `waiting`（第 9.4 節），這是保險 |
   | 別人接下或完成 | `accepted`／`done` | 不覆蓋，丟掉本機進度，提示「可能已被其他夥伴先接走」 |
   | 其他（後端已經更前面、兩邊都是 `waiting`） | — | 丟掉本機進度 |
 
@@ -341,8 +343,9 @@ App 內：個人檔案與健康回報頁說明「你的聯絡與醫療資訊會�
 | 頻寬約加倍 | 每份 Health Report 補齊後 512 bytes | 由實驗量測（ADR-0015） |
 | 既有的長資料被截斷 | 截斷後的值寫進 mesh 與後端 | 使用者編輯個人檔案時縮短 |
 | 離線時接下同一筆 mesh 任務 | 後到的那位寫入失敗 | — |
-| mesh 任務進度靠 Rescuer 的 App 補寫 | 回填只在當下讀一次 `task/current`；本人離線時的寫入在送出當下就決定要不要重置為 `waiting`，後到時會把回填帶入的進度蓋回 `waiting`，先到時回填記為 `backend_newer`、不帶入進度。這些情況都由 Rescuer 的 App 補寫（第 11.1 節，#176），但要等他登入並打開互助任務清單、收到後端那筆；回報時間超過 7 天，或他登出、緊急清除、重裝 App 時，本機進度就沒了，進度只留在 `task/current` | 伺服器端處理（需 Blaze 方案） |
-| 合併後直接在後端那筆改的進度不受保護 | 合併後 Rescuer 直接在後端那筆接下或完成時不留本機進度；本人離線時的寫入之後才到、把任務蓋回 `waiting` 時不會補寫 | — |
+| mesh 任務進度靠 Rescuer 的 App 補寫 | 回填只在當下讀一次 `task/current`；回填之後才送到的進度，以及本人的寫入先到、回填記為 `backend_newer` 時的進度，都由 Rescuer 的 App 補寫（第 11.1 節，#176），但要等他登入並打開互助任務清單、收到後端那筆；回報時間超過 7 天，或他登出、緊急清除、重裝 App 時，本機進度就沒了，進度只留在 `task/current` | 伺服器端處理（需 Blaze 方案） |
+| 本人晚到的寫入整筆被擋 | 同一份回報已經回填、而這筆寫入要重置任務時，連同 `health_report_sensitive` 一起不寫；內容與回填相同，所以沒有差別。App 讀不到後端（例如又斷線）時，仍提示「暫存的回報沒有上傳到雲端」 | — |
+| SOS 重新舉起時可能停在已完成 | 本人送出時手機上的資料還不知道任務已完成，`reportResetsTask` 不重置，後端變成 `sos` 但 `done`（本修正之前就有） | — |
 | 任務時間是手機的時鐘 | `acceptedAt`／`doneAt` 只限制不晚於伺服器時間加 10 分鐘、`doneAt` 不早於 `acceptedAt`；時鐘不準的手機寫進來的時間可能早很多 | — |
 
 ## 14. 實作順序
@@ -372,6 +375,7 @@ App 內：個人檔案與健康回報頁說明「你的聯絡與醫療資訊會�
 - 輸入上限與截斷。
 - BLE 任務的進度寫入，帶按下的時間。
 - 合併時補寫（#176）：回填先於 Rescuer 連網、本人的寫入後到、本人的寫入先到三種順序，`health_reports` 都寫成 Rescuer 的進度與按下的時間；合併後不跑回「待救援」；後端已由別人接下時不覆蓋並提示；App 重開後本機進度仍在並照樣補寫；`planProgressSync` 的每一種組合。
+- 本人的寫入被規則擋下（`HealthReportWriteDenied`）：後端已是同一份（比到秒）或更新的回報時當作已送達，較舊、別人的文件、讀不到時才算失敗；有網路、立即被擋時也一樣。
 
 **規則**（`firestore-tests/rules.test.mjs`）
 
@@ -379,6 +383,7 @@ App 內：個人檔案與健康回報頁說明「你的聯絡與醫療資訊會�
 - `task/current`：狀態機、冒名、搶別人進行中的任務都被擋；只有 Administrator 讀得到。
 - `acceptedAt`／`doneAt`（`task/current` 與 `health_reports`）：晚於伺服器時間加 10 分鐘、`doneAt` 早於 `acceptedAt`、完成時改動 `acceptedAt`、放棄時沒清掉、接下時沒帶時間都被擋；離線時按下、幾小時後才送到的時間允許；補寫的步驟（接下再完成、放棄）依序允許。
 - `health_reports`／`health_report_sensitive`：超過上限被擋；Administrator 寫入時 `reporterId` 不等於文件 ID 被擋；Administrator 仍讀不到 `health_report_sensitive`。
+- `health_reports` 本人的寫入：同一份（回填到秒、App 帶毫秒）或較舊的回報要重置任務進度時被擋，連同 `health_report_sensitive` 一起；較新的回報可以重置；不改任務欄位時照常寫入。
 - 回填閘門：沒有閘門、閘門關閉或過期、範圍超過 60 分鐘、Administrator 或 Reporter 或 Handle 不符、`reportTime` 早於 `minimumReportTime` 都被擋；Administrator 不能回填自己；三份文件缺一被擋；同一份回報不能回填兩次，`id` 要是新的 UUID v4；任務欄位只能同步成 `task/current`。
 - `mesh_backfills`：只有 Administrator 能讀寫，沒有人能刪；沒有回填的結果 `uid` 只能是 null 或閘門的 Reporter。
 
@@ -386,10 +391,11 @@ App 內：個人檔案與健康回報頁說明「你的聯絡與醫療資訊會�
 
 1. A 填表送出 → `mesh_reports/{A 的 Handle}` 有 `adminEnvelope`。
 2. 管理後台處理後 → `health_reports/{A 的 uid}` 與 `health_report_sensitive/{A 的 uid}` 出現，內容與 A 填的相同；D 的互助任務清單看得到 A。
-3. A 連回網路 → 照常上傳，覆蓋的是同一份 `health_reports/{A 的 uid}`，內容不變；D 的清單上 A 仍只有一筆。
+3. A 連回網路 → 照常上傳，覆蓋的是同一份 `health_reports/{A 的 uid}`，內容不變（要重置任務的寫入被規則擋下，內容同樣不變，A 的 App 不提示上傳失敗）；D 的清單上 A 仍只有一筆。
 4. A 在沒有任何 Gateway 時送出、之後連回網路 → 照常上傳。
 5. 舉著 SOS 的 A 每 30 分鐘重發 → 封包內的 Admin Envelope 與前一次完全相同。
 6. B 在 mesh 上接下 A 的任務 → `task/current` 出現，帶 `acceptedAt`；回填後 `health_reports` 的 `taskStatus` 是 `accepted`、`helperId` 是 B、`acceptedAt` 是 B 按下的時間。
 7. B 離線時接下並完成 A 的任務，回填在 B 連回網路前發生 → `health_reports` 停在 `waiting`；B 連回網路、打開互助任務清單後，變成 B 完成，帶 `acceptedAt`／`doneAt`（#176）。
-8. 回填帶入 B 的進度後，A 才連回網路、送出離線時的寫入把任務蓋回 `waiting` → B 打開互助任務清單後，`health_reports` 回到 B 的進度（#176）。
-9. 抓封包確認每份 HEALTH_REPORT 都是單一封包、沒有切段。
+8. 回填帶入 B 的進度後，A 才連回網路、送出離線時的寫入 → `health_reports` 維持 B 的進度，A 的 App 不提示上傳失敗。
+9. 回填之後，D 在後端那筆接下並完成 A 的任務，A 才連回網路、送出離線時的寫入 → `health_reports` 維持 D 完成，A 的 App 不提示上傳失敗。
+10. 抓封包確認每份 HEALTH_REPORT 都是單一封包、沒有切段。

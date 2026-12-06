@@ -33,7 +33,8 @@ abstract interface class HealthReportStore {
   /// 同一個 batch 寫入兩份文件，要嘛一起寫進去，要嘛都沒有。`health_reports` 一律 merge；
   /// `health_report_sensitive` 看 [mergeSensitive]。
   ///
-  /// 呼叫當下寫入就進了本機佇列；回傳的 Future 要等伺服器確認才完成，離線時會一直等。
+  /// 呼叫當下寫入就進了本機佇列；回傳的 Future 要等伺服器確認才完成，離線時會一直等。規則擋下時以
+  /// [HealthReportWriteDenied] 表示。
   Future<void> write(
     String uid, {
     required Map<String, Object?> detail,
@@ -104,11 +105,28 @@ class _FirestoreHealthReportStore implements HealthReportStore {
     required Map<String, Object?> detail,
     required Map<String, Object?> sensitive,
     required bool mergeSensitive,
-  }) =>
-      (_db.batch()
+  }) async {
+    // 第一個 await 之前就發出 commit：呼叫當下寫入就進了本機佇列。
+    try {
+      await (_db.batch()
             ..set(_db.collection('health_reports').doc(uid), detail, SetOptions(merge: true))
             ..set(_db.collection('health_report_sensitive').doc(uid), sensitive, SetOptions(merge: mergeSensitive)))
           .commit();
+    } on FirebaseException catch (e) {
+      if (e.code == 'permission-denied') throw HealthReportWriteDenied(e.message);
+      rethrow;
+    }
+  }
+}
+
+/// 規則擋下了自己那兩份文件的寫入（Firestore 的 `permission-denied`）。
+class HealthReportWriteDenied implements Exception {
+  const HealthReportWriteDenied([this.message]);
+
+  final String? message;
+
+  @override
+  String toString() => 'HealthReportWriteDenied: ${message ?? 'permission-denied'}';
 }
 
 /// 把一份 Health Report（Broadcast Tier ＋ Admin Envelope 明文欄位）交給 mesh；沒有送出時往上拋
@@ -603,7 +621,21 @@ class HealthReportPublisher {
     } finally {
       cloudIssued.complete();
     }
-    await ack;
+    try {
+      await ack;
+    } on HealthReportWriteDenied {
+      // 離線時排進佇列的寫入晚到，後端已經是同一份（管理後台回填）或更新的回報時，規則擋下它對任務
+      // 進度的重置（firestore.rules 的 ownerResetsOnlyWithNewerReport），Helper 的進度才不會被蓋回
+      // waiting。這份回報已經在後端，不算失敗。
+      if (!await _backendHasReport(uid, reportTime)) rethrow;
+      debugPrint('Health Report already on the backend; the late write was not needed');
+    }
+  }
+
+  /// 後端的 `health_reports/{uid}` 已經是這份或更新的回報。
+  Future<bool> _backendHasReport(String uid, DateTime reportTime) async {
+    final doc = await _store.readOwnDetail(uid);
+    return doc != null && doc['reporterId'] == uid && backendHasReport(doc['reportTime'], reportTime);
   }
 
   /// 等 [upload] 到逾時為止。逾時後它仍在進行（[HealthReportPublication.queuedUpload]）。

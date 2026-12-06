@@ -183,7 +183,28 @@ service cloud.firestore {
       function newHelper() { return request.resource.data.get('helperId', null); }
       function curAcceptedAt() { return resource.data.get('acceptedAt', null); }
       function newAcceptedAt() { return request.resource.data.get('acceptedAt', null); }
+      function curDoneAt() { return resource.data.get('doneAt', null); }
       function newDoneAt() { return request.resource.data.get('doneAt', null); }
+      // 任務進度有沒有變。欄位不存在時視為等待中、沒有 Helper、沒有時間。
+      function taskChanged() {
+        return curStatus() != newStatus()
+            || curHelper() != newHelper()
+            || curAcceptedAt() != newAcceptedAt()
+            || curDoneAt() != newDoneAt();
+      }
+      // reportTime 比到秒：ISO-8601 UTC 字串的前 19 個字元。App 寫的帶毫秒，管理後台回填寫的到秒。
+      function reportSecond(t) {
+        return t is string && t.size() >= 19 ? t[0:19] : '';
+      }
+      // 本人的寫入要改任務進度（依 reportResetsTask 重置為 waiting），只能帶著比後端那份更新的回報。
+      // 後端已經是同一份（管理後台回填）或更新的回報時，上面的進度屬於那份回報，本人的寫入整筆擋下：
+      // 離線時排進佇列的寫入是依當時手機上的舊資料決定要不要重置，晚到時不能把 Helper 的進度蓋回
+      // waiting。App 遇到這種拒絕，讀到後端已有這份回報就當作已送達（health_report_publisher.dart）。
+      function ownerResetsOnlyWithNewerReport() {
+        return !taskChanged()
+            || reportSecond(resource.data.get('reportTime', null))
+                 < reportSecond(request.resource.data.get('reportTime', null));
+      }
       function detailTierKeys() {
         return ['id', 'reporterId', 'name', 'area', 'status', 'description',
                 'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId', 'survey',
@@ -216,7 +237,8 @@ service cloud.firestore {
                     && sosIsBool()
                     && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
                     && validDetailFieldCaps(request.resource.data)
-                    && taskTimesTyped(request.resource.data);
+                    && taskTimesTyped(request.resource.data)
+                    && ownerResetsOnlyWithNewerReport();
       // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）：Administrator 解開
       // Admin Envelope、核對 reporter_handles 與 rawPacket 簽章後，整份寫入對應 uid 的
       // Detail Tier。文件 ID 必須等於 reporterId，欄位、survey 與長度上限檢查同本人建立。

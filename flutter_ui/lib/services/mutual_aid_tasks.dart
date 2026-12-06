@@ -271,8 +271,8 @@ DateTime? _taskTime(Object? raw) => raw is DateTime ? raw : null;
 /// Rescuer 自己在一筆 BLE 任務上按下的進度（#176）。存在磁碟，App 重開後仍在；登出與緊急清除時清掉。
 ///
 /// 合併時（後端那筆與 BLE 那筆是同一份 Health Report，ADR-0010），依 [planProgressSync] 比較後端與
-/// 這份進度：後端落後就以自己的身分補寫 `health_reports`；後端與自己相同時留著，之後被蓋回 `waiting`
-/// 時還補寫得回去；後端已經更前面就丟掉；被別人接走就保留後端。
+/// 這份進度：後端落後就以自己的身分補寫 `health_reports`；後端與自己相同時留著，之後後端又落後時
+/// 還補寫得回去；後端已經更前面就丟掉；被別人接走就保留後端。
 class BleTaskProgress {
   const BleTaskProgress({
     required this.report,
@@ -381,8 +381,8 @@ enum ProgressSyncAction {
   /// 後端已經更前面（例如自己在另一支手機上完成），或兩邊都是等待中：丟掉本機進度。
   discard,
 
-  /// 後端就是自己的進度（自己接下或完成）：不寫，本機進度留著。Reporter 離線時送出的寫入晚到、依
-  /// [reportResetsTask] 把任務蓋回 `waiting` 時，下次比較就是 [writeBack]。
+  /// 後端就是自己的進度（自己接下或完成）：不寫，本機進度留著。之後後端又落後時，下次比較就是
+  /// [writeBack]。
   inSync,
 
   /// 後端落後：依 [ProgressSyncPlan] 的 `steps` 以自己的身分依序補寫 `health_reports`。

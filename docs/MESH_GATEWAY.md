@@ -494,7 +494,7 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 
 - **`schemaVersion` 3（有 Admin Envelope）**：**改以解出的 `uid` 為準**。已回填（`backfilled` 或 `backend_newer`）的回報直接以 `health_reports/{uid}` 為單一來源；未回填（如 `unregistered`）時仍以 `uid` 與 `health_reports` 對應，取時間較新的一份。
 - **`schemaVersion` 2 舊文件（或 `no_key`／`no_account`／`bad_envelope` 等未解出 `uid` 的文件）**：沿用 `installations` collection group 查詢（`where reporterHandle == handle`，需於 console 建立 `installations.reporterHandle` 的 collection group 單一欄位索引），從路徑上層取出 `uid`。多個 `uid` 宣稱同一個 Handle 時以 `registeredAt` 最新且 `signingPublicKey` 與 `rawPacket` 相符者為準；都找不到時當作匿名回報計算。
-- **Reporter 連回網路會自己上傳**：回填之後，Reporter 連回網路時照常寫入同一份 `health_reports/{uid}` 與 `health_report_sensitive/{uid}`，內容與回填相同，`reportTime` 多了毫秒。本人的寫入若先到，回填時記為 `backend_newer`（8.5 步驟 5）。兩種順序都不會多出文件。
+- **Reporter 連回網路會自己上傳**：回填之後，Reporter 連回網路時照常寫入同一份 `health_reports/{uid}` 與 `health_report_sensitive/{uid}`，內容與回填相同，`reportTime` 多了毫秒。這筆寫入要重置任務進度時（離線送出當下依 `reportResetsTask` 決定），規則因為後端已是同一份回報（`reportTime` 比到秒）而整筆擋下，回填之後 Rescuer 的進度不會被蓋回 `waiting`（ADMIN_ENVELOPE_V1.md 第 9.4 節）。本人的寫入若先到，回填時記為 `backend_newer`（8.5 步驟 5）。兩種順序都不會多出文件。
 - **回填閘門**：回填的寫入都要在專案管理者開出的 `admin_deployment_policies/production-envelope` 範圍內（一位 Administrator、一位 Reporter 與他的 Handle、最長 60 分鐘），規則見 ADMIN_ENVELOPE_V1.md 第 9.4 節。
 - 比較兩份回報時間時，`health_reports.reportTime` 是 ISO-8601 字串、`mesh_reports.reportTime` 是 Timestamp，先轉成 UTC 時間點再比。兩邊的 `lat`／`lng`（四捨五入到 1e-7 度）、`reportTime`（比到秒）、`status` 與 `sos` 都相同時，是同一份 Health Report，App 的 Mutual-aid Task 也這樣合併（ADR-0010）。
 
@@ -516,8 +516,7 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 | 頻寬約加倍 | 每份 Health Report 補齊後從 256 變 512 bytes | 由實驗量測（ADR-0015） |
 | 既有的長資料被截斷 | 超過 UTF-8 上限的個人檔案／補充說明在字元邊界截斷後寫進 mesh 與後端 | 使用者編輯個人檔案時縮短（ADR-0015） |
 | 離線時接下同一筆 mesh 任務 | 兩位 Rescuer 都在離線時寫 `task/current`，後到者被規則擋下 | — |
-| mesh 任務進度靠 Rescuer 的 App 補寫（#176） | 回填之後才送到的進度、被 Reporter 後到的寫入蓋回 `waiting` 的進度，要等 Rescuer 登入並打開互助任務清單、收到後端那筆時才補寫；回報時間超過 7 天、或 Rescuer 登出、緊急清除、重裝 App 時，本機進度就沒了，`health_reports` 停在 `waiting`，進度只留在 `task/current` | 伺服器端處理（需 Blaze 方案） |
-| 合併後直接在後端那筆改的進度不受保護 | 合併後 Rescuer 直接在後端那筆接下或完成時，App 不再留本機進度；Reporter 離線時的寫入之後才到、把任務蓋回 `waiting` 時不會補寫 | — |
+| mesh 任務進度靠 Rescuer 的 App 補寫（#176） | 回填之後才送到的進度、Reporter 的寫入先到而回填記為 `backend_newer` 時的進度，要等 Rescuer 登入並打開互助任務清單、收到後端那筆時才補寫；回報時間超過 7 天、或 Rescuer 登出、緊急清除、重裝 App 時，本機進度就沒了，`health_reports` 停在 `waiting`，進度只留在 `task/current` | 伺服器端處理（需 Blaze 方案） |
 | 任務時間是手機的時鐘 | `acceptedAt`／`doneAt` 只限制不晚於伺服器時間加 10 分鐘；時鐘不準的手機寫進來的時間可能早很多 | — |
 | Handle 冒領 | 攻擊者把聽到的 Handle 登記在自己 uid 底下（回填驗簽會擋下冒領者拿假資料寫進他人文件） | 比對 `signingPublicKey`；長期改用自我認證的 Reporter Handle（ADR-0006） |
 | 管理員可推得 gateway 的大略位置 | 即時 flood 收到的回報，`gatewayUid` 代表該帳號當時在附近 | 預設開啟、可關閉、隱私政策揭露 |

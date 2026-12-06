@@ -286,6 +286,79 @@ void main() {
 
       expect(sent.queuedUpload, isNull);
     });
+
+    group('晚到時規則擋下重置任務（firestore.rules 的 ownerResetsOnlyWithNewerReport）', () {
+      final reportTime = DateTime.utc(2026, 12, 6, 14, 8, 47, 123);
+
+      /// 離線送出：手機上沒有之前的回報，所以這筆寫入會重置任務。
+      Future<HealthReportPublication> submitOffline() async {
+        store.holdAcks = true;
+        final sent = await newPublisher(now: () => reportTime)
+            .submitSurvey(_user, status: '輕傷', survey: const HealthSurvey());
+        expect(sent.delivery.uploadQueued, isTrue);
+        expect(store.detailWrites.single, containsPair('taskStatus', 'waiting'));
+        return sent;
+      }
+
+      /// 連回網路時的後端：規則擋下後，本機快取退回這份內容。
+      void backendIs(String backendReportTime) => store.detail = {
+        'reporterId': _user.id,
+        'status': '輕傷',
+        'reportTime': backendReportTime,
+        'taskStatus': 'done',
+        'helperId': 'bob',
+      };
+
+      test('★ 後端已經是同一份回報（管理後台回填、Helper 已完成）：算已送達，不提示上傳失敗', () async {
+        final sent = await submitOffline();
+
+        backendIs('2026-12-06T14:08:47Z');
+        store.releaseAcks(error: const HealthReportWriteDenied());
+
+        final settled = await sent.queuedUpload!;
+        expect(settled.uploadQueued, isFalse);
+        expect(settled.uploadFailure, isNull);
+      });
+
+      test('後端已經有更新的回報：也算已送達', () async {
+        final sent = await submitOffline();
+
+        backendIs('2026-12-06T15:00:00Z');
+        store.releaseAcks(error: const HealthReportWriteDenied());
+
+        expect((await sent.queuedUpload!).uploadFailure, isNull);
+      });
+
+      test('★ 後端沒有這份回報：被擋就是失敗，照樣提示', () async {
+        final sent = await submitOffline();
+
+        backendIs('2026-12-06T14:08:46Z');
+        store.releaseAcks(error: const HealthReportWriteDenied());
+
+        expect((await sent.queuedUpload!).uploadFailure, contains('HealthReportWriteDenied'));
+      });
+
+      test('後端的文件不是自己的：照樣算失敗', () async {
+        final sent = await submitOffline();
+
+        backendIs('2026-12-06T14:08:47Z');
+        store.detail['reporterId'] = 'mallory';
+        store.releaseAcks(error: const HealthReportWriteDenied());
+
+        expect((await sent.queuedUpload!).uploadFailure, isNotNull);
+      });
+
+      test('有網路時當場被擋、後端已有同一份回報：送出成功', () async {
+        backendIs('2026-12-06T14:08:47Z');
+        store.writeError = const HealthReportWriteDenied();
+
+        final sent = await newPublisher(now: () => reportTime)
+            .submitSurvey(_user, status: '重傷', survey: const HealthSurvey());
+
+        expect(sent.delivery.failed, isFalse);
+        expect(sent.delivery.uploadFailure, isNull);
+      });
+    });
   });
 
   group('SOS 的動作（ADR-0004）', () {

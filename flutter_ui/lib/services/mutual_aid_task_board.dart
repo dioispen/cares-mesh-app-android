@@ -690,11 +690,12 @@ class MutualAidTaskBoard {
   /// 本機進度時，依 [planProgressSync] 比較。不論管理後台的回填與 Reporter 本人上傳誰先誰後，
   /// 自己的進度最後都會出現在 `health_reports`：
   ///
-  /// * 後端落後（例如回填只帶到 `waiting`，或 Reporter 本人後到的寫入把任務蓋回 `waiting`）：以自己的
+  /// * 後端落後（例如回填只帶到 `waiting`、Reporter 本人的寫入先到而回填沒有帶入進度）：以自己的
   ///   身分依序補寫缺少的步驟。
-  /// * 後端就是自己的進度：不寫，本機進度留著。Reporter 離線時送出的寫入可能在這之後才到、把任務蓋回
-  ///   `waiting`，那時再補寫一次。留到 [bleTaskProgressRetention] 過了、對方送出新的回報、自己直接改了
-  ///   後端那筆，或登出為止。
+  /// * 後端就是自己的進度：不寫，本機進度留著，之後後端又落後時再補寫一次。Reporter 本人晚到的寫入
+  ///   已經由規則擋下、不會把同一份回報的進度蓋回 `waiting`（firestore.rules 的
+  ///   `ownerResetsOnlyWithNewerReport`），這裡仍留著補寫當作保險。留到 [bleTaskProgressRetention]
+  ///   過了、對方送出新的回報、自己直接改了後端那筆，或登出為止。
   /// * 後端已由別人接下：保留後端、丟掉本機進度，提示可能已被其他夥伴先接走。
   /// * 後端已經更前面（自己在別處完成），或兩邊都是等待中：丟掉本機進度。
   ///

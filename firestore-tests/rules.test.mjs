@@ -39,6 +39,7 @@
 //     線上規則：要在回填閘門（admin_deployment_policies/production-envelope）內，與 mesh_backfills
 //     同一個 batch 寫入三份。
 //   - mesh_backfills：管理後台回填處理紀錄，只有 Administrator 能讀寫，沒有人能刪。
+//   - health_reports 本人的寫入：只有比後端新的回報能重置任務進度，晚到的同一份回報蓋不回 waiting。
 //
 //   issue #135
 //   - admin_notices：Administrator 簽好章的 Admin Notice，所有登入帳號都讀得到，建立後不能修改或刪除
@@ -3142,7 +3143,7 @@ describe('health_reports 互助任務狀態', () => {
     });
 
     it('★ 合併時補寫（#176）：Rescuer 依序寫入缺少的兩步，等待中 → 已接受 → 已完成', async () => {
-      // 回填只帶到 waiting，或 Reporter 本人後到的寫入把任務蓋回 waiting。
+      // 回填只帶到 waiting（Rescuer 的進度在回填之後才送到）。
       await seed({ taskStatus: 'waiting', helperId: null });
       const acceptedAt = minutesAgo(120);
       await assertSucceeds(updateDoc(reportRef(BOB), accept(BOB, acceptedAt)));
@@ -3158,10 +3159,11 @@ describe('health_reports 互助任務狀態', () => {
       await assertFails(updateDoc(reportRef(BOB), accept(BOB, minutesAgo(120))));
     });
 
-    it('★ Reporter 本人重置任務時以 merge 清掉兩個時間（sos.dart 的 taskResetFields）', async () => {
+    it('★ Reporter 本人送出較新的回報重置任務時，以 merge 清掉兩個時間（sos.dart 的 taskResetFields）', async () => {
       await seed({ taskStatus: 'done', helperId: BOB, acceptedAt: ACCEPTED_AT, doneAt: minutesAgo(5) });
       await assertSucceeds(setDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), {
         status: '輕傷',
+        reportTime: '2026-09-24T11:00:00.000Z',
         taskStatus: 'waiting',
         helperId: null,
         acceptedAt: null,
@@ -3175,6 +3177,68 @@ describe('health_reports 互助任務狀態', () => {
       await assertFails(setDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), {
         ...seedReport, doneAt: 123,
       }));
+    });
+  });
+
+  // Reporter 離線時送出的回報經 Gateway 代傳、管理後台回填之後，有網路的 Helper 接下並完成；
+  // Reporter 連回網路時，離線佇列裡那筆寫入才送到。它在送出當下依手機上的舊資料決定重置任務，
+  // 不能把 Helper 在同一份回報上的進度蓋回 waiting。
+  describe('Reporter 本人晚到的寫入不能重置同一份回報的任務進度', () => {
+    // 回填寫的 reportTime 到秒，App 寫的帶毫秒（health_report.dart 的 toIso8601String）。
+    const BACKFILLED_AT = '2026-12-06T14:08:47Z';
+    const backfilled = (extra = {}) => seed({ reportTime: BACKFILLED_AT, status: '輕傷', ...extra });
+    const done = () => ({ taskStatus: 'done', helperId: BOB, acceptedAt: ACCEPTED_AT, doneAt: minutesAgo(5) });
+    // 離線時送出的表單（health_report_publisher.dart 的 submitSurvey）：整份 Detail Tier 以 merge 寫入。
+    const ownWrite = (reportTime, extra = {}) => setDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), {
+      ...seedReport,
+      status: '輕傷',
+      reportTime,
+      ...extra,
+    }, { merge: true });
+    const reset = { taskStatus: 'waiting', helperId: null, acceptedAt: null, doneAt: null };
+
+    it('★ 後端已經是同一份回報（回填，比到秒）時，重置任務的寫入被擋，Helper 的進度保留', async () => {
+      await backfilled(done());
+      await assertFails(ownWrite('2026-12-06T14:08:47.123Z', reset));
+      const snap = await readBypassingRules(`health_reports/${ALICE}`);
+      assert.equal(snap.taskStatus, 'done');
+      assert.equal(snap.helperId, BOB);
+    });
+
+    it('★ 後端已經有更新的回報時，較舊回報的重置也被擋', async () => {
+      await backfilled({ ...done(), reportTime: '2026-12-06T15:00:00Z' });
+      await assertFails(ownWrite('2026-12-06T14:08:47.123Z', reset));
+    });
+
+    it('★ 不動任務進度的寫入照常放行，同一份回報也一樣', async () => {
+      await backfilled(done());
+      await assertSucceeds(ownWrite('2026-12-06T14:08:47.123Z'));
+      const snap = await readBypassingRules(`health_reports/${ALICE}`);
+      assert.equal(snap.taskStatus, 'done');
+    });
+
+    it('重置的欄位與後端相同（回填時還沒有人接下）時照常放行', async () => {
+      await backfilled({ taskStatus: 'waiting', helperId: null, acceptedAt: null, doneAt: null });
+      await assertSucceeds(ownWrite('2026-12-06T14:08:47.123Z', reset));
+    });
+
+    it('後端文件沒有任務欄位時，寫入 waiting 與 null 不算改動', async () => {
+      await backfilled();
+      await assertSucceeds(ownWrite('2026-12-06T14:08:47.123Z', reset));
+    });
+
+    it('★ 比後端新的回報照常重置（Reporter 的狀況變了）', async () => {
+      await backfilled(done());
+      await assertSucceeds(ownWrite('2026-12-06T14:08:48.000Z', { ...reset, status: '重傷' }));
+      const snap = await readBypassingRules(`health_reports/${ALICE}`);
+      assert.equal(snap.taskStatus, 'waiting');
+      assert.equal(snap.helperId, null);
+    });
+
+    it('回報時間不是 ISO-8601 字串時不能重置任務', async () => {
+      await backfilled(done());
+      await assertFails(ownWrite(null, reset));
+      await assertFails(ownWrite('2026-12-06', reset));
     });
   });
 

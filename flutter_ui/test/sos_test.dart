@@ -141,6 +141,27 @@ void main() {
     });
   });
 
+  group('backendHasReport：後端是不是已經有這份或更新的回報（比到秒，同 firestore.rules）', () {
+    final reportTime = DateTime.utc(2026, 12, 6, 14, 8, 47, 123);
+
+    test('同一秒：管理後台回填寫的到秒、App 寫的帶毫秒，都算同一份', () {
+      expect(backendHasReport('2026-12-06T14:08:47Z', reportTime), isTrue);
+      expect(backendHasReport('2026-12-06T14:08:47.999Z', reportTime), isTrue);
+      expect(backendHasReport('2026-12-06T14:08:47.000Z', reportTime), isTrue);
+    });
+
+    test('後端較新算有，較舊算沒有', () {
+      expect(backendHasReport('2026-12-06T14:08:48Z', reportTime), isTrue);
+      expect(backendHasReport('2026-12-06T14:08:46.999Z', reportTime), isFalse);
+    });
+
+    test('沒有或讀不懂的回報時間算沒有', () {
+      expect(backendHasReport(null, reportTime), isFalse);
+      expect(backendHasReport(1765030127, reportTime), isFalse);
+      expect(backendHasReport('昨天', reportTime), isFalse);
+    });
+  });
+
   group('cloudSosFields：寫進 health_reports 的欄位', () {
     final user = (id: 'alice', name: 'Alice', area: '台北市中正區');
     final now = DateTime.utc(2026, 10, 22, 10);
