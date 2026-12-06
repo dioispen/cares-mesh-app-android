@@ -32,9 +32,10 @@ TTL 與 Health Report 相同（`HealthReportBroadcast.DEFAULT_TTL`，目前為 7
 1. 產生 `SupplyRequest`／`SupplyPledge`（UUID v4 文件 ID）。
 2. `BitchatBridge.sendSupplyExchange(exchangeId = UUID 去連字號, …)` → Kotlin `SupplyExchangeBroadcast`
    簽章、廣播、登記進 gossip sync。
-3. 以 batch 寫 `supply_requests`／`supply_pledges` 與 `supply_items` 的計數。**最多等 8 秒**：離線時
-   Firestore 的寫入永遠不會完成（資料已進本機佇列，連線後自動送出），畫面不能卡住。
-4. snackbar 說明兩條路各自的結果（`SupplyDelivery`）。
+3. 寫本人的紀錄 `supply_requests`／`supply_pledges`。**最多等 8 秒**：離線時 Firestore 的寫入永遠
+   不會完成（資料已進本機佇列，連線後自動送出），畫面不能卡住。
+4. 另一個 batch 把這筆計入型錄總量（見下方〈型錄總量只計一次〉），不等它完成。
+5. snackbar 說明兩條路各自的結果（`SupplyDelivery`）。
 
 兩條路各自獨立：mesh 失敗不影響雲端，雲端離線不影響 mesh。
 
@@ -58,6 +59,37 @@ Flutter 端 `SupplyExchangeFeed` 從 app 啟動就監聽，同一個發送者的
 
 去重以 Packet ID（`PacketIdUtil`：type、senderID、timestamp、payload 的 SHA-256 前 16 bytes）為單位，
 文件只能 create 不能 update，第二支 Gateway 寫同一份得到 `PERMISSION_DENIED`，視同已上傳。
+
+## 型錄總量只計一次：`supply_counted/{exchangeId}`
+
+物資頁的「已申請／已承諾／仍缺」來自 `supply_items` 的 `totalRequestedQty`／`totalPledgedQty`。
+一筆申請可能由兩種人來加這個數：
+
+- **申請者本人**：有網路時馬上加；離線時存在本人手機的佇列，連上網才加。
+- **Gateway**：收到 mesh 封包、上傳 `mesh_supply_packets` 之後，接著加。這樣申請者全程沒有網路，
+  只要封包跳到任何一支有網路的手機，總量就會更新。
+
+為了不重複加，兩者都用同一種寫法：一個 batch 建立 `supply_counted/{exchangeId}` 標記，並把
+`supply_items/{itemId}` 的對應總量加上同樣的數量（同時寫 `lastExchangeId`，讓規則找得到標記）。
+標記只能建立一次，第二個來的人整個 batch 被擋下，總量不變；本人的紀錄是另一個 batch，不受影響。
+
+| 欄位 | 型別 | 說明 |
+|---|---|---|
+| `exchangeId` | string | 等於文件 ID，也是 mesh 封包的 exchangeId |
+| `action` | string | `request` 加 `totalRequestedQty`，`offer` 加 `totalPledgedQty` |
+| `itemId` | string | 型錄 ID，必須存在於 `supply_items` |
+| `quantity` | int | 加的數量 |
+| `countedBy` | string | 計入者 uid（本人或 Gateway，稽核用） |
+| `countedAt` | timestamp | 伺服器時間 |
+
+規則：建立時必須在同一個 batch 讓 `supply_items` 的對應總量剛好加上 `quantity`、另一個總量不變；
+反過來，`supply_items` 的總量也只能隨一份新建立的標記增加。只有 Administrator 能讀、能刪，
+任何人都不能改。庫存（`inventoryQty`）沿用原規則；Administrator 可以直接校正兩個總量。
+
+Gateway 遇到 `PERMISSION_DENIED`（已計過）或 `NOT_FOUND`（物資不在型錄上）視同完成，不重試。
+
+**已知限制**：伺服器不驗 mesh 簽章，聽到別人 exchangeId 的人可以搶先用錯誤的數量建立標記，
+讓正確的那筆計不進去。這比原本「任何登入帳號都能直接改總量」的規則窄，`countedBy` 可追查。
 
 ## Firestore：`mesh_supply_packets/{packetId}`
 
@@ -90,3 +122,22 @@ Flutter 端 `SupplyExchangeFeed` 從 app 啟動就監聽，同一個發送者的
 規則變更走 PR（見 README）。部署前跑 `cd firestore-tests && npm test`。
 **線上規則沒有 `mesh_supply_packets` 之前，Gateway 的上傳一律 `PERMISSION_DENIED`**（App 會視同
 已上傳、不會重試），`mesh_supply_packets` collection 不會出現。
+
+**線上規則與 repo 不同步（2026-12-02 比對）**：線上部署的版本另有 Admin Notice 正式版檢查、
+`admin_deployment_policies`、捐贈收據鎖定，且 `supply_items` 禁止客戶端建立型錄與修改庫存，這些都不在
+repo 的 `firestore.rules` 裡。直接部署 repo 版本會把它們刪掉。`firestore.merged.rules` 是「線上版本＋
+`supply_counted` 計數」的合併版，部署這一份：
+
+```bash
+cd firestore-tests
+RULES_FILE=../firestore.merged.rules npx firebase emulators:exec --only firestore --project demo-cares \
+  --config ../firebase.json "node --test --test-name-pattern=\"supply_counted|supply_screen\" rules.test.mjs"
+cd ..
+firebase deploy --only firestore:rules --config firebase.merged.json --project bitchat-android-disaster-app
+```
+
+線上那份的來源找到後，應把它合回 `firestore.rules`，再刪掉合併版。
+
+**新版 App 與 `supply_counted` 規則要一起上線**：部署新規則後，舊版 App 直接加總量的寫法會被擋
+（紀錄仍寫得進去，只是總量不會加）；反過來，新版 App 遇到舊規則時，`lastExchangeId` 不在允許的
+欄位內，總量同樣加不上去。
