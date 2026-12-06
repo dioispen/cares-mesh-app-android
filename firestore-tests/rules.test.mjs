@@ -6,13 +6,14 @@
 //
 // 測試重點：
 //   issue #34
-//   - supply_items：共用型錄，沒有擁有者；客戶端不能建立型錄、不能改庫存，需求／捐贈總量只能隨
-//     supply_counted 標記一起增加（線上規則，PR #168）
+//   - supply_items：共用型錄，沒有擁有者；客戶端（含 Administrator）不能建立型錄、不能刪、
+//     不能改庫存；一般帳號的需求／捐贈總量只能隨 supply_counted 標記一起增加，Administrator
+//     可直接將兩個總量校正成非負整數（線上規則，PR #168）
 //   - supply_requests / supply_pledges：只有紀錄擁有者能讀、改、刪；已有 supply_pledge_receipts 的認領不能改或刪
 //   最關鍵的一條是「使用者能認領別人建立的物資」——那是加擁有者檢查最容易弄壞的地方。
 //
 //   PR #168
-//   - supply_counted：某筆申請／捐贈已計入總量的標記，只能建立一次，同一筆不論本人或 Gateway 先計都只加一次
+//   - supply_counted：某筆申請／捐贈已計入總量的標記（單筆上限 9999），只能建立一次，同一筆不論本人或 Gateway 先計都只加一次
 //
 //   issue #33
 //   - health_reports：含 Detail Tier 全部欄位，只有 Reporter 本人與救援者可讀
@@ -201,6 +202,34 @@ describe('supply_items', () => {
     assert.equal(item.totalPledgedQty, 3);
   });
 
+  it('★ 缺少總量欄位的品項（例如從 Firebase console 建立）也能正常計入申請與捐贈', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), 'supply_items/tent'), {
+        name: '帳篷',
+        unit: '頂',
+        category: '避難裝備',
+        inventoryQty: 20,
+      });
+    });
+
+    await assertSucceeds(countBatch(dbFor(BOB), BOB, {
+      exchangeId: '11111111111111111111111111111111',
+      action: 'request',
+      itemId: 'tent',
+      quantity: 4,
+    }).commit());
+    await assertSucceeds(countBatch(dbFor(BOB), BOB, {
+      exchangeId: '22222222222222222222222222222222',
+      action: 'offer',
+      itemId: 'tent',
+      quantity: 2,
+    }).commit());
+
+    const tent = await readBypassingRules('supply_items/tent');
+    assert.equal(tent.totalRequestedQty, 4);
+    assert.equal(tent.totalPledgedQty, 2);
+  });
+
   it('★ 沒有 supply_counted 標記不能直接加總量', async () => {
     await assertFails(
       updateDoc(doc(dbFor(BOB), 'supply_items/water'), { totalRequestedQty: increment(5) }),
@@ -217,12 +246,36 @@ describe('supply_items', () => {
     await assertFails(countBatch(anonDb(), BOB).commit());
   });
 
-  // 線上規則：庫存與總量的校正不開放給客戶端，Administrator 也一樣。
-  it('★ 客戶端不能改庫存，也不能不帶標記直接改總量，Administrator 也一樣', async () => {
-    for (const uid of [BOB, ADMIN]) {
-      await assertFails(updateDoc(doc(dbFor(uid), 'supply_items/water'), { inventoryQty: 480 }));
-      await assertFails(updateDoc(doc(dbFor(uid), 'supply_items/water'), { totalRequestedQty: 3 }));
-    }
+  // 庫存不開放給客戶端（含 Administrator）；總量一般帳號不能直接改，Administrator 可校正成非負整數。
+  it('★ 客戶端不能改庫存；一般帳號不能直接改總量，Administrator 可以校正兩個總量', async () => {
+    await assertFails(updateDoc(doc(dbFor(BOB), 'supply_items/water'), { inventoryQty: 480 }));
+    await assertFails(updateDoc(doc(dbFor(BOB), 'supply_items/water'), { totalRequestedQty: 3 }));
+    await assertFails(updateDoc(doc(dbFor(BOB), 'supply_items/water'), { totalPledgedQty: 2 }));
+
+    await assertFails(updateDoc(doc(dbFor(ADMIN), 'supply_items/water'), { inventoryQty: 480 }));
+    await assertSucceeds(updateDoc(doc(dbFor(ADMIN), 'supply_items/water'), { totalRequestedQty: 12 }));
+    await assertSucceeds(updateDoc(doc(dbFor(ADMIN), 'supply_items/water'), { totalPledgedQty: 4 }));
+    await assertSucceeds(updateDoc(doc(dbFor(ADMIN), 'supply_items/water'), {
+      totalRequestedQty: 0,
+      totalPledgedQty: 0,
+    }));
+    const item = await readBypassingRules('supply_items/water');
+    assert.equal(item.totalRequestedQty, 0);
+    assert.equal(item.totalPledgedQty, 0);
+  });
+
+  it('★ Administrator 校正總量時，負數、非整數或夾帶其他欄位一律被擋', async () => {
+    const ref = doc(dbFor(ADMIN), 'supply_items/water');
+    await assertFails(updateDoc(ref, { totalRequestedQty: -1 }));
+    await assertFails(updateDoc(ref, { totalPledgedQty: -1 }));
+    await assertFails(updateDoc(ref, { totalRequestedQty: 1.5 }));
+    await assertFails(updateDoc(ref, { totalPledgedQty: 1.5 }));
+    await assertFails(updateDoc(ref, { totalRequestedQty: 10, inventoryQty: 480 }));
+    await assertFails(updateDoc(ref, { totalRequestedQty: 10, name: '改名' }));
+    await assertFails(updateDoc(ref, {
+      totalRequestedQty: 10,
+      lastExchangeId: '0123456789abcdef0123456789abcdef',
+    }));
   });
 
   it('不可竄改 name', async () => {
@@ -527,6 +580,20 @@ describe('supply_counted（每筆物資申請／捐贈只計入總量一次）',
     await assertFails(countBatch(dbFor(BOB), BOB, { marker: { countedBy: ALICE } }).commit());
     await assertFails(countBatch(dbFor(BOB), BOB, { marker: { countedAt: Timestamp.now() } }).commit());
     await assertFails(countBatch(dbFor(BOB), BOB, { marker: { userName: 'Bob' } }).commit());
+  });
+
+  it('★ 單筆數量上限 9999：9999 成功，10000 被擋', async () => {
+    await assertSucceeds(countBatch(dbFor(BOB), BOB, {
+      exchangeId: '11111111111111111111111111111111',
+      quantity: 9999,
+    }).commit());
+    assert.equal((await waterTotals()).totalRequestedQty, 9999);
+
+    await assertFails(countBatch(dbFor(BOB), BOB, {
+      exchangeId: '22222222222222222222222222222222',
+      quantity: 10000,
+    }).commit());
+    assert.equal((await waterTotals()).totalRequestedQty, 9999);
   });
 
   it('只有 Administrator 讀得到、刪得掉；建立後任何人都不能改', async () => {
