@@ -223,7 +223,7 @@ ciphertext ‖ tag = AES-256-GCM(key, nonce, plaintext（320 bytes）, aad)
 
 ### 9.3 `mesh_backfills/{reporterHandle}`（新增）
 
-管理後台處理過哪些 `mesh_reports`，以及結果。只有 Administrator 能讀寫。
+管理後台處理過哪些 `mesh_reports`，以及結果。只有 Administrator 能讀寫，而且要在回填閘門內（第 9.4 節）；這是稽核紀錄，客戶端沒有人能刪，Administrator 也不行。
 
 | 欄位 | 型別 | 說明 |
 |---|---|---|
@@ -237,9 +237,14 @@ ciphertext ‖ tag = AES-256-GCM(key, nonce, plaintext（320 bytes）, aad)
 
 - **長度上限**：本人寫入與 Administrator 寫入都檢查第 6 節的上限（`name`、`area`；`phone`、`medicalInfo`、`emergencyContactName`、`emergencyContactPhone`、`emergencyContactRelation`、`surveySensitive.notes`）。
 - **Administrator 寫入**（回填）：
-  - `health_reports/{docId}`：`allow create, update: if isAdmin() && request.resource.data.reporterId == docId && 欄位與 survey 的檢查同本人寫入`。
-  - `health_report_sensitive/{uid}`：`allow create, update: if isAdmin() && request.resource.data.reporterId == uid && 欄位與 surveySensitive 的檢查同本人寫入`。
+  - `health_reports/{docId}`：`allow create, update: if isAdmin() && envelopeTriplet(docId, …) && request.resource.data.reporterId == docId && 欄位與 survey 的檢查同本人寫入`。
+  - `health_report_sensitive/{uid}`：同上，`reporterId == uid`，欄位與 surveySensitive 的檢查同本人寫入。
+  - `health_reports` 的任務欄位另有 `envelopeTaskSync`：已回填的那份回報，可把 `taskStatus`／`helperId`／`acceptedAt`／`doneAt` 改成等於 `task/current`。
   - 不開放 Administrator 讀 `health_report_sensitive`：回填用不到，Administrator 要看的內容已在 Admin Envelope 裡。
+- **回填閘門**（管理端加上、已部署的規則）：上面的寫入與 `mesh_backfills` 都要在 `admin_deployment_policies/production-envelope` 開出的範圍內，這份文件由專案管理者在 console 建立，客戶端不能寫：
+  - 一位 Administrator（`adminUid`）、一位 Reporter（`reporterUid`，不能是 Administrator 自己）與他的 Handle（`reporterHandle`），`keyId` 1；`issuedAt` 到 `expiresAt` 最長 60 分鐘；`mesh_reports/{handle}` 的 `reportTime` 不早於 `minimumReportTime`。
+  - `health_reports`、`health_report_sensitive`、`mesh_backfills`（`outcome` 為 `backfilled`）三份同一個 batch 寫入：`id` 是新的 UUID v4、`mesh_backfills.reportTime` 等於 `mesh_reports` 的、`processedAt` 是伺服器時間；同一份回報不能回填兩次。
+  - 沒有回填的處理結果（`backend_newer` 等）只寫 `mesh_backfills`，`uid` 是 null 或閘門的 Reporter。
 - 規則檔開頭「Administrator 讀不到 Sensitive Tier」的說明要改寫：規則仍不給 Administrator 讀這份文件，但他經由 Admin Envelope 讀得到同樣的內容（ADR-0005）。
 
 ## 10. 管理後台：驗證、解密、回填
@@ -330,7 +335,8 @@ App 內：個人檔案與健康回報頁說明「你的聯絡與醫療資訊會�
 |---|---|---|
 | 回填要有 Administrator 開著後台 | 整段期間都沒有網路的 Reporter，網路上的 Rescuer 要等回填才看得到；本人連回網路就自己上傳 | 伺服器端處理（需 Blaze 方案） |
 | 私鑰外洩 | 所有仍在手機暫存或 `mesh_reports` 裡、用它加密的 Admin Envelope 都解得開，沒有前向保密 | 換 keyId、災後清空 `mesh_reports` |
-| Administrator 能寫任何人的 `health_reports` | 規則無法確認寫入內容來自 Admin Envelope；`mesh_backfills` 的稽核紀錄靠後台自律 | 伺服器端回填 |
+| Administrator 在回填閘門內能寫那位 Reporter 的 `health_reports` | 規則無法確認寫入內容來自 Admin Envelope；閘門把範圍限制在專案管理者開出的一位 Reporter、一個 Handle、最長 60 分鐘（第 9.4 節），`mesh_backfills` 不能刪 | 伺服器端回填 |
+| 回填一次只開給一位 Reporter | 第 10 節「監聽所有 `mesh_reports`」在閘門下做不到：每位 Reporter 都要專案管理者在 console 開一次 `production-envelope` | 伺服器端回填 |
 | 未登記 Handle 的 Reporter 無法回填 | `unregistered`；本人連回網路時會自己上傳（第 7.3 節） | — |
 | 頻寬約加倍 | 每份 Health Report 補齊後 512 bytes | 由實驗量測（ADR-0015） |
 | 既有的長資料被截斷 | 截斷後的值寫進 mesh 與後端 | 使用者編輯個人檔案時縮短 |
@@ -373,7 +379,8 @@ App 內：個人檔案與健康回報頁說明「你的聯絡與醫療資訊會�
 - `task/current`：狀態機、冒名、搶別人進行中的任務都被擋；只有 Administrator 讀得到。
 - `acceptedAt`／`doneAt`（`task/current` 與 `health_reports`）：晚於伺服器時間加 10 分鐘、`doneAt` 早於 `acceptedAt`、完成時改動 `acceptedAt`、放棄時沒清掉、接下時沒帶時間都被擋；離線時按下、幾小時後才送到的時間允許；補寫的步驟（接下再完成、放棄）依序允許。
 - `health_reports`／`health_report_sensitive`：超過上限被擋；Administrator 寫入時 `reporterId` 不等於文件 ID 被擋；Administrator 仍讀不到 `health_report_sensitive`。
-- `mesh_backfills`：只有 Administrator 能讀寫。
+- 回填閘門：沒有閘門、閘門關閉或過期、範圍超過 60 分鐘、Administrator 或 Reporter 或 Handle 不符、`reportTime` 早於 `minimumReportTime` 都被擋；Administrator 不能回填自己；三份文件缺一被擋；同一份回報不能回填兩次，`id` 要是新的 UUID v4；任務欄位只能同步成 `task/current`。
+- `mesh_backfills`：只有 Administrator 能讀寫，沒有人能刪；沒有回填的結果 `uid` 只能是 null 或閘門的 Reporter。
 
 **實機驗收**（A 無網路的 Reporter、B 無網路的 relay、C 有網路的 Gateway、D 有網路但不在 mesh 範圍內的 Rescuer、管理後台）
 

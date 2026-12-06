@@ -495,12 +495,13 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 - **`schemaVersion` 3（有 Admin Envelope）**：**改以解出的 `uid` 為準**。已回填（`backfilled` 或 `backend_newer`）的回報直接以 `health_reports/{uid}` 為單一來源；未回填（如 `unregistered`）時仍以 `uid` 與 `health_reports` 對應，取時間較新的一份。
 - **`schemaVersion` 2 舊文件（或 `no_key`／`no_account`／`bad_envelope` 等未解出 `uid` 的文件）**：沿用 `installations` collection group 查詢（`where reporterHandle == handle`，需於 console 建立 `installations.reporterHandle` 的 collection group 單一欄位索引），從路徑上層取出 `uid`。多個 `uid` 宣稱同一個 Handle 時以 `registeredAt` 最新且 `signingPublicKey` 與 `rawPacket` 相符者為準；都找不到時當作匿名回報計算。
 - **Reporter 連回網路會自己上傳**：回填之後，Reporter 連回網路時照常寫入同一份 `health_reports/{uid}` 與 `health_report_sensitive/{uid}`，內容與回填相同，`reportTime` 多了毫秒。本人的寫入若先到，回填時記為 `backend_newer`（8.5 步驟 5）。兩種順序都不會多出文件。
+- **回填閘門**：回填的寫入都要在專案管理者開出的 `admin_deployment_policies/production-envelope` 範圍內（一位 Administrator、一位 Reporter 與他的 Handle、最長 60 分鐘），規則見 ADMIN_ENVELOPE_V1.md 第 9.4 節。
 - 比較兩份回報時間時，`health_reports.reportTime` 是 ISO-8601 字串、`mesh_reports.reportTime` 是 Timestamp，先轉成 UTC 時間點再比。兩邊的 `lat`／`lng`（四捨五入到 1e-7 度）、`reportTime`（比到秒）、`status` 與 `sos` 都相同時，是同一份 Health Report，App 的 Mutual-aid Task 也這樣合併（ADR-0010）。
 
 ### 8.7 信任程度、刪除與計數限制
 
 - **信任程度**：`mesh_reports` 本身仍**未經伺服器驗簽**，任何登入帳號都能寫入假資料或用「安全」蓋掉真的 SOS，異常時可用 `gatewayUid` 追查寫入者。回填流程透過步驟 3–4 的登記核對與 Ed25519 驗簽，確保未簽章或冒充他人 `uid` 的資料寫不進 `health_reports` 與 `health_report_sensitive`。
-- **刪除**：App 不會刪除任何 `mesh_reports`、`task/current` 或 `mesh_backfills`。災害結束後由 Administrator 一併清空（規則只允許 Administrator 刪除）。
+- **刪除**：App 不會刪除任何 `mesh_reports`、`task/current` 或 `mesh_backfills`。災害結束後由 Administrator 清空 `mesh_reports` 與 `task/current`（規則只允許 Administrator 刪除）；`mesh_backfills` 是稽核紀錄，規則不讓任何客戶端刪除，要由專案管理者在 console 清除。
 - **計數限制**：一個 Handle 代表一次 App 安裝，不是一個人。共用手機的人會算成一人，沒有手機的人不會出現，重裝 App 的人會算成兩人。座標是精確位置，可直接對應到村里與收容所。沒有 Administrator 開著後台時不會回填：整段期間都沒有網路的 Reporter，網路上的 Rescuer 要等到有人處理（ADR-0015）；Reporter 連回網路後會自己上傳。
 
 ## 9. 已知限制
@@ -510,7 +511,7 @@ Administrator 開著管理後台並載入私鑰後，監聽 `mesh_reports` 中 `
 | 伺服器端不驗簽 | 任何人可寫假的 `mesh_reports` 或用「安全」蓋掉真的 SOS；回填會在後台驗簽擋下冒充寫入 `health_reports`，但擋不住假的 `mesh_reports` | 伺服器端驗簽（需 Blaze 方案／Cloud Functions，ADR-0009） |
 | 回填要有 Administrator 開著後台 | 整段期間都沒有網路的 Reporter，網路上的 Rescuer 要等管理後台回填才看得到；本人連回網路就自己上傳 | 伺服器端處理（需 Blaze 方案，ADR-0015） |
 | 私鑰外洩 | 所有仍在手機暫存或 `mesh_reports` 裡、用該私鑰加密的 Admin Envelope 都解得開，沒有前向保密 | 換 `keyId` 發新版 App、災後清空 `mesh_reports`（ADR-0015） |
-| Administrator 能寫任何人的 `health_reports`／`health_report_sensitive` | 規則無法確認寫入內容確實來自 Admin Envelope；`mesh_backfills` 的稽核紀錄靠後台自律 | 伺服器端回填（ADR-0015） |
+| Administrator 在回填閘門內能寫那位 Reporter 的 `health_reports`／`health_report_sensitive` | 規則無法確認寫入內容確實來自 Admin Envelope；閘門把範圍限制在專案管理者開出的一位 Reporter、一個 Handle、最長 60 分鐘，`mesh_backfills` 不能刪；每位 Reporter 都要另開一次閘門 | 伺服器端回填（ADR-0015） |
 | 未登記 Handle 的 Reporter 無法回填 | 後台記為 `unregistered`；本人連回網路時會自己上傳（ADMIN_ENVELOPE_V1.md 第 7.3 節） | — |
 | 頻寬約加倍 | 每份 Health Report 補齊後從 256 變 512 bytes | 由實驗量測（ADR-0015） |
 | 既有的長資料被截斷 | 超過 UTF-8 上限的個人檔案／補充說明在字元邊界截斷後寫進 mesh 與後端 | 使用者編輯個人檔案時縮短（ADR-0015） |

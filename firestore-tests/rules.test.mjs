@@ -36,7 +36,9 @@
 //   issue #166
 //   - health_reports／health_report_sensitive：開放 Administrator 回填寫入（reporterId == 文件 ID、
 //     欄位與長度上限檢查同本人寫入）；Administrator 仍然讀不到 health_report_sensitive。
-//   - mesh_backfills：管理後台回填處理紀錄，只有 Administrator 能讀寫。
+//     線上規則：要在回填閘門（admin_deployment_policies/production-envelope）內，與 mesh_backfills
+//     同一個 batch 寫入三份。
+//   - mesh_backfills：管理後台回填處理紀錄，只有 Administrator 能讀寫，沒有人能刪。
 //
 //   issue #135
 //   - admin_notices：Administrator 簽好章的 Admin Notice，所有登入帳號都讀得到，建立後不能修改或刪除
@@ -152,6 +154,54 @@ const readBypassingRules = async (path) => {
     data = (await getDoc(doc(ctx.firestore(), path))).data();
   });
   return data;
+};
+
+// 管理端的 Admin Envelope 回填閘門（線上規則的 envelopeGate／envelopeScope）：
+// admin_deployment_policies/production-envelope 同一時間只開給一位 Administrator、一位 Reporter 與他的
+// Handle，最長 60 分鐘，只回填 minimumReportTime 之後的 mesh_reports。閘門文件只能從後台寫入，
+// 測試繞過規則鋪底，連同閘門檢查的 mesh_reports/{handle}（schemaVersion、reporterHandle、reportTime）。
+// 回傳那份 mesh 回報的 reportTime：mesh_backfills 的 reportTime 必須與它相同。
+const GATE_HANDLE = 'a1b2c3d4e5f6';
+const tsMinutesAgo = (m) => Timestamp.fromMillis(Math.floor((Date.now() - m * 60_000) / 1000) * 1000);
+const openEnvelopeGate = async (reporterUid, { handle = GATE_HANDLE, reportTime = tsMinutesAgo(5), ...gate } = {}) => {
+  const now = Date.now();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'admin_deployment_policies/production-envelope'), {
+      schemaVersion: 3,
+      enabled: true,
+      adminUid: ADMIN,
+      reporterUid,
+      reporterHandle: handle,
+      approvalId: 'prod-envelope-test-rules-unit-test',
+      issuedAt: Timestamp.fromMillis(now - 60_000),
+      expiresAt: Timestamp.fromMillis(now + 30 * 60_000),
+      minimumReportTime: Timestamp.fromMillis(now - 60 * 60_000),
+      keyId: 1,
+      ...gate,
+    });
+    await setDoc(doc(db, `mesh_reports/${handle}`), { schemaVersion: 3, reporterHandle: handle, reportTime });
+  });
+  return reportTime;
+};
+
+// 管理後台回填（MESH_GATEWAY.md 8.5 步驟 5、6）：health_reports、health_report_sensitive 與
+// mesh_backfills 在同一個 batch 寫入，閘門以 getAfter 檢查三份一致。省略 detail／sensitive 時只寫
+// mesh_backfills（沒有回填的處理結果）。
+const adminBackfill = (uid, { reportTime, handle = GATE_HANDLE, detail, sensitive, audit = {} }) => {
+  const db = dbFor(ADMIN);
+  const batch = writeBatch(db);
+  if (detail) batch.set(doc(db, `health_reports/${uid}`), detail);
+  if (sensitive) batch.set(doc(db, `health_report_sensitive/${uid}`), sensitive);
+  batch.set(doc(db, `mesh_backfills/${handle}`), {
+    reportTime,
+    outcome: 'backfilled',
+    uid,
+    processedAt: serverTimestamp(),
+    processedBy: ADMIN,
+    ...audit,
+  });
+  return batch.commit();
 };
 
 // supply_items 的需求／捐贈總量只能隨 supply_counted 標記一起加（docs/MESH_SUPPLY_PACKETS.md）。
@@ -611,28 +661,28 @@ describe('supply_counted（每筆物資申請／捐贈只計入總量一次）',
 // ADR-0005：Health Report 在後端分成兩份文件。
 //   health_reports/{uid}            Detail Tier：任何登入帳號都能讀
 //   health_report_sensitive/{uid}   Sensitive Tier：本人，或正接著這筆任務的 Verified Rescuer
+const detailTier = (uid, extra = {}) => ({
+  id: `report-${uid}`,
+  reporterId: uid,
+  name: 'Someone',
+  area: '台北市中正區',
+  status: '重傷',
+  description: '骨折',
+  lat: 25.0,
+  lng: 121.5,
+  reportTime: '2026-10-12T10:00:00.000Z',
+  ...extra,
+});
+const sensitiveTier = (uid) => ({
+  reporterId: uid,
+  phone: '0912345678',
+  bloodType: 'O',
+  medicalInfo: '盤尼西林過敏',
+  emergencyContactName: '王大明',
+  emergencyContactPhone: '0987654321',
+  emergencyContactRelation: '父親',
+});
 describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', () => {
-  const detailTier = (uid, extra = {}) => ({
-    id: `report-${uid}`,
-    reporterId: uid,
-    name: 'Someone',
-    area: '台北市中正區',
-    status: '重傷',
-    description: '骨折',
-    lat: 25.0,
-    lng: 121.5,
-    reportTime: '2026-10-12T10:00:00.000Z',
-    ...extra,
-  });
-  const sensitiveTier = (uid) => ({
-    reporterId: uid,
-    phone: '0912345678',
-    bloodType: 'O',
-    medicalInfo: '盤尼西林過敏',
-    emergencyContactName: '王大明',
-    emergencyContactPhone: '0987654321',
-    emergencyContactRelation: '父親',
-  });
   const seed = async (uid, extra = {}) => {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       await setDoc(doc(ctx.firestore(), `health_reports/${uid}`), detailTier(uid, extra));
@@ -1027,8 +1077,9 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
     });
   });
 
-  // ADR-0015 / #166：管理後台回填。Administrator 解開 Admin Envelope 後整份寫入
-  // health_reports/{uid} 與 health_report_sensitive/{uid}，但仍不能讀取 health_report_sensitive。
+  // ADR-0015 / #166：管理後台回填。Administrator 解開 Admin Envelope 後，在管理端的回填閘門
+  // （openEnvelopeGate）範圍內，把 health_reports/{uid}、health_report_sensitive/{uid} 與
+  // mesh_backfills/{handle} 同一個 batch 整份寫入；仍不能讀取 health_report_sensitive。
   describe('管理後台回填：Administrator 寫入 Detail／Sensitive Tier（#166、ADR-0015）', () => {
     const cjkBytes = (n) => '中'.repeat(Math.floor(n / 3)) + 'a'.repeat(n % 3);
     const detailSurvey = {
@@ -1043,100 +1094,117 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
       selfVulnerable: ['慢性病患'],
       notes: '三樓樓梯受損，請由後門進入',
     };
+    // 一次回填：每次都是新的 Health Report id（UUID v4），detail／sensitive 覆寫部分欄位。
+    const backfill = (uid, reportTime, { detail = {}, sensitive = {} } = {}) =>
+      adminBackfill(uid, {
+        reportTime,
+        detail: detailTier(uid, { id: crypto.randomUUID(), ...detail }),
+        sensitive: { ...sensitiveTier(uid), ...sensitive },
+      });
 
-    it('★ Administrator 可以以合法欄位建立與更新 health_reports（含 survey、sos、taskStatus／helperId、acceptedAt／doneAt）', async () => {
-      const ref = doc(dbFor(ADMIN), `health_reports/${BOB}`);
-      await assertSucceeds(setDoc(ref, detailTier(BOB, {
-        sos: true,
-        survey: detailSurvey,
-        taskStatus: 'accepted',
-        helperId: RESCUER,
-        acceptedAt: Timestamp.fromMillis(Date.now() - 3_600_000),
-        doneAt: null,
-      })));
-      await assertSucceeds(setDoc(ref, detailTier(BOB, {
-        status: '輕傷',
-        sos: false,
-        description: '擦傷',
-        survey: detailSurvey,
-        taskStatus: 'waiting',
-        helperId: null,
-        acceptedAt: null,
-        doneAt: null,
-      })));
+    it('★ Administrator 可以在閘門內以合法欄位建立與更新 health_reports（含 survey、sos、taskStatus／helperId、acceptedAt／doneAt）', async () => {
+      let reportTime = await openEnvelopeGate(BOB);
+      await assertSucceeds(backfill(BOB, reportTime, {
+        detail: {
+          sos: true,
+          survey: detailSurvey,
+          taskStatus: 'accepted',
+          helperId: RESCUER,
+          acceptedAt: tsMinutesAgo(60),
+          doneAt: null,
+        },
+      }));
+      // 同一個 Handle 較新的回報
+      reportTime = await openEnvelopeGate(BOB, { reportTime: tsMinutesAgo(1) });
+      await assertSucceeds(backfill(BOB, reportTime, {
+        detail: {
+          status: '輕傷',
+          sos: false,
+          description: '擦傷',
+          survey: detailSurvey,
+          taskStatus: 'waiting',
+          helperId: null,
+          acceptedAt: null,
+          doneAt: null,
+        },
+      }));
     });
 
     it('★ 回填帶入的 acceptedAt／doneAt 必須是 timestamp 或 null（#176）', async () => {
-      const ref = doc(dbFor(ADMIN), `health_reports/${BOB}`);
-      await assertFails(setDoc(ref, detailTier(BOB, {
-        taskStatus: 'accepted', helperId: RESCUER, acceptedAt: new Date().toISOString(),
-      })));
-      await assertFails(setDoc(ref, detailTier(BOB, {
-        taskStatus: 'done', helperId: RESCUER, acceptedAt: Timestamp.now(), doneAt: Date.now(),
-      })));
+      const reportTime = await openEnvelopeGate(BOB);
+      await assertFails(backfill(BOB, reportTime, {
+        detail: { taskStatus: 'accepted', helperId: RESCUER, acceptedAt: new Date().toISOString() },
+      }));
+      await assertFails(backfill(BOB, reportTime, {
+        detail: { taskStatus: 'done', helperId: RESCUER, acceptedAt: Timestamp.now(), doneAt: Date.now() },
+      }));
+      await assertSucceeds(backfill(BOB, reportTime, {
+        detail: { taskStatus: 'done', helperId: RESCUER, acceptedAt: tsMinutesAgo(3), doneAt: tsMinutesAgo(2) },
+      }));
     });
 
-    it('★ Administrator 可以以合法欄位建立與更新 health_report_sensitive（含 surveySensitive）', async () => {
-      const ref = doc(dbFor(ADMIN), `health_report_sensitive/${BOB}`);
-      await assertSucceeds(setDoc(ref, {
-        ...sensitiveTier(BOB),
-        bloodType: 'O 型',
-        surveySensitive: sensitiveSurvey,
+    it('★ Administrator 可以在閘門內以合法欄位建立與更新 health_report_sensitive（含 surveySensitive）', async () => {
+      let reportTime = await openEnvelopeGate(BOB);
+      await assertSucceeds(backfill(BOB, reportTime, {
+        sensitive: { bloodType: 'O 型', surveySensitive: sensitiveSurvey },
       }));
-      await assertSucceeds(setDoc(ref, {
-        ...sensitiveTier(BOB),
-        phone: '0911222333',
-        bloodType: 'AB 型',
-        surveySensitive: { vulnerable: [], selfVulnerable: [], notes: null },
+      reportTime = await openEnvelopeGate(BOB, { reportTime: tsMinutesAgo(1) });
+      await assertSucceeds(backfill(BOB, reportTime, {
+        sensitive: {
+          phone: '0911222333',
+          bloodType: 'AB 型',
+          surveySensitive: { vulnerable: [], selfVulnerable: [], notes: null },
+        },
       }));
     });
 
     it('★ reporterId 與文件 ID 不符被擋（兩份文件、create 與 update）', async () => {
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_reports/${BOB}`), detailTier(ALICE)));
       await assertFails(setDoc(doc(dbFor(ADMIN), 'health_reports/random-id'), detailTier(ALICE)));
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_report_sensitive/${BOB}`), sensitiveTier(ALICE)));
       await assertFails(setDoc(doc(dbFor(ADMIN), 'health_report_sensitive/random-id'), sensitiveTier(ALICE)));
 
-      await seed(ALICE);
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_reports/${ALICE}`), detailTier(BOB)));
-      await assertFails(updateDoc(doc(dbFor(ADMIN), `health_reports/${ALICE}`), { reporterId: BOB }));
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_report_sensitive/${ALICE}`), sensitiveTier(BOB)));
-      await assertFails(updateDoc(doc(dbFor(ADMIN), `health_report_sensitive/${ALICE}`), { reporterId: BOB }));
+      let reportTime = await openEnvelopeGate(BOB);
+      await assertFails(backfill(BOB, reportTime, { detail: { reporterId: ALICE } }));
+      await assertFails(backfill(BOB, reportTime, { sensitive: { reporterId: ALICE } }));
+      await assertSucceeds(backfill(BOB, reportTime));
+
+      reportTime = await openEnvelopeGate(BOB, { reportTime: tsMinutesAgo(1) });
+      await assertFails(backfill(BOB, reportTime, { detail: { reporterId: ALICE } }));
+      await assertFails(backfill(BOB, reportTime, { sensitive: { reporterId: ALICE } }));
     });
 
     it('★ 夾帶非法欄位、非法 survey／surveySensitive 或非布林 sos 被擋', async () => {
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_reports/${BOB}`), {
-        ...detailTier(BOB),
-        phone: '0912345678',
-      }));
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_reports/${BOB}`), detailTier(BOB, {
-        survey: { ...detailSurvey, vulnerable: ['長者'] },
-      })));
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_reports/${BOB}`), detailTier(BOB, {
-        survey: { ...detailSurvey, notes: '不該進 Detail Tier' },
-      })));
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_reports/${BOB}`), detailTier(BOB, {
-        sos: 'true',
-      })));
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_report_sensitive/${BOB}`), {
-        ...sensitiveTier(BOB),
-        idNumber: 'A123456789',
-      }));
-      await assertFails(setDoc(doc(dbFor(ADMIN), `health_report_sensitive/${BOB}`), {
-        ...sensitiveTier(BOB),
-        surveySensitive: { ...sensitiveSurvey, extra: 'x' },
+      const reportTime = await openEnvelopeGate(BOB);
+      await assertFails(backfill(BOB, reportTime, { detail: { phone: '0912345678' } }));
+      await assertFails(backfill(BOB, reportTime, { detail: { survey: { ...detailSurvey, vulnerable: ['長者'] } } }));
+      await assertFails(backfill(BOB, reportTime, { detail: { survey: { ...detailSurvey, notes: '不該進 Detail Tier' } } }));
+      await assertFails(backfill(BOB, reportTime, { detail: { sos: 'true' } }));
+      await assertFails(backfill(BOB, reportTime, { sensitive: { idNumber: 'A123456789' } }));
+      await assertFails(backfill(BOB, reportTime, { sensitive: { surveySensitive: { ...sensitiveSurvey, extra: 'x' } } }));
+      await assertSucceeds(backfill(BOB, reportTime, {
+        detail: { survey: detailSurvey },
+        sensitive: { surveySensitive: sensitiveSurvey },
       }));
     });
 
     it('★ 超過 UTF-8 位元組上限被擋（Detail Tier 與 Sensitive Tier 的 create 與 update）', async () => {
+      // 每次都開在同一個 Handle：閘門不讓同一份回報回填兩次，所以每次開閘門都要是這個 Handle
+      // 更新的一份回報（同一秒內連開會被當成同一份）。
+      let minutesAgo = 50;
+      const nextReport = (uid) => openEnvelopeGate(uid, { reportTime: tsMinutesAgo(minutesAgo--) });
+      const capped = async (uid, overLimit, atLimit) => {
+        let reportTime = await nextReport(uid);
+        for (const over of overLimit) await assertFails(backfill(uid, reportTime, over));
+        await assertSucceeds(backfill(uid, reportTime, atLimit));
+        reportTime = await nextReport(uid);
+        for (const over of overLimit) await assertFails(backfill(uid, reportTime, over));
+      };
+
       for (const [field, cap] of [['name', 18], ['area', 30]]) {
-        const uid = `uid-cap-detail-${field}`;
-        const ref = doc(dbFor(ADMIN), `health_reports/${uid}`);
-        await assertFails(setDoc(ref, detailTier(uid, { [field]: 'a'.repeat(cap + 1) })));
-        await assertFails(setDoc(ref, detailTier(uid, { [field]: cjkBytes(cap + 1) })));
-        await assertSucceeds(setDoc(ref, detailTier(uid, { [field]: cjkBytes(cap) })));
-        await assertFails(setDoc(ref, detailTier(uid, { [field]: 'a'.repeat(cap + 1) })));
-        await assertFails(setDoc(ref, detailTier(uid, { [field]: cjkBytes(cap + 1) })));
+        await capped(
+          `uid-cap-detail-${field}`,
+          [{ detail: { [field]: 'a'.repeat(cap + 1) } }, { detail: { [field]: cjkBytes(cap + 1) } }],
+          { detail: { [field]: cjkBytes(cap) } },
+        );
       }
 
       for (const [field, cap] of [
@@ -1146,39 +1214,36 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
         ['emergencyContactPhone', 16],
         ['emergencyContactRelation', 12],
       ]) {
-        const uid = `uid-cap-sensitive-${field}`;
-        const ref = doc(dbFor(ADMIN), `health_report_sensitive/${uid}`);
-        await assertFails(setDoc(ref, { ...sensitiveTier(uid), [field]: 'a'.repeat(cap + 1) }));
-        await assertFails(setDoc(ref, { ...sensitiveTier(uid), [field]: cjkBytes(cap + 1) }));
-        await assertSucceeds(setDoc(ref, { ...sensitiveTier(uid), [field]: cjkBytes(cap) }));
-        await assertFails(setDoc(ref, { ...sensitiveTier(uid), [field]: 'a'.repeat(cap + 1) }));
-        await assertFails(setDoc(ref, { ...sensitiveTier(uid), [field]: cjkBytes(cap + 1) }));
+        await capped(
+          `uid-cap-sensitive-${field}`,
+          [{ sensitive: { [field]: 'a'.repeat(cap + 1) } }, { sensitive: { [field]: cjkBytes(cap + 1) } }],
+          { sensitive: { [field]: cjkBytes(cap) } },
+        );
       }
 
-      const sensRef = doc(dbFor(ADMIN), `health_report_sensitive/${CAROL}`);
-      await assertFails(setDoc(sensRef, {
-        ...sensitiveTier(CAROL),
-        surveySensitive: { notes: 'a'.repeat(76) },
-      }));
-      await assertFails(setDoc(sensRef, {
-        ...sensitiveTier(CAROL),
-        surveySensitive: { notes: cjkBytes(76) },
-      }));
-      await assertSucceeds(setDoc(sensRef, {
-        ...sensitiveTier(CAROL),
-        surveySensitive: { notes: cjkBytes(75) },
-      }));
-      await assertFails(setDoc(sensRef, {
-        ...sensitiveTier(CAROL),
-        surveySensitive: { notes: cjkBytes(76) },
-      }));
+      await capped(
+        CAROL,
+        [
+          { sensitive: { surveySensitive: { notes: 'a'.repeat(76) } } },
+          { sensitive: { surveySensitive: { notes: cjkBytes(76) } } },
+        ],
+        { sensitive: { surveySensitive: { notes: cjkBytes(75) } } },
+      );
 
       // 回填是整份覆寫：既有文件含超長資料時，只改其他欄位而不截斷超長欄位也會被擋。
       await testEnv.withSecurityRulesDisabled(async (ctx) => {
         await setDoc(doc(ctx.firestore(), `health_reports/${ALICE}`), detailTier(ALICE, { name: 'a'.repeat(40) }));
       });
-      await assertFails(updateDoc(doc(dbFor(ADMIN), `health_reports/${ALICE}`), { status: '輕傷' }));
-      await assertSucceeds(setDoc(doc(dbFor(ADMIN), `health_reports/${ALICE}`), detailTier(ALICE, { name: '陳小明' })));
+      const reportTime = await nextReport(ALICE);
+      const db = dbFor(ADMIN);
+      const partial = writeBatch(db);
+      partial.update(doc(db, `health_reports/${ALICE}`), { status: '輕傷', id: crypto.randomUUID() });
+      partial.set(doc(db, `health_report_sensitive/${ALICE}`), sensitiveTier(ALICE));
+      partial.set(doc(db, `mesh_backfills/${GATE_HANDLE}`), {
+        reportTime, outcome: 'backfilled', uid: ALICE, processedAt: serverTimestamp(), processedBy: ADMIN,
+      });
+      await assertFails(partial.commit());
+      await assertSucceeds(backfill(ALICE, reportTime, { detail: { name: '陳小明' } }));
     });
 
     it('★ 非 Administrator（一般帳號、Verified Rescuer、未登入）不能寫別人的文件', async () => {
@@ -1194,8 +1259,8 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
     });
 
     it('★ Administrator 仍然讀不到 health_report_sensitive，也不能刪除這兩份文件', async () => {
-      await assertSucceeds(setDoc(doc(dbFor(ADMIN), `health_reports/${BOB}`), detailTier(BOB)));
-      await assertSucceeds(setDoc(doc(dbFor(ADMIN), `health_report_sensitive/${BOB}`), sensitiveTier(BOB)));
+      const reportTime = await openEnvelopeGate(BOB);
+      await assertSucceeds(backfill(BOB, reportTime));
 
       await assertFails(sensitiveOf(ADMIN, BOB));
       await assertFails(getDocs(collection(dbFor(ADMIN), 'health_report_sensitive')));
@@ -1204,23 +1269,114 @@ describe('health_reports／health_report_sensitive 分層揭露（ADR-0005）', 
     });
 
     it('★ 實際流程：Administrator 回填並帶入 task/current 的進度後，Rescuer 與接下任務的 Verified Rescuer 照常讀得到', async () => {
-      const db = dbFor(ADMIN);
-      const batch = writeBatch(db);
-      batch.set(doc(db, `health_reports/${BOB}`), detailTier(BOB, {
-        sos: true,
-        survey: detailSurvey,
-        taskStatus: 'accepted',
-        helperId: RESCUER,
+      const reportTime = await openEnvelopeGate(BOB);
+      await assertSucceeds(backfill(BOB, reportTime, {
+        detail: { sos: true, survey: detailSurvey, taskStatus: 'accepted', helperId: RESCUER },
+        sensitive: { surveySensitive: sensitiveSurvey },
       }));
-      batch.set(doc(db, `health_report_sensitive/${BOB}`), {
-        ...sensitiveTier(BOB),
-        surveySensitive: sensitiveSurvey,
-      });
-      await assertSucceeds(batch.commit());
 
       await assertSucceeds(getDoc(doc(dbFor(CAROL), `health_reports/${BOB}`)));
       await assertFails(sensitiveOf(CAROL, BOB));
       await assertSucceeds(sensitiveOf(RESCUER, BOB));
+    });
+
+    // 管理端的回填閘門（線上規則的 envelopeGate／envelopeScope／envelopeTriplet）。
+    describe('回填閘門（admin_deployment_policies/production-envelope）', () => {
+      it('★ 沒有閘門時，Administrator 也不能回填', async () => {
+        await assertFails(backfill(BOB, tsMinutesAgo(5)));
+      });
+
+      it('★ 閘門關閉、過期、還沒開始、超過 60 分鐘，或對象、核准編號、keyId 不符時被擋', async () => {
+        const now = Date.now();
+        const at = (minutes) => Timestamp.fromMillis(now + minutes * 60_000);
+        const closed = [
+          { enabled: false },
+          { schemaVersion: 2 },
+          { adminUid: CAROL },
+          { reporterUid: CAROL },
+          { reporterHandle: 'ffffffffffff' },
+          { approvalId: 'prod-notice-not-for-envelope' },
+          { keyId: 2 },
+          { issuedAt: at(-90), expiresAt: at(-30) },
+          { issuedAt: at(5), expiresAt: at(30) },
+          { issuedAt: at(-1), expiresAt: at(61) },
+          // mesh 回報早於閘門允許的最早回報時間
+          { minimumReportTime: at(-1) },
+        ];
+        for (const gate of closed) {
+          const reportTime = await openEnvelopeGate(BOB, gate);
+          try {
+            await assertFails(backfill(BOB, reportTime));
+          } catch (e) {
+            throw new Error(`閘門 ${JSON.stringify(gate)} 應該擋下回填：${e.message}`);
+          }
+        }
+        await assertSucceeds(backfill(BOB, await openEnvelopeGate(BOB)));
+      });
+
+      it('★ Administrator 不能回填自己的帳號', async () => {
+        const reportTime = await openEnvelopeGate(ADMIN);
+        await assertFails(backfill(ADMIN, reportTime));
+      });
+
+      it('★ 三份文件要在同一個 batch 寫齊，mesh_backfills 要對得上這份 mesh 回報', async () => {
+        const reportTime = await openEnvelopeGate(BOB);
+        const detail = detailTier(BOB, { id: crypto.randomUUID() });
+        const sensitive = sensitiveTier(BOB);
+        await assertFails(setDoc(doc(dbFor(ADMIN), `health_reports/${BOB}`), detail));
+        await assertFails(setDoc(doc(dbFor(ADMIN), `health_report_sensitive/${BOB}`), sensitive));
+
+        const db = dbFor(ADMIN);
+        const withoutAudit = writeBatch(db);
+        withoutAudit.set(doc(db, `health_reports/${BOB}`), detail);
+        withoutAudit.set(doc(db, `health_report_sensitive/${BOB}`), sensitive);
+        await assertFails(withoutAudit.commit());
+
+        await assertFails(adminBackfill(BOB, { reportTime: tsMinutesAgo(4), detail, sensitive }));
+        await assertFails(adminBackfill(BOB, { reportTime, detail, sensitive, audit: { uid: CAROL } }));
+        await assertFails(adminBackfill(BOB, { reportTime, detail, sensitive, audit: { outcome: 'backend_newer' } }));
+        await assertSucceeds(adminBackfill(BOB, { reportTime, detail, sensitive }));
+      });
+
+      it('★ 同一份 mesh 回報回填過就不能再回填；Health Report id 必須是新的 UUID v4', async () => {
+        let reportTime = await openEnvelopeGate(BOB);
+        await assertFails(backfill(BOB, reportTime, { detail: { id: `report-${BOB}` } }));
+        await assertFails(backfill(BOB, reportTime, { detail: { id: crypto.randomUUID().toUpperCase() } }));
+        const id = crypto.randomUUID();
+        await assertSucceeds(backfill(BOB, reportTime, { detail: { id } }));
+        await assertFails(backfill(BOB, reportTime));
+
+        reportTime = await openEnvelopeGate(BOB, { reportTime: tsMinutesAgo(1) });
+        await assertFails(backfill(BOB, reportTime, { detail: { id } }));
+        await assertSucceeds(backfill(BOB, reportTime));
+      });
+
+      it('★ 回填之後，Administrator 可以把任務進度同步成 task/current 的那份（同一份回報）', async () => {
+        const reportTime = await openEnvelopeGate(BOB);
+        await assertSucceeds(backfill(BOB, reportTime, {
+          detail: { taskStatus: 'waiting', helperId: null, acceptedAt: null, doneAt: null },
+        }));
+        const acceptedAt = tsMinutesAgo(3);
+        const doneAt = tsMinutesAgo(2);
+        const seedTask = (taskReportTime) => testEnv.withSecurityRulesDisabled(async (ctx) => {
+          await setDoc(doc(ctx.firestore(), `mesh_reports/${GATE_HANDLE}/task/current`), {
+            taskStatus: 'done', helperId: RESCUER, reportTime: taskReportTime, updatedAt: Timestamp.now(), acceptedAt, doneAt,
+          });
+        });
+        const ref = doc(dbFor(ADMIN), `health_reports/${BOB}`);
+        const synced = { taskStatus: 'done', helperId: RESCUER, acceptedAt, doneAt };
+
+        // task/current 是較舊回報的進度
+        await seedTask(tsMinutesAgo(10));
+        await assertFails(updateDoc(ref, synced));
+
+        await seedTask(reportTime);
+        await assertFails(updateDoc(ref, { ...synced, helperId: CAROL }));
+        await assertFails(updateDoc(ref, { ...synced, doneAt: tsMinutesAgo(1) }));
+        await assertFails(updateDoc(ref, { ...synced, status: '安全' }));
+        await assertFails(updateDoc(doc(dbFor(CAROL), `health_reports/${BOB}`), synced));
+        await assertSucceeds(updateDoc(ref, synced));
+      });
     });
   });
 });
@@ -2032,14 +2188,17 @@ describe('mesh_reports（#111：Gateway 代傳的 Health Report，只給 Adminis
 });
 
 // mesh_backfills/{reporterHandle}（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.3）：
-// 管理後台處理過哪些 mesh_reports 以及結果，只有 Administrator 能讀寫。
+// 管理後台處理過哪些 mesh_reports 以及結果，只有 Administrator 能讀寫，在管理端的回填閘門內
+// （openEnvelopeGate）；稽核紀錄不能刪。
 describe('mesh_backfills（#166：管理後台回填紀錄，只有 Administrator 能讀寫）', () => {
-  const HANDLE = 'a1b2c3d4e5f6';
+  const HANDLE = GATE_HANDLE;
   const refOf = (db, handle = HANDLE) => doc(db, `mesh_backfills/${handle}`);
   const secondsAgo = (s) => Timestamp.fromMillis(Math.floor((Date.now() - s * 1000) / 1000) * 1000);
-  const backfill = (extra = {}) => ({
-    reportTime: secondsAgo(60),
-    outcome: 'backfilled',
+  // 閘門內這份 mesh 回報的處理結果。預設是沒有回填的結果，不必同時寫兩份回報文件。
+  const REPORT_TIME = secondsAgo(60);
+  const record = (extra = {}) => ({
+    reportTime: REPORT_TIME,
+    outcome: 'backend_newer',
     uid: ALICE,
     processedAt: serverTimestamp(),
     processedBy: ADMIN,
@@ -2050,7 +2209,7 @@ describe('mesh_backfills（#166：管理後台回填紀錄，只有 Administrato
   const seed = async (extra = {}) => {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       await setDoc(refOf(ctx.firestore()), {
-        ...backfill(extra),
+        ...record(extra),
         processedAt: Timestamp.now(),
       });
     });
@@ -2071,19 +2230,21 @@ describe('mesh_backfills（#166：管理後台回填紀錄，只有 Administrato
       }
     });
 
-    it('只有 Administrator 能刪', async () => {
+    it('★ 稽核紀錄沒有人能刪，Administrator 也不行', async () => {
       await seed();
-      for (const db of [dbFor(ALICE), dbFor(BOB), dbFor(RESCUER), anonDb()]) {
+      for (const db of [dbFor(ALICE), dbFor(BOB), dbFor(RESCUER), anonDb(), dbFor(ADMIN)]) {
         await assertFails(deleteDoc(refOf(db)));
       }
-      await assertSucceeds(deleteDoc(refOf(dbFor(ADMIN))));
     });
   });
 
   describe('建立與更新', () => {
+    beforeEach(async () => {
+      await openEnvelopeGate(ALICE, { reportTime: REPORT_TIME });
+    });
+
     it('★ Administrator 可以寫入所有合法 outcome（含 uid 為字串或 null）並更新同一份文件', async () => {
-      const cases = [
-        ['backfilled', ALICE],
+      const failures = [
         ['backend_newer', ALICE],
         ['no_key', null],
         ['no_account', null],
@@ -2091,60 +2252,84 @@ describe('mesh_backfills（#166：管理後台回填紀錄，只有 Administrato
         ['bad_signature', ALICE],
         ['bad_envelope', null],
       ];
-      for (const [outcome, uid] of cases) {
-        await assertSucceeds(write(backfill({ outcome, uid })));
+      for (const [outcome, uid] of failures) {
+        await assertSucceeds(write(record({ outcome, uid })));
       }
-      // 較久以前的 reportTime（管理後台稍後才開啟處理）也允許
-      await assertSucceeds(write(backfill({ reportTime: secondsAgo(24 * 3600) })));
+      // 沒有回填的結果，uid 只能是 null 或閘門開給的那位 Reporter
+      await assertFails(write(record({ uid: CAROL })));
+      // backfilled 要和兩份回報文件同一個 batch 寫入
+      await assertFails(write(record({ outcome: 'backfilled' })));
+      await assertSucceeds(adminBackfill(ALICE, {
+        reportTime: REPORT_TIME,
+        detail: detailTier(ALICE, { id: crypto.randomUUID() }),
+        sensitive: sensitiveTier(ALICE),
+      }));
+      // 同一份回報回填之後，不能再改寫成沒有回填的結果
+      await assertFails(write(record()));
+    });
+
+    it('★ 較久以前的 reportTime（管理後台稍後才開啟處理）在閘門的 minimumReportTime 之後也允許', async () => {
+      const handle = 'b1b2c3d4e5f6';
+      const reportTime = await openEnvelopeGate(ALICE, {
+        handle,
+        reportTime: secondsAgo(24 * 3600),
+        minimumReportTime: secondsAgo(25 * 3600),
+      });
+      await assertSucceeds(write(record({ reportTime }), ADMIN, handle));
+    });
+
+    it('★ reportTime 要等於這份 mesh 回報的 reportTime', async () => {
+      await assertFails(write(record({ reportTime: secondsAgo(120) })));
+      await assertSucceeds(write(record()));
     });
 
     it('★ 非 Administrator（一般帳號、Verified Rescuer、未登入）不能建立或更新', async () => {
       for (const uid of [ALICE, BOB, RESCUER]) {
-        await assertFails(write(backfill({ processedBy: uid }), uid));
+        await assertFails(write(record({ processedBy: uid }), uid));
       }
-      await assertFails(setDoc(refOf(anonDb()), backfill({ processedBy: null })));
+      await assertFails(setDoc(refOf(anonDb()), record({ processedBy: null })));
 
       await seed();
       for (const uid of [ALICE, BOB, RESCUER]) {
-        await assertFails(write(backfill({ processedBy: uid, outcome: 'backend_newer' }), uid));
+        await assertFails(write(record({ processedBy: uid, outcome: 'backend_newer' }), uid));
       }
-      await assertFails(setDoc(refOf(anonDb()), backfill({ processedBy: null })));
+      await assertFails(setDoc(refOf(anonDb()), record({ processedBy: null })));
     });
 
     it('★ 非法 outcome 被擋', async () => {
       for (const outcome of ['skipped', 'ok', 'pending', '', null, 1]) {
-        await assertFails(write(backfill({ outcome })));
+        await assertFails(write(record({ outcome })));
       }
     });
 
     it('★ 缺欄位與多餘欄位都被擋', async () => {
-      await assertFails(write(backfill({ extra: 'x' })));
+      await assertFails(write(record({ extra: 'x' })));
       for (const field of ['reportTime', 'outcome', 'uid', 'processedAt', 'processedBy']) {
-        const { [field]: _, ...missing } = backfill();
+        const { [field]: _, ...missing } = record();
         await assertFails(write(missing));
       }
     });
 
     it('★ Handle 格式錯誤被擋', async () => {
       for (const bad of ['A1B2C3D4E5F6', 'a1b2c3d4e5f', 'a1b2c3d4e5f6a', 'g1b2c3d4e5f6']) {
-        await assertFails(write(backfill(), ADMIN, bad));
+        await assertFails(write(record(), ADMIN, bad));
       }
     });
 
     it('★ reportTime 必須是 timestamp；uid 必須是字串或 null', async () => {
-      await assertFails(write(backfill({ reportTime: new Date().toISOString() })));
-      await assertFails(write(backfill({ reportTime: Date.now() })));
-      await assertFails(write(backfill({ reportTime: null })));
-      await assertFails(write(backfill({ uid: 123 })));
-      await assertFails(write(backfill({ uid: true })));
-      await assertFails(write(backfill({ uid: { id: ALICE } })));
+      await assertFails(write(record({ reportTime: new Date().toISOString() })));
+      await assertFails(write(record({ reportTime: Date.now() })));
+      await assertFails(write(record({ reportTime: null })));
+      await assertFails(write(record({ uid: 123 })));
+      await assertFails(write(record({ uid: true })));
+      await assertFails(write(record({ uid: { id: ALICE } })));
     });
 
     it('★ processedAt 必須是伺服器時間；processedBy 必須是寫入的 Administrator 自己', async () => {
-      await assertFails(write(backfill({ processedAt: Timestamp.now() })));
-      await assertFails(write(backfill({ processedAt: new Date() })));
-      await assertFails(write(backfill({ processedBy: ALICE })));
-      await assertFails(write(backfill({ processedBy: null })));
+      await assertFails(write(record({ processedAt: Timestamp.now() })));
+      await assertFails(write(record({ processedAt: new Date() })));
+      await assertFails(write(record({ processedBy: ALICE })));
+      await assertFails(write(record({ processedBy: null })));
     });
   });
 });
@@ -2845,13 +3030,13 @@ describe('health_reports 互助任務狀態', () => {
 
   const seed = async (extra = {}) => {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
-      await setDoc(doc(ctx.firestore(), 'health_reports/report-alice'), {
+      await setDoc(doc(ctx.firestore(), `health_reports/${ALICE}`), {
         ...seedReport,
         ...extra,
       });
     });
   };
-  const reportRef = (uid) => doc(dbFor(uid), 'health_reports/report-alice');
+  const reportRef = (uid) => doc(dbFor(uid), `health_reports/${ALICE}`);
 
   // Helper 按下的時間（#176）：手機的時鐘，離線按下、之後才寫進來時可以很早。
   const minutesAgo = (m) => Timestamp.fromMillis(Date.now() - m * 60_000);
@@ -2863,7 +3048,7 @@ describe('health_reports 互助任務狀態', () => {
 
   it('未登入不能改任務狀態', async () => {
     await seed();
-    await assertFails(updateDoc(doc(anonDb(), 'health_reports/report-alice'), accept(BOB)));
+    await assertFails(updateDoc(doc(anonDb(), `health_reports/${ALICE}`), accept(BOB)));
   });
 
   it('協助者可以認領別人的回報（含還沒有 taskStatus 欄位的文件）', async () => {
@@ -2962,7 +3147,7 @@ describe('health_reports 互助任務狀態', () => {
       const acceptedAt = minutesAgo(120);
       await assertSucceeds(updateDoc(reportRef(BOB), accept(BOB, acceptedAt)));
       await assertSucceeds(updateDoc(reportRef(BOB), complete(BOB, minutesAgo(60))));
-      const snap = await readBypassingRules('health_reports/report-alice');
+      const snap = await readBypassingRules(`health_reports/${ALICE}`);
       assert.equal(snap.taskStatus, 'done');
       assert.equal(snap.helperId, BOB);
       assert.equal(snap.acceptedAt.toMillis(), acceptedAt.toMillis());
@@ -2975,7 +3160,7 @@ describe('health_reports 互助任務狀態', () => {
 
     it('★ Reporter 本人重置任務時以 merge 清掉兩個時間（sos.dart 的 taskResetFields）', async () => {
       await seed({ taskStatus: 'done', helperId: BOB, acceptedAt: ACCEPTED_AT, doneAt: minutesAgo(5) });
-      await assertSucceeds(setDoc(doc(dbFor(ALICE), 'health_reports/report-alice'), {
+      await assertSucceeds(setDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), {
         status: '輕傷',
         taskStatus: 'waiting',
         helperId: null,
@@ -2986,7 +3171,7 @@ describe('health_reports 互助任務狀態', () => {
 
     it('Reporter 本人寫的 acceptedAt／doneAt 也必須是 timestamp 或 null', async () => {
       await seed();
-      await assertFails(updateDoc(doc(dbFor(ALICE), 'health_reports/report-alice'), { acceptedAt: 'yesterday' }));
+      await assertFails(updateDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), { acceptedAt: 'yesterday' }));
       await assertFails(setDoc(doc(dbFor(ALICE), `health_reports/${ALICE}`), {
         ...seedReport, doneAt: 123,
       }));
@@ -2996,16 +3181,16 @@ describe('health_reports 互助任務狀態', () => {
   it('回報者本人仍然可以完整更新與刪除自己的回報', async () => {
     await seed();
     const db = dbFor(ALICE);
-    await assertSucceeds(updateDoc(doc(db, 'health_reports/report-alice'), {
+    await assertSucceeds(updateDoc(doc(db, `health_reports/${ALICE}`), {
       status: '輕傷',
       description: '已包紮',
     }));
-    await assertSucceeds(deleteDoc(doc(db, 'health_reports/report-alice')));
+    await assertSucceeds(deleteDoc(doc(db, `health_reports/${ALICE}`)));
   });
 
   it('協助者不能刪除別人的回報', async () => {
     await seed({ taskStatus: 'accepted', helperId: BOB });
-    await assertFails(deleteDoc(doc(dbFor(BOB), 'health_reports/report-alice')));
+    await assertFails(deleteDoc(doc(dbFor(BOB), `health_reports/${ALICE}`)));
   });
 });
 
