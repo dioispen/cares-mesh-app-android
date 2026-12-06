@@ -22,6 +22,11 @@ class SupplyExchangePacket {
   static const int maxItemNameBytes = 96;
   static const int maxUnitBytes = 16;
   static const int maxQuantity = 0xffffffff;
+
+  /// 計入型錄總量的單筆數量上限，與 firestore.rules 的 `supply_counted` 及 Kotlin
+  /// `SupplyExchangePacket.MAX_COUNTED_QUANTITY` 一致；線路格式的 [maxQuantity] 不變。
+  static const int maxCountedQuantity = 9999;
+
   static const int maxEncodedSize =
       1 + 1 + exchangeIdBytes + 2 + maxItemIdBytes + 2 + maxItemNameBytes + 4 + 1 + maxUnitBytes;
   static const int _minEncodedSize = 1 + 1 + exchangeIdBytes + 2 + 1 + 2 + 1 + 4 + 1 + 1;

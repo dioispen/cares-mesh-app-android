@@ -44,6 +44,11 @@ void main() {
     expect(decoded.unit, '瓶');
   });
 
+  test('maxCountedQuantity is 9999 while wire maxQuantity stays 0xffffffff', () {
+    expect(SupplyExchangePacket.maxCountedQuantity, 9999);
+    expect(SupplyExchangePacket.maxQuantity, 0xffffffff);
+  });
+
   test('an offer with the largest quantity round-trips', () {
     const offer = SupplyExchangePacket(
       action: 'offer',

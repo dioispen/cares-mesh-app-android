@@ -3,12 +3,18 @@ import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
+import 'package:flutter/services.dart'
+    show
+        FilteringTextInputFormatter,
+        LengthLimitingTextInputFormatter,
+        MissingPluginException,
+        PlatformException;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../bridge/bitchat_bridge.dart';
 import '../protocol/supply_exchange_packet.dart';
 import '../services/supply_delivery.dart';
 import '../services/supply_exchange_feed.dart';
+import '../services/supply_quantity.dart';
 import '../models/user.dart';
 // ignore: library_prefixes
 import '../models/supply items.dart';
@@ -710,12 +716,15 @@ class _RequestCardState extends State<SupplyRequestCard> {
   }
 
   Future<void> _submit() async {
-    final qty = int.tryParse(_qtyCtrl.text.trim());
-    if (qty == null || qty <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('請輸入有效數量'),
-          behavior: SnackBarBehavior.floating));
-      return;
+    final int qty;
+    switch (parseSupplyQuantity(_qtyCtrl.text, unit: widget.item.unit)) {
+      case ValidSupplyQuantity(:final quantity):
+        qty = quantity;
+      case InvalidSupplyQuantity(:final message):
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(message),
+            behavior: SnackBarBehavior.floating));
+        return;
     }
     setState(() => _isSubmitting = true);
     try {
@@ -831,12 +840,15 @@ class _DonateCardState extends State<SupplyDonateCard> {
   }
 
   Future<void> _submit() async {
-    final qty = int.tryParse(_qtyCtrl.text.trim());
-    if (qty == null || qty <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('請輸入有效數量'),
-          behavior: SnackBarBehavior.floating));
-      return;
+    final int qty;
+    switch (parseSupplyQuantity(_qtyCtrl.text, unit: widget.item.unit)) {
+      case ValidSupplyQuantity(:final quantity):
+        qty = quantity;
+      case InvalidSupplyQuantity(:final message):
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(message),
+            behavior: SnackBarBehavior.floating));
+        return;
     }
     setState(() => _isSubmitting = true);
     try {
@@ -1104,6 +1116,13 @@ class _QtyInputRow extends StatelessWidget {
           child: TextField(
             controller: controller,
             keyboardType: TextInputType.number,
+            // 擋掉非數字與超過 4 位的輸入；貼上等繞過情境仍由送出時的 parseSupplyQuantity 把關。
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              LengthLimitingTextInputFormatter(
+                SupplyExchangePacket.maxCountedQuantity.toString().length,
+              ),
+            ],
             decoration: InputDecoration(
               hintText: hint,
               suffixText: unit,
