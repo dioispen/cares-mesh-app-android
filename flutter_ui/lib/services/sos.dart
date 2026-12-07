@@ -1,7 +1,9 @@
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+import '../models/field_caps.dart';
 import '../models/health_report.dart';
+import '../models/health_survey.dart';
 import '../models/user.dart';
 import 'mutual_aid_tasks.dart' show mutualAidInjuries;
 
@@ -11,7 +13,7 @@ String sosStatusFor(String? lastStatus) =>
     mutualAidInjuries.contains(lastStatus) ? lastStatus! : statusUndeclared;
 
 /// 發送端持有的 SOS：Reporter 舉起之後，每一份 Health Report 都帶著它，直到撤回或回報安全
-/// （CONTEXT.md 的 SOS）。接收端只看同一 Reporter Handle 最新的一份，所以撤回不需要另外的封包。
+/// （GLOSSARY.md 的 SOS）。接收端只看同一 Reporter Handle 最新的一份，所以撤回不需要另外的封包。
 class SosState {
   const SosState.lowered() : raisedAt = null;
   const SosState.raisedAt(DateTime this.raisedAt);
@@ -89,7 +91,7 @@ abstract final class SosStore {
 /// SOS 畫面寫 `health_reports/{uid}` 的方式。兩種都以 merge 寫入：文件不存在時照樣建立，
 /// 存在時沒列出的欄位保持原樣。
 enum CloudSosWrite {
-  /// 回報的內容變了：任務回到等待中（`taskStatus`／`helperId`），舊的傷勢細項清掉。
+  /// 回報的內容變了：任務回到等待中（[taskResetFields]），舊的傷勢細項清掉。
   replace,
 
   /// 只改 Status、SOS、位置與時間：協助者已經在路上時，舉起或撤回 SOS、補送位置都不該讓
@@ -111,6 +113,17 @@ bool reportResetsTask({
 }) =>
     previousStatus != status || injuryChanged || (sos && taskStatus == 'done');
 
+/// 後端那份回報（`health_reports.reportTime`，ISO-8601 字串）是不是和 [reportTime] 同一份或更新。
+///
+/// 比到秒，與 `firestore.rules` 的 `reportSecond` 相同：App 寫的帶毫秒，管理後台回填寫的到秒。
+/// 讀不懂的值當作後端沒有這份回報。
+bool backendHasReport(Object? backendReportTime, DateTime reportTime) {
+  if (backendReportTime is! String) return false;
+  final backend = DateTime.tryParse(backendReportTime);
+  if (backend == null) return false;
+  return backend.millisecondsSinceEpoch ~/ 1000 >= reportTime.millisecondsSinceEpoch ~/ 1000;
+}
+
 /// [reportResetsTask] 成立時整份寫入，否則只改那幾個欄位。
 CloudSosWrite cloudSosWriteFor({
   required String? previousStatus,
@@ -126,6 +139,7 @@ CloudSosWrite cloudSosWriteFor({
 ///
 /// Status 一律照寫：本機以為的 Status 可能過期，只改 `sos` 會留下「安全＋SOS」這種救援端查不到
 /// 的組合。這次沒有位置時不寫座標——不送假座標，也不把先前回報的真實位置抹成 null。
+/// 姓名與居住區域一律在 UTF-8 字元邊界截斷後寫入，既有超長個人檔案不會讓規則擋下 SOS（ADR-0015）。
 Map<String, Object?> cloudSosFields(
   CloudSosWrite mode, {
   required ({String id, String name, String area}) reporter,
@@ -136,19 +150,41 @@ Map<String, Object?> cloudSosFields(
 }) =>
     {
       'reporterId': reporter.id,
+      'name': truncateUtf8(reporter.name, FieldCaps.name),
+      'area': truncateUtf8(reporter.area, FieldCaps.area),
       'status': report.status,
       'sos': report.sos,
       'reportTime': now.toUtc().toIso8601String(),
       if (lat != null && lng != null) ...{'lat': lat, 'lng': lng},
       if (mode == CloudSosWrite.replace) ...{
         'id': const Uuid().v4(),
-        'name': reporter.name,
-        'area': reporter.area,
         'description': null,
-        'taskStatus': 'waiting',
-        'helperId': null,
+        ...taskResetFields,
       },
     };
+
+/// 任務回到等待中時寫進 `health_reports` 的欄位。兩條寫入路徑都以 merge 寫，所以 Helper 按下的時間
+/// （`acceptedAt`／`doneAt`，#176）要明寫成 null 才會清掉。
+const Map<String, Object?> taskResetFields = {
+  'taskStatus': 'waiting',
+  'helperId': null,
+  'acceptedAt': null,
+  'doneAt': null,
+};
+
+/// 舉起或撤回 SOS 時，放進 Admin Envelope 的狀況調查（docs/ADMIN_ENVELOPE_V1.md 第 5 節）。
+///
+/// SOS 本身不帶狀況調查，沿用上一次的調查（[lastSurvey]）；從未填過調查時回傳 null（`presence`
+/// bit1 為 0）。若這次 SOS 讓 Status 變成「安全」或「未宣告」，後端會清掉舊的傷勢細項
+/// （[CloudSosWrite.replace] 的 `description: null`），這裡同步清掉 `injuries`，讓 Admin Envelope
+/// 與後端持有的內容一致。
+HealthSurvey? sosAdminEnvelopeSurvey(HealthSurvey? lastSurvey, String status) {
+  if (lastSurvey == null) return null;
+  if (status == '安全' || status == statusUndeclared) {
+    return lastSurvey.copyWith(injuries: const []);
+  }
+  return lastSurvey.forStatus(status);
+}
 
 /// 寫進 `health_report_sensitive/{uid}` 的欄位（Sensitive Tier，ADR-0005）：個人檔案裡的電話、血型、
 /// 病史與緊急聯絡人，協助你的 Verified Rescuer 才有這些資料。

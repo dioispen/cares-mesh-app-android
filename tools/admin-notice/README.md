@@ -1,6 +1,6 @@
 # Admin Notice 發送工具與操作手冊
 
-給 Administrator 操作者看的手冊：管理端私鑰怎麼保管與分發，以及怎麼用 `admin_notice_tool.py` 發一則 Admin Notice。格式與規則以 [docs/ADMIN_NOTICE_V1.md](../../docs/ADMIN_NOTICE_V1.md) 為準；名詞見 [CONTEXT.md](../../CONTEXT.md)。
+給 Administrator 操作者看的手冊：管理端私鑰怎麼保管與分發，以及怎麼用 `admin_notice_tool.py` 發一則 Admin Notice。格式與規則以 [docs/ADMIN_NOTICE_V1.md](../../docs/ADMIN_NOTICE_V1.md) 為準；名詞見 [GLOSSARY.md](../../GLOSSARY.md)。
 
 這支工具是**開發用**的，也是**管理後台組不接發送頁面時的備案**。後台組接下的話，日常發送改用管理後台，這支工具留給開發與測試。
 

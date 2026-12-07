@@ -31,10 +31,10 @@ object StandingHealthReport {
     /** 沒有成立中的回報：等 Reporter 送出下一筆。 */
     data object Idle : Step
 
-    /** 在 [atMs]（牆上時鐘）重發 [payload]：原封不動的 Broadcast Tier，`reportTime` 與位置都不更新。 */
+    /** 在 [atMs]（牆上時鐘）重發 [payload]：原封不動的 Health Report payload（含 Admin Envelope），`reportTime` 與位置都不更新。 */
     class Resend(val atMs: Long, val payload: ByteArray) : Step
 
-    /** [packet] 的 Broadcast Tier，去掉 content tag，就是 [HealthReportBroadcast.send] 收的 payload。 */
+    /** [packet] 去掉 content tag 後的 Health Report payload（Broadcast Tier ＋ Admin Envelope），就是 [HealthReportBroadcast.send] 收的 payload。 */
     fun broadcastTier(packet: BitchatPacket): ByteArray? {
         val tagged = packet.payload
         if (packet.type != MessageType.HEALTH_REPORT.value) return null

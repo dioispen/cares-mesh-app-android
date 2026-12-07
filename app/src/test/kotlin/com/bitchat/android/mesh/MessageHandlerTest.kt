@@ -410,6 +410,35 @@ class MessageHandlerTest {
         verify(delegate, never()).onMessageReceived(any())
     }
 
+    @Test
+    fun `a version-3 health report is dropped and never reaches chat, Flutter or the gateway hook`() = runBlocking {
+        whenever(delegate.getPeerInfo(peerID)).thenReturn(peerInfo(signingKey))
+        val v3Payload = byteArrayOf(
+            0x03,
+            0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(), 0x01, 0x23, 0x45,
+            0x02,
+            0x01,
+            0x65, 0x53, 0xF1.toByte(), 0x00
+        )
+        val v3Packet = healthReportPacket().copy(
+            payload = byteArrayOf(BroadcastContentTag.HEALTH_REPORT.value) + v3Payload
+        )
+        val toFlutter = mutableListOf<BitchatPacket>()
+        val listener: (BitchatPacket) -> Unit = { toFlutter += it }
+        InboundPacketBridge.addListener(listener)
+        val hooked = try {
+            collectGatewayHook {
+                handler.handleMessage(RoutedPacket(v3Packet, peerID, "direct-link"))
+            }
+        } finally {
+            InboundPacketBridge.removeListener(listener)
+        }
+
+        assertTrue(hooked.isEmpty())
+        assertTrue(toFlutter.isEmpty())
+        verify(delegate, never()).onMessageReceived(any())
+    }
+
     // ADR-0012：Reporter 的裝置以新的封包重發成立中的回報，payload 不變（reportTime 也不變）
     @Test
     fun `a re-sent health report reaches the chat once but Flutter and the gateway every time`() = runBlocking {
@@ -826,6 +855,10 @@ class MessageHandlerTest {
         lastSeen = System.currentTimeMillis()
     )
 
+    private val fixedAdminEnvelope = ByteArray(HealthReportPayload.ADMIN_ENVELOPE_BYTES) { i ->
+        if (i == 0) 0x00 else ((i * 29 + 3) and 0xFF).toByte()
+    }
+
     private fun healthReportData(
         reporterHandle: String = "abcdef012345",
         reportTimeMillis: Long = 1_700_000_000_000L
@@ -834,7 +867,8 @@ class MessageHandlerTest {
         status = HealthStatus.SAFE,
         lat = null,
         lng = null,
-        reportTimeMillis = reportTimeMillis
+        reportTimeMillis = reportTimeMillis,
+        adminEnvelope = fixedAdminEnvelope
     ).encode()
 
     private fun healthReportPacket(

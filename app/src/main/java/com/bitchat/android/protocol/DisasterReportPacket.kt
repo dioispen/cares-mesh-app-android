@@ -3,23 +3,27 @@ package com.bitchat.android.protocol
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.SecureRandom
+import java.util.Random
 import kotlin.math.roundToLong
 
 /**
- * Broadcast Tier —— Health Report 中「藍牙範圍內每台裝置都能讀」的部分。
+ * Health Report 的線路 payload：Broadcast Tier（藍牙範圍內每台裝置都能讀）加上尾端固定長度的
+ * Admin Envelope（只有 Administrator 解得開，見 ADR-0015、ADMIN_ENVELOPE_V1.md 第 3 節）。
  *
- * 依 ADR-0003 的分層揭露：本結構**不攜帶姓名與聯絡方式**——沒有真實姓名、電話、血型、
+ * 依 ADR-0003 的分層揭露：Broadcast Tier **不攜帶姓名與聯絡方式**——沒有真實姓名、電話、血型、
  * 自由文字說明。位置是精確座標，與 Detail Tier 共用同一份（ADR-0008）：範圍內任何人都能
  * 知道 Reporter 確切在哪裡，這是為了讓人找得到而刻意接受的取捨。
  *
- * 線路格式（big-endian，最大 [MAX_ENCODED_SIZE] bytes）：
+ * 線路格式（big-endian，版本 4，有位置 [MAX_ENCODED_SIZE] bytes、沒有位置 [MIN_ENCODED_SIZE] bytes）：
  * ```
- *   [0]        version        1 byte   VERSION；其他版本（含 geohash 的 1、2）一律拒收
+ *   [0]        version        1 byte   VERSION（4）；其他版本一律拒收
  *   [1..6]     reporterHandle 6 bytes  隨機、不可反推回帳號的固定長度識別碼
  *   [7]        status         1 byte   HealthStatus.wire
  *   [8]        flags          1 byte   bit0 = SOS，bit1 = 有位置；其餘位元發送端填 0，接收端忽略
  *   [9..16]    lat, lng       2 × int32  單位 1e-7 度（[ReportLocation]）；只在 bit1 = 1 時出現
- *   [末 4]     reportTime     4 bytes  Unix 秒（unsigned，big-endian）
+ *   [..+4]     reportTime     4 bytes  Unix 秒（unsigned，big-endian）
+ *   [末 369]   adminEnvelope  369 bytes  原樣攜帶，解碼端不解密
  * ```
  *
  * SOS 是 Health Report 上的標記，不是另一種廣播內容（ADR-0004）：帶 SOS 的回報其 Status
@@ -37,9 +41,17 @@ data class HealthReportPayload(
     val location: ReportLocation?,
     /** 回報時間（epoch millis）。線路上只保留到秒，解碼後的毫秒位固定為 0。 */
     val reportTimeMillis: Long,
-    /** Reporter 是否正舉著 SOS（見 CONTEXT.md 的 SOS）。 */
-    val sos: Boolean = false
+    /** Reporter 是否正舉著 SOS（見 GLOSSARY.md 的 SOS）。 */
+    val sos: Boolean = false,
+    /** 尾端固定 [ADMIN_ENVELOPE_BYTES] bytes 的 Admin Envelope，原樣保留、不解密。 */
+    val adminEnvelope: ByteArray
 ) {
+
+    init {
+        require(adminEnvelope.size == ADMIN_ENVELOPE_BYTES) {
+            "adminEnvelope 必須是 $ADMIN_ENVELOPE_BYTES bytes"
+        }
+    }
 
     fun encode(): ByteArray {
         val handleBytes = hexToBytes(reporterHandle)
@@ -62,7 +74,30 @@ data class HealthReportPayload(
             buffer.putInt(location.lngE7)
         }
         buffer.putInt((reportTimeMillis / 1000L).toInt())
+        buffer.put(adminEnvelope)
         return buffer.array()
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as HealthReportPayload
+        return reporterHandle == other.reporterHandle &&
+            status == other.status &&
+            location == other.location &&
+            reportTimeMillis == other.reportTimeMillis &&
+            sos == other.sos &&
+            adminEnvelope.contentEquals(other.adminEnvelope)
+    }
+
+    override fun hashCode(): Int {
+        var result = reporterHandle.hashCode()
+        result = 31 * result + status.hashCode()
+        result = 31 * result + (location?.hashCode() ?: 0)
+        result = 31 * result + reportTimeMillis.hashCode()
+        result = 31 * result + sos.hashCode()
+        result = 31 * result + adminEnvelope.contentHashCode()
+        return result
     }
 
     companion object {
@@ -72,12 +107,19 @@ data class HealthReportPayload(
          * 目前編碼的版本。[VERSION] 與 [BroadcastContentTag.HEALTH_REPORT] 是不同層的概念
          * （payload 版本 vs. 廣播內容類型），不得互相假設相等。
          *
-         * 版本 3 起位置是精確座標（ADR-0008）。解碼端只接受這個版本：舊版裝置的 geohash 回報
-         * 一律拒收，所有裝置要一起更新。
+         * 版本 4 在版本 3 尾端加上固定 [ADMIN_ENVELOPE_BYTES] bytes 的 Admin Envelope
+         * （ADR-0015、ADMIN_ENVELOPE_V1.md 第 3 節）。解碼端只接受這個版本：舊版裝置的回報
+         * （含版本 3 與 geohash 的 1、2）一律拒收，所有裝置要一起更新。
          */
-        const val VERSION = 3
+        const val VERSION = 4
 
         const val HANDLE_BYTES = 6
+
+        /** Admin Envelope 固定長度（1 byte keyId + 32 bytes 公鑰 + 320 bytes 密文 + 16 bytes tag）。 */
+        const val ADMIN_ENVELOPE_BYTES = 369
+
+        /** 沒有加密金鑰或實驗發送器使用的 keyId（ADMIN_ENVELOPE_V1.md 第 4 節）。 */
+        const val ADMIN_ENVELOPE_NO_KEY_ID: Byte = 0x00
 
         private const val FLAG_SOS = 0x01
         private const val FLAG_LOCATION = 0x02
@@ -87,11 +129,23 @@ data class HealthReportPayload(
         /** 合法的 reporterHandle 形式：HANDLE_BYTES * 2 個十六進位字元。 */
         val HANDLE_REGEX = Regex("[0-9a-fA-F]{${HANDLE_BYTES * 2}}")
 
-        /** 沒有位置的 payload：1 + handle + status + flags + time。 */
-        private const val MIN_ENCODED_SIZE = 1 + HANDLE_BYTES + 1 + 1 + 4
+        /** 沒有位置的 payload：1 + handle + status + flags + time + adminEnvelope（382 bytes）。 */
+        const val MIN_ENCODED_SIZE = 1 + HANDLE_BYTES + 1 + 1 + 4 + ADMIN_ENVELOPE_BYTES
 
-        /** Broadcast Tier 的位元組上界：帶位置的 payload。 */
+        /** 帶位置的 payload（390 bytes）。 */
         const val MAX_ENCODED_SIZE = MIN_ENCODED_SIZE + LOCATION_BYTES
+
+        private val secureRandom = SecureRandom()
+
+        /**
+         * keyId 0 的 Admin Envelope：0x00 後接 368 bytes 亂數（ADMIN_ENVELOPE_V1.md 第 4 節）。
+         * 填亂數而非全 0，讓壓縮器壓不小，封包在藍牙上與真正加密後的回報一樣大（512 bytes）。
+         */
+        fun noKeyAdminEnvelope(random: Random = secureRandom): ByteArray =
+            ByteArray(ADMIN_ENVELOPE_BYTES).also { bytes ->
+                random.nextBytes(bytes)
+                bytes[0] = ADMIN_ENVELOPE_NO_KEY_ID
+            }
 
         /** 「未宣告」只能和 SOS 一起出現；「安全」不能帶 SOS（ADR-0004）。 */
         fun isLegal(status: HealthStatus, sos: Boolean): Boolean = when (status) {
@@ -101,7 +155,7 @@ data class HealthReportPayload(
         }
 
         /**
-         * 由 Reporter 的座標建構 Broadcast Tier。[lat]、[lng] 任一為 null 時視為沒有位置；
+         * 由 Reporter 的座標建構 Health Report payload。[lat]、[lng] 任一為 null 時視為沒有位置；
          * 兩者都有卻不是合法的經緯度時拋 [IllegalArgumentException]。
          */
         fun fromLocation(
@@ -110,7 +164,8 @@ data class HealthReportPayload(
             lat: Double?,
             lng: Double?,
             reportTimeMillis: Long,
-            sos: Boolean = false
+            sos: Boolean = false,
+            adminEnvelope: ByteArray
         ): HealthReportPayload {
             require(HANDLE_REGEX.matches(reporterHandle)) {
                 "reporterHandle 必須是 ${HANDLE_BYTES * 2} 個十六進位字元"
@@ -120,11 +175,18 @@ data class HealthReportPayload(
             } else {
                 null
             }
-            return HealthReportPayload(reporterHandle.lowercase(), status, location, reportTimeMillis, sos)
+            return HealthReportPayload(
+                reporterHandle = reporterHandle.lowercase(),
+                status = status,
+                location = location,
+                reportTimeMillis = reportTimeMillis,
+                sos = sos,
+                adminEnvelope = adminEnvelope
+            )
         }
 
         /**
-         * 解碼 Broadcast Tier payload。
+         * 解碼 Health Report payload，解出 Broadcast Tier 並原樣帶出 Admin Envelope（不解密）。
          * 遇到未知版本、長度與 flags 不符、座標超出範圍或不合法的 Status／SOS 組合一律回傳 null
          * （拒收），不做盡力解析。日誌只輸出長度與版本號，不輸出任何欄位內容。
          */
@@ -158,13 +220,16 @@ data class HealthReportPayload(
                 }
 
                 val reportTimeSecs = buffer.getInt().toLong() and 0xFFFFFFFFL
+                val adminEnvelope = ByteArray(ADMIN_ENVELOPE_BYTES)
+                buffer.get(adminEnvelope)
 
                 return HealthReportPayload(
                     reporterHandle = bytesToHex(handleBytes),
                     status = status,
                     location = location,
                     reportTimeMillis = reportTimeSecs * 1000L,
-                    sos = sos
+                    sos = sos,
+                    adminEnvelope = adminEnvelope
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "健康報告解碼失敗，長度 ${data.size}")

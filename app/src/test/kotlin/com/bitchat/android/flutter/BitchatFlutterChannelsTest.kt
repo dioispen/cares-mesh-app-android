@@ -3,9 +3,13 @@ package com.bitchat.android.flutter
 import android.Manifest
 import android.app.NotificationManager
 import android.os.Build
+import com.bitchat.android.protocol.AdminEnvelopeSealer
+import com.bitchat.android.protocol.HealthReportPayload
 import com.bitchat.android.service.MeshServicePreferences
 import com.bitchat.android.testsupport.FakeAndroidKeyStore
 import com.bitchat.android.testsupport.RecordingResult
+import com.bitchat.android.testsupport.TestAdminEnvelopeOpener
+import com.bitchat.android.testsupport.hex
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import kotlinx.coroutines.CoroutineDispatcher
@@ -15,7 +19,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -134,18 +140,104 @@ class BitchatFlutterChannelsTest {
         assertEquals("notRunning", systemStatus(channels)["backgroundOperation"])
     }
 
+    @Test
+    fun `sendHealthReport seals Admin Envelope and reuses it across identical calls`() {
+        val sentPayloads = mutableListOf<ByteArray>()
+        val channels = newChannels(
+            adminEnvelopeSealer = AdminEnvelopeSealer(keyTable = { TestAdminEnvelopeOpener.TEST_KEY_TABLE_1 }),
+            broadcastHealthReport = { payload ->
+                sentPayloads += payload
+                true
+            }
+        ).also { channels = it }
+
+        val envelopeMap = mapOf<String, Any?>(
+            "uid" to "uid-alice",
+            "name" to "陳小明",
+            "area" to "台北市大安區",
+            "phone" to "0912345678",
+            "bloodType" to "A 型",
+            "medicalInfo" to "",
+            "emergencyContactName" to "陳大明",
+            "emergencyContactPhone" to "0987654321",
+            "emergencyContactRelation" to "父親",
+            "survey" to null
+        )
+        val args = mapOf<String, Any?>(
+            "reporterHandle" to "abcdef012345",
+            "status" to "未宣告",
+            "lat" to 25.033,
+            "lng" to 121.5654,
+            "sos" to true,
+            "reportTimeMs" to 1_700_000_000_000L,
+            "adminEnvelope" to envelopeMap
+        )
+
+        val firstResult = RecordingResult()
+        assertTrue(channels.handle(MethodCall("sendHealthReport", args), firstResult))
+        assertEquals(listOf("success:true"), firstResult.calls)
+
+        val secondResult = RecordingResult()
+        assertTrue(channels.handle(MethodCall("sendHealthReport", args + ("reportTimeMs" to 1_700_000_060_000L)), secondResult))
+        assertEquals(listOf("success:true"), secondResult.calls)
+
+        val thirdResult = RecordingResult()
+        assertTrue(
+            channels.handle(
+                MethodCall("sendHealthReport", args + ("adminEnvelope" to (envelopeMap + ("name" to "陳小華")))),
+                thirdResult
+            )
+        )
+        assertEquals(listOf("success:true"), thirdResult.calls)
+
+        assertEquals(3, sentPayloads.size)
+        val firstDecoded = HealthReportPayload.decode(sentPayloads[0])!!
+        val secondDecoded = HealthReportPayload.decode(sentPayloads[1])!!
+        val thirdDecoded = HealthReportPayload.decode(sentPayloads[2])!!
+
+        assertArrayEquals(firstDecoded.adminEnvelope, secondDecoded.adminEnvelope)
+        assertFalse(firstDecoded.adminEnvelope.contentEquals(thirdDecoded.adminEnvelope))
+
+        val openedFirst = TestAdminEnvelopeOpener.open(firstDecoded.adminEnvelope, hex("abcdef012345"))
+        assertEquals("uid-alice", openedFirst.uid)
+        assertEquals("陳小明", openedFirst.name)
+        val openedThird = TestAdminEnvelopeOpener.open(thirdDecoded.adminEnvelope, hex("abcdef012345"))
+        assertEquals("陳小華", openedThird.name)
+    }
+
+    @Test
+    fun `sendHealthReport without adminEnvelope returns INVALID_FORMAT`() {
+        val channels = newChannels(broadcastHealthReport = { true }).also { channels = it }
+        val result = RecordingResult()
+        val args = mapOf<String, Any?>(
+            "reporterHandle" to "abcdef012345",
+            "status" to "安全",
+            "sos" to false,
+            "reportTimeMs" to 1_700_000_000_000L
+        )
+
+        assertTrue(channels.handle(MethodCall("sendHealthReport", args), result))
+        assertEquals(listOf("error:INVALID_FORMAT"), result.calls)
+    }
+
     private fun systemStatus(channels: BitchatFlutterChannels): Map<*, *> {
         val result = RecordingResult()
         assertTrue(channels.handle(MethodCall("getSystemStatus", null), result))
         return result.values.single() as Map<*, *>
     }
 
-    private fun newChannels(signingPublicKey: () -> ByteArray? = { null }) = BitchatFlutterChannels(
+    private fun newChannels(
+        signingPublicKey: () -> ByteArray? = { null },
+        adminEnvelopeSealer: AdminEnvelopeSealer = AdminEnvelopeSealer(),
+        broadcastHealthReport: (ByteArray) -> Boolean = { false }
+    ) = BitchatFlutterChannels(
         context = RuntimeEnvironment.getApplication(),
         messenger = mock<BinaryMessenger>(),
         scope = CoroutineScope(main + Job()),
         ioDispatcher = io,
-        signingPublicKey = signingPublicKey
+        signingPublicKey = signingPublicKey,
+        adminEnvelopeSealer = adminEnvelopeSealer,
+        broadcastHealthReport = broadcastHealthReport
     )
 
     /** [delegate], counting the work dispatched to it. */

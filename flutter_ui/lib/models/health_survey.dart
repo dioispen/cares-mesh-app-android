@@ -1,3 +1,5 @@
+import 'field_caps.dart';
+
 /// 健康回報的完整調查內容（Detail Tier）。
 ///
 /// 健康回報與 SOS 的定位不同：SOS 是「現在有立即危險」的一鍵求救；健康回報是情況沒那麼
@@ -123,12 +125,19 @@ class HealthSurvey {
         'needs': needs,
       };
 
+  /// 驗證補充說明不超過 UTF-8 位元組上限（ADR-0015）。
+  static String? validateNotes(String? value) => validateUtf8MaxBytes(value, FieldCaps.notes);
+
   /// `health_report_sensitive/{uid}.surveySensitive`。鍵必須與 firestore.rules 的 sensitiveSurveyKeys() 一致。
-  Map<String, dynamic> toSensitiveMap() => {
-        'vulnerable': vulnerable,
-        'selfVulnerable': selfVulnerable,
-        'notes': notes.trim().isEmpty ? null : notes.trim(),
-      };
+  /// 既有的超長補充說明在 UTF-8 字元邊界截斷後才寫進後端，不擋住送出（ADR-0015）。
+  Map<String, dynamic> toSensitiveMap() {
+    final trimmed = notes.trim();
+    return {
+      'vulnerable': vulnerable,
+      'selfVulnerable': selfVulnerable,
+      'notes': trimmed.isEmpty ? null : truncateUtf8(trimmed, FieldCaps.notes),
+    };
+  }
 
   /// 從自己上一次的回報組回表單內容。[description] 是 Detail Tier 的傷勢摘要，拆回清單時
   /// 只保留認得的選項。欄位缺漏或型別不對時退回預設值，不讓一筆舊文件弄壞表單。

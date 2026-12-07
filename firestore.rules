@@ -1,8 +1,12 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Server-only state; clients cannot grant authority.
+    match /admin_deployment_policies/{id} { allow read, write: if false; }
+    match /supply_pledge_receipts/{id} { allow read, write: if false; }
 
-    // Verified Rescuer（經過額外認證的救援者，見 CONTEXT.md）的唯一依據：
+
+    // Verified Rescuer（經過額外認證的救援者，見 GLOSSARY.md）的唯一依據：
     // rescuers/{uid} 文件存在與否。一般 Rescuer 不需要認證，任何人都能接互助任務；
     // 只有讀取 Sensitive Tier 需要這個身分（ADR-0005）。
     //
@@ -14,7 +18,7 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/rescuers/$(request.auth.uid));
     }
 
-    // Administrator（管理後台的帳號，見 CONTEXT.md 與 docs/MESH_GATEWAY.md）的唯一依據：
+    // Administrator（管理後台的帳號，見 GLOSSARY.md 與 docs/MESH_GATEWAY.md）的唯一依據：
     // admins/{uid} 文件存在與否。只有 Administrator 讀得到 Gateway 代傳的 mesh_reports，
     // 以及 Reporter Handle 屬於哪個帳號（reporter_handles，ADR-0009）。
     //
@@ -22,9 +26,85 @@ service cloud.firestore {
     // 內容不限，空文件也可以；刪掉那份文件就是撤銷。
     //
     // 與 Verified Rescuer 互相獨立：rescuers 與 admins 是兩份名單，持有其中一個不會得到
-    // 另一個的任何權限——Administrator 讀不到 Sensitive Tier，Verified Rescuer 也讀不到
-    // Gateway 的資料。和 isRescuer() 一樣不放在 users/{uid} 的欄位，因為使用者能寫自己的
-    // users 文件，放在那裡等於讓人自我提權。
+    // 另一個的任何權限——規則仍不開放 Administrator 讀取 health_report_sensitive，但
+    // Administrator 會透過 Admin Envelope 讀到同樣的 Detail Tier 與 Sensitive Tier 內容
+    // （ADR-0005、ADR-0015），並在回填時寫入 health_reports 與 health_report_sensitive；
+    // Verified Rescuer 依然讀不到 Gateway 的資料。和 isRescuer() 一樣不放在 users/{uid} 的
+    // 欄位，因為使用者能寫自己的 users 文件，放在那裡等於讓人自我提權。
+    function productionNoticeEnabled() {
+      let p = /databases/$(database)/documents/admin_deployment_policies/production-notice;
+      return exists(p) && get(p).data.enabled == true
+          && get(p).data.schemaVersion == 1
+          && get(p).data.approvalId is string
+          && get(p).data.approvalId.matches('^prod-notice-[a-z0-9-]{8,64}$')
+          && get(p).data.expiresAt is timestamp
+          && request.time < get(p).data.expiresAt
+          && get(p).data.expiresAt <= request.time + duration.value(7, 'd');
+    }
+    // Proposed separate authority; not controlled by business/notice leases.
+    // PROPOSED: one admin, one synthetic reporter/Handle, source-time window, <=60 min; no per-packet UI inputs.
+    function envelopeGate() {
+      return get(/databases/$(database)/documents/admin_deployment_policies/production-envelope).data;
+    }
+    function envelopeHandle() { return envelopeGate().reporterHandle; }
+    function envelopeScope(uid, handle) {
+      let g = envelopeGate();
+      let source = get(/databases/$(database)/documents/mesh_reports/$(handle)).data;
+      return database == '(default)' && request.auth != null && isAdmin()
+        && g.schemaVersion == 3 && g.enabled == true
+        && g.adminUid == request.auth.uid && g.adminUid != g.reporterUid
+        && g.reporterUid == uid && uid.matches('^[A-Za-z0-9_-]{1,128}$')
+        && g.reporterHandle == handle && handle.matches('^[a-f0-9]{12}$')
+        && g.approvalId is string && g.approvalId.matches('^prod-envelope-test-[a-z0-9-]{8,64}$')
+        && g.issuedAt is timestamp && g.expiresAt is timestamp
+        && g.issuedAt <= request.time && request.time < g.expiresAt
+        && g.expiresAt <= g.issuedAt + duration.value(60, 'm')
+        && g.minimumReportTime is timestamp && g.keyId == 1
+        && source.schemaVersion == 3 && source.reporterHandle == handle
+        && source.reportTime >= g.minimumReportTime
+        && source.reportTime <= request.time + duration.value(5, 'm');
+    }
+    function envelopeTriplet(uid, handle) {
+      let g = envelopeGate();
+      let hp = /databases/$(database)/documents/health_reports/$(uid);
+      let sp = /databases/$(database)/documents/health_report_sensitive/$(uid);
+      let ap = /databases/$(database)/documents/mesh_backfills/$(handle);
+      let h = getAfter(hp).data;
+      let sensitive = getAfter(sp).data;
+      let audit = getAfter(ap).data;
+      return envelopeScope(uid, handle)
+        && h.reporterId == uid && sensitive.reporterId == uid && audit.uid == uid
+        && h.id is string && h.id.matches('^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+        && (!exists(hp) || get(hp).data.get('id', null) != h.id)
+        && (!exists(ap) || get(ap).data.outcome != 'backfilled' || get(ap).data.reportTime < get(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime)
+        && h.reportTime is string && h.reportTime.size() > 0
+        && audit.reportTime == get(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime
+        && audit.outcome == 'backfilled' && audit.processedBy == request.auth.uid
+        && audit.processedAt == request.time;
+    }
+    function envelopeTaskSync(uid) {
+      let g = envelopeGate();
+      let audit = get(/databases/$(database)/documents/mesh_backfills/$(g.reporterHandle)).data;
+      let task = get(/databases/$(database)/documents/mesh_reports/$(g.reporterHandle)/task/current).data;
+      return envelopeScope(uid, g.reporterHandle)
+        && resource.data.reporterId == uid
+        && audit.uid == uid && audit.outcome == 'backfilled' && audit.reportTime == task.reportTime
+        && task.reportTime == get(/databases/$(database)/documents/mesh_reports/$(g.reporterHandle)).data.reportTime
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['taskStatus','helperId','acceptedAt','doneAt'])
+        && request.resource.data.get('taskStatus', null) == task.taskStatus
+        && request.resource.data.get('helperId', null) == task.helperId
+        && request.resource.data.get('acceptedAt', null) == task.get('acceptedAt', null)
+        && request.resource.data.get('doneAt', null) == task.get('doneAt', null);
+    }
+    function envelopeFailure(handle) {
+      let g = envelopeGate();
+      let ap = /databases/$(database)/documents/mesh_backfills/$(handle);
+      let d = request.resource.data;
+      return envelopeScope(g.reporterUid, handle)
+        && d.outcome in ['backend_newer','no_key','no_account','unregistered','bad_signature','bad_envelope']
+        && (d.uid == null || d.uid == g.reporterUid) && d.reportTime == get(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime
+        && (!exists(ap) || get(ap).data.outcome != 'backfilled' || get(ap).data.reportTime < get(/databases/$(database)/documents/mesh_reports/$(handle)).data.reportTime);
+    }
     function isAdmin() {
       return request.auth != null
           && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
@@ -47,8 +127,27 @@ service cloud.firestore {
           || data[field] == null
           || (data[field] is map && data[field].keys().hasOnly(allowed));
     }
+    // Detail Tier／Sensitive Tier 文字欄位的 UTF-8 位元組上限（ADR-0015、docs/ADMIN_ENVELOPE_V1.md 第 6 節）。
+    // 欄位不存在或為 null 時照常允許。create 與 update 都檢查寫入後的整份文件：App 送出前已經
+    // 在字元邊界截斷，後端不會有超過上限的資料。
+    function utf8MaxBytes(data, field, maxBytes) {
+      return !(field in data)
+          || data[field] == null
+          || (data[field] is string && data[field].toUtf8().size() <= maxBytes);
+    }
     function detailSurveyKeys() {
       return ['mobility', 'location', 'companions', 'housing', 'needs'];
+    }
+    // Helper 按下「接受」與「完成」的時間（acceptedAt／doneAt，#176、docs/ADMIN_ENVELOPE_V1.md 第 11 節）。
+    // 是 Helper 手機的時鐘：離線時按下、之後才寫進來的時間可以很早，但不能比伺服器時間晚超過
+    // 10 分鐘（與 task/current 的 reportTime 同一個容忍度）。
+    function validTaskTime(value) {
+      return value is timestamp && value <= request.time + duration.value(10, 'm');
+    }
+    // 整份文件寫入時（本人、管理後台回填）只檢查型別：可以不存在、為 null 或 timestamp。
+    function taskTimesTyped(data) {
+      return (data.get('acceptedAt', null) == null || data.acceptedAt is timestamp)
+          && (data.get('doneAt', null) == null || data.doneAt is timestamp);
     }
     function sensitiveSurveyKeys() {
       return ['vulnerable', 'selfVulnerable', 'notes'];
@@ -69,73 +168,129 @@ service cloud.firestore {
 
     // health_reports：Health Report 的 Detail Tier（ADR-0005）——姓名、居住區域、Status 與
     // 傷勢細項、精確座標、回報時間、SOS（ADR-0004：SOS 是 Health Report 上的標記，不另開
-    // collection），以及互助任務的 taskStatus／helperId。文件 ID 是 Reporter 的 uid，一人一份。
+    // collection），以及互助任務的 taskStatus／helperId 與 Helper 按下的時間 acceptedAt／doneAt。
+    // 文件 ID 是 Reporter 的 uid，一人一份。
     //
     // 任何登入帳號都能讀：互助任務要讓附近的人知道誰需要幫忙、在哪裡，才能趕過去。
     // 這是刻意的決定（ADR-0005），取代 issue #33 對這份文件「只給本人與救援者」的限制。
     // 電話、血型、病史、緊急聯絡人屬於 Sensitive Tier，放在 health_report_sensitive；
     // 這裡的 create／update 用 keys().hasOnly() 擋住，不能誤寫進大家都讀得到的文件。
     match /health_reports/{docId} {
-      // 任務狀態欄位缺席時一律視為「等待中／無人認領」，讓規則能相容
-      // 還沒有 taskStatus 的文件。
+      // 任務狀態欄位缺席時一律視為「等待中／無人認領」，與 Dart 端 taskStatusFromRaw 的預設一致。
       function curStatus() { return resource.data.get('taskStatus', 'waiting'); }
       function newStatus() { return request.resource.data.get('taskStatus', 'waiting'); }
       function curHelper() { return resource.data.get('helperId', null); }
       function newHelper() { return request.resource.data.get('helperId', null); }
+      function curAcceptedAt() { return resource.data.get('acceptedAt', null); }
+      function newAcceptedAt() { return request.resource.data.get('acceptedAt', null); }
+      function curDoneAt() { return resource.data.get('doneAt', null); }
+      function newDoneAt() { return request.resource.data.get('doneAt', null); }
+      // 任務進度有沒有變。欄位不存在時視為等待中、沒有 Helper、沒有時間。
+      function taskChanged() {
+        return curStatus() != newStatus()
+            || curHelper() != newHelper()
+            || curAcceptedAt() != newAcceptedAt()
+            || curDoneAt() != newDoneAt();
+      }
+      // reportTime 比到秒：ISO-8601 UTC 字串的前 19 個字元。App 寫的帶毫秒，管理後台回填寫的到秒。
+      function reportSecond(t) {
+        return t is string && t.size() >= 19 ? t[0:19] : '';
+      }
+      // 本人的寫入要改任務進度（依 reportResetsTask 重置為 waiting），只能帶著比後端那份更新的回報。
+      // 後端已經是同一份（管理後台回填）或更新的回報時，上面的進度屬於那份回報，本人的寫入整筆擋下：
+      // 離線時排進佇列的寫入是依當時手機上的舊資料決定要不要重置，晚到時不能把 Helper 的進度蓋回
+      // waiting。App 遇到這種拒絕，讀到後端已有這份回報就當作已送達（health_report_publisher.dart）。
+      function ownerResetsOnlyWithNewerReport() {
+        return !taskChanged()
+            || reportSecond(resource.data.get('reportTime', null))
+                 < reportSecond(request.resource.data.get('reportTime', null));
+      }
       function detailTierKeys() {
         return ['id', 'reporterId', 'name', 'area', 'status', 'description',
-                'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId', 'survey'];
+                'lat', 'lng', 'reportTime', 'sos', 'taskStatus', 'helperId', 'survey',
+                'acceptedAt', 'doneAt'];
       }
       function sosIsBool() { return request.resource.data.get('sos', false) is bool; }
+      function validDetailFieldCaps(data) {
+        return utf8MaxBytes(data, 'name', 18)
+            && utf8MaxBytes(data, 'area', 30);
+      }
 
       allow read: if request.auth != null;
       // 一人一筆：文件 ID 必須是自己的 uid。只檢查 reporterId 的話，任何人都能先建立
       // health_reports/{別人的 uid}，讓對方之後的 set() 變成「改別人的文件」而一直被擋。
-      // 舊版 App 用 add() 產生隨機 ID，會因此無法再新增回報。
       allow create: if request.auth != null
                     && docId == request.auth.uid
                     && request.resource.data.reporterId == request.auth.uid
                     && request.resource.data.keys().hasOnly(detailTierKeys())
                     && sosIsBool()
-                    && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys());
+                    && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
+                    && validDetailFieldCaps(request.resource.data)
+                    && taskTimesTyped(request.resource.data);
       // update 不得改動 reporterId：轉手給他人等於把這份回報和它的 Sensitive Tier
       // 讀取權交給對方。
       allow update: if request.auth != null
+                    && docId == request.auth.uid
                     && resource.data.reporterId == request.auth.uid
                     && request.resource.data.reporterId == resource.data.reporterId
                     && request.resource.data.keys().hasOnly(detailTierKeys())
                     && sosIsBool()
-                    && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys());
+                    && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
+                    && validDetailFieldCaps(request.resource.data)
+                    && taskTimesTyped(request.resource.data)
+                    && ownerResetsOnlyWithNewerReport();
+      // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）：Administrator 解開
+      // Admin Envelope、核對 reporter_handles 與 rawPacket 簽章後，整份寫入對應 uid 的
+      // Detail Tier。文件 ID 必須等於 reporterId，欄位、survey 與長度上限檢查同本人建立。
+      allow create, update: if isAdmin() && envelopeTriplet(docId, envelopeHandle())
+                            && request.resource.data.reporterId == docId
+                            && request.resource.data.keys().hasOnly(detailTierKeys())
+                            && sosIsBool()
+                            && mapFieldHasOnly(request.resource.data, 'survey', detailSurveyKeys())
+                            && validDetailFieldCaps(request.resource.data)
+                            && taskTimesTyped(request.resource.data);
+      allow update: if isAdmin() && envelopeTaskSync(docId);
       allow delete: if request.auth != null
                     && resource.data.reporterId == request.auth.uid;
 
       // 互助任務狀態：協助者不是回報者，卻必須能改動「別人的文件」才能認領任務。
       //
       // 這裡不能放寬成整份文件可寫——姓名、傷勢、座標都在同一份文件裡。
-      // 因此比照 supply_items 的 pledgedQty 做欄位層級限制：只開放 taskStatus 與
-      // helperId 兩個欄位，其餘一律不可竄改。
+      // 因此比照 supply_items 的 pledgedQty 做欄位層級限制：只開放 taskStatus、helperId，
+      // 以及 Helper 按下的時間 acceptedAt／doneAt（#176），其餘一律不可竄改。
       //
       // 狀態機同時擋掉三種搗亂：搶走別人已認領的任務、冒名把 helperId 填成第三人、
       // 把任務從「已完成」翻回去。認領不需要救援者認證；沒認證的協助者一樣能接任務，
       // 只是讀不到 Sensitive Tier。
+      //
+      // Rescuer 在 mesh 上接下的任務，合併到後端那筆時由他自己的 App 依序補寫（#176）：
+      // 走的也是這幾步，所以落後兩步時寫兩次（等待中 → 已接受 → 已完成）。
       allow update: if request.auth != null
                     && request.resource.data.diff(resource.data)
-                         .affectedKeys().hasOnly(['taskStatus', 'helperId'])
+                         .affectedKeys().hasOnly(['taskStatus', 'helperId', 'acceptedAt', 'doneAt'])
                     && (
-                         // 認領：等待中 → 已接受，且只能把自己填為協助者
+                         // 認領：等待中 → 已接受，且只能把自己填為協助者；記下接受的時間
                          (curStatus() == 'waiting'
                           && newStatus() == 'accepted'
-                          && newHelper() == request.auth.uid)
-                         // 完成：已接受 → 已完成，限當初認領的本人
+                          && newHelper() == request.auth.uid
+                          && validTaskTime(newAcceptedAt())
+                          && newDoneAt() == null)
+                         // 完成：已接受 → 已完成，限當初認領的本人；接受的時間不能改，完成的時間
+                         // 不早於它（較早的文件可能沒有接受的時間）
                          || (curStatus() == 'accepted'
                              && newStatus() == 'done'
                              && curHelper() == request.auth.uid
-                             && newHelper() == request.auth.uid)
-                         // 放棄：已接受 → 等待中，限本人，並且要把 helperId 清掉
+                             && newHelper() == request.auth.uid
+                             && newAcceptedAt() == curAcceptedAt()
+                             && validTaskTime(newDoneAt())
+                             && (curAcceptedAt() == null || newDoneAt() >= curAcceptedAt()))
+                         // 放棄：已接受 → 等待中，限本人，並且要把 helperId 與兩個時間清掉
                          || (curStatus() == 'accepted'
                              && newStatus() == 'waiting'
                              && curHelper() == request.auth.uid
-                             && newHelper() == null)
+                             && newHelper() == null
+                             && newAcceptedAt() == null
+                             && newDoneAt() == null)
                        );
     }
 
@@ -147,10 +302,40 @@ service cloud.firestore {
     //   2. 經過認證的救援者（rescuers 名單，只能由後台授予），而且此刻正接著這位
     //      Reporter 的互助任務：health_reports/{uid} 的 taskStatus 是 accepted、
     //      helperId 是自己。放棄或完成任務之後就讀不到了。
+    // Administrator 仍然不能讀這份文件（回填用不到，相同內容已在 Admin Envelope 裡），
+    // 但可以在回填時整份 create／update（ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）。
     // NOTE: 規則只能擋之後的讀取，已經讀到協助者手機上的內容收不回來。
     match /health_report_sensitive/{uid} {
       function task() {
         return get(/databases/$(database)/documents/health_reports/$(uid)).data;
+      }
+      function validSensitiveTierShape(ownerUid) {
+        return request.resource.data.reporterId == ownerUid
+            && request.resource.data.keys().hasOnly(
+                 ['reporterId', 'phone', 'bloodType', 'medicalInfo',
+                  'emergencyContactName', 'emergencyContactPhone',
+                  'emergencyContactRelation', 'surveySensitive'])
+            && mapFieldHasOnly(request.resource.data, 'surveySensitive',
+                               sensitiveSurveyKeys());
+      }
+      function sensitiveTierBase() {
+        return request.auth != null
+            && uid == request.auth.uid
+            && validSensitiveTierShape(request.auth.uid);
+      }
+      function validSurveySensitiveNotes(data) {
+        return !('surveySensitive' in data)
+            || data.surveySensitive == null
+            || (data.surveySensitive is map
+                && utf8MaxBytes(data.surveySensitive, 'notes', 75));
+      }
+      function validSensitiveFieldCaps(data) {
+        return utf8MaxBytes(data, 'phone', 16)
+            && utf8MaxBytes(data, 'medicalInfo', 60)
+            && utf8MaxBytes(data, 'emergencyContactName', 18)
+            && utf8MaxBytes(data, 'emergencyContactPhone', 16)
+            && utf8MaxBytes(data, 'emergencyContactRelation', 12)
+            && validSurveySensitiveNotes(data);
       }
 
       allow read: if request.auth != null
@@ -158,29 +343,15 @@ service cloud.firestore {
                       || (isRescuer()
                           && task().get('taskStatus', 'waiting') == 'accepted'
                           && task().get('helperId', null) == request.auth.uid));
-      allow create, update: if request.auth != null
-                            && uid == request.auth.uid
-                            && request.resource.data.reporterId == request.auth.uid
-                            && request.resource.data.keys().hasOnly(
-                                 ['reporterId', 'phone', 'bloodType', 'medicalInfo',
-                                  'emergencyContactName', 'emergencyContactPhone',
-                                  'emergencyContactRelation', 'surveySensitive'])
-                            && mapFieldHasOnly(request.resource.data, 'surveySensitive',
-                                               sensitiveSurveyKeys());
+      allow create, update: if sensitiveTierBase()
+                            && validSensitiveFieldCaps(request.resource.data);
+      // 管理後台回填（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.4）：Administrator 解開
+      // Admin Envelope 後整份寫入對應 uid 的 Sensitive Tier，套用完整的欄位與長度上限檢查。
+      // 仍不開放 Administrator 讀取或刪除。
+      allow create, update: if isAdmin() && envelopeTriplet(uid, envelopeHandle())
+                            && validSensitiveTierShape(uid)
+                            && validSensitiveFieldCaps(request.resource.data);
       allow delete: if request.auth != null && uid == request.auth.uid;
-    }
-
-    // sos_requests：已停用（#83）。SOS 改為 health_reports 的 sos 欄位（ADR-0004）。
-    //
-    // 舊資料含姓名、電話、血型、病史與精確座標，以前任何登入帳號都讀得到（#64）。資料還在，
-    // 所以讀取收緊為只有本人：依 ADR-0005，電話與病史只給正在協助這位 Reporter 的 Verified
-    // Rescuer，而舊資料沒有任務可以對應，連 Verified Rescuer 也不開放（#83 原本寫「本人與救援者」）。
-    // 不能再新建，本人仍可整理或刪除自己的舊資料。
-    match /sos_requests/{docId} {
-      allow read: if request.auth != null && resource.data.userId == request.auth.uid;
-      allow create: if false;
-      allow update, delete: if request.auth != null
-                             && resource.data.userId == request.auth.uid;
     }
 
     // users: 個人檔案含電話、緊急聯絡人、血型、病史等 PII（models/user.dart），
@@ -219,8 +390,7 @@ service cloud.firestore {
             // ANNOUNCE 裡的那把 Ed25519 簽章公鑰，固定 32 bytes。
             && data.signingPublicKey is bytes
             && data.signingPublicKey.size() == 32
-            // 每次登入換一把的 X25519 收件公鑰，固定 32 bytes。比照 ADR-0008 列為必填，
-            // 實驗期所有裝置一起更新：舊版寫的文件沒有它，下次啟動整份覆寫時補上。
+            // 每次登入換一把的 X25519 收件公鑰，固定 32 bytes，必填。
             && data.noticePublicKey is bytes
             && data.noticePublicKey.size() == 32
             // 用伺服器時間：後台以最新的 registeredAt 判斷 Handle 目前屬於哪個帳號，
@@ -247,10 +417,11 @@ service cloud.firestore {
       allow read: if isAdmin();
     }
 
-    // mesh_reports/{reporterHandle}：Gateway 代傳上來的 Health Report Broadcast Tier
-    // （docs/MESH_GATEWAY.md 5.2、ADR-0009）。每個 Reporter Handle 一份，只保留 reportTime
-    // 最新的那份。內容只有 Status、SOS、精確座標（ADR-0008）與稽核材料，沒有 Detail／Sensitive
-    // Tier。
+    // mesh_reports/{reporterHandle}：Gateway 代傳上來的 Health Report Broadcast Tier 與
+    // Admin Envelope（docs/MESH_GATEWAY.md 5.2、ADR-0009、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.1）。
+    // 每個 Reporter Handle 一份，只保留 reportTime 最新的那份。明文只有 Status、SOS、精確座標
+    // （ADR-0008）與稽核材料；Detail／Sensitive Tier 只封在 369 bytes 的 adminEnvelope 內，只有
+    // Administrator 解得開。
     //
     // 只有 Administrator 能讀、能刪：這是給管理後台統計的資料，寫入的 Gateway 自己也讀不到
     // （它本來就不先讀再寫）。App 不刪除任何 mesh_reports，災後由 Administrator 清空。
@@ -266,15 +437,15 @@ service cloud.firestore {
         let data = request.resource.data;
         let fields = ['schemaVersion', 'reporterHandle', 'status', 'sos', 'lat', 'lng',
                       'reportTime', 'uploadedAt', 'gatewayUid', 'senderPeerId',
-                      'rawPacket', 'announcement'];
+                      'rawPacket', 'announcement', 'adminEnvelope'];
         return request.auth != null
             && data.gatewayUid == request.auth.uid
             // 欄位一個都不能少：lat、lng 與 announcement 沒有值時也要明確寫 null。
             && data.keys().hasAll(fields)
             && data.keys().hasOnly(fields)
             && data.schemaVersion is int
-            // 2：geohash-6 的 geohash 欄位換成精確的 lat／lng（ADR-0008）。
-            && data.schemaVersion == 2
+            // 3：新增 369 bytes 的 adminEnvelope（ADR-0015）；2 是不含 Admin Envelope 的版本。
+            && data.schemaVersion == 3
             // 文件 ID 就是 Handle，與 reporter_handles 的文件 ID 同一種格式，後台才能對照。
             && handle.matches('^[0-9a-f]{12}$')
             && handle == data.reporterHandle
@@ -305,7 +476,10 @@ service cloud.firestore {
             && data.rawPacket is bytes
             && data.rawPacket.size() <= 1024
             && (data.announcement == null
-                || (data.announcement is bytes && data.announcement.size() <= 1024));
+                || (data.announcement is bytes && data.announcement.size() <= 1024))
+            // 只有 Administrator 解得開的 Admin Envelope，固定 369 bytes（docs/ADMIN_ENVELOPE_V1.md 第 4、9.1 節）。
+            && data.adminEnvelope is bytes
+            && data.adminEnvelope.size() == 369;
       }
 
       allow read, delete: if isAdmin();
@@ -316,6 +490,95 @@ service cloud.firestore {
       // 會換成新的寫入者。代價是同一秒內送出的第二份回報會被拒；極少見，接受。
       allow update: if validMeshReport(handle)
                     && request.resource.data.reportTime > resource.data.reportTime;
+
+      // mesh_reports/{handle}/task/current（#163、#176、docs/ADMIN_ENVELOPE_V1.md 第 11 節）：
+      // Rescuer 接下、完成或放棄只在 mesh 上看到的 Mutual-aid Task 時寫入的進度，連同按下的
+      // 時間（acceptedAt／doneAt，規則與 health_reports 相同）。
+      // 只有 Administrator 讀得到（管理後台回填 health_reports 時會一併帶入）；其他 Rescuer
+      // 看不到這份進度，App 也不讀取它，直接整份 set() 寫入。
+      match /task/{docId} {
+        function validMeshTask() {
+          let data = request.resource.data;
+          let fields = ['taskStatus', 'helperId', 'reportTime', 'updatedAt', 'acceptedAt', 'doneAt'];
+          return request.auth != null
+              && docId == 'current'
+              && handle.matches('^[0-9a-f]{12}$')
+              && data.keys().hasAll(fields)
+              && data.keys().hasOnly(fields)
+              && data.updatedAt == request.time
+              && data.reportTime is timestamp
+              && data.reportTime <= request.time + duration.value(10, 'm');
+        }
+        function curStatus() { return resource.data.taskStatus; }
+        function newStatus() { return request.resource.data.taskStatus; }
+        function curHelper() { return resource.data.helperId; }
+        function newHelper() { return request.resource.data.helperId; }
+        function curAcceptedAt() { return resource.data.get('acceptedAt', null); }
+        function newAcceptedAt() { return request.resource.data.acceptedAt; }
+        function newDoneAt() { return request.resource.data.doneAt; }
+        // 自己接下：記下接受的時間，還沒有完成的時間。
+        function acceptsNow() {
+          return newStatus() == 'accepted'
+              && newHelper() == request.auth.uid
+              && validTaskTime(newAcceptedAt())
+              && newDoneAt() == null;
+        }
+
+        allow read, delete: if isAdmin();
+        allow create: if validMeshTask() && acceptsNow();
+        allow update: if validMeshTask()
+                      && (
+                           // 同一個 reportTime：狀態機與 health_reports 相同
+                           (request.resource.data.reportTime == resource.data.reportTime
+                            && (
+                                 // 認領：等待中 → 已接受，且只能把自己填為 Helper
+                                 (curStatus() == 'waiting' && acceptsNow())
+                                 // 完成：已接受 → 已完成，限原本的 Helper；接受的時間不能改，
+                                 // 完成的時間不早於它
+                                 || (curStatus() == 'accepted'
+                                     && newStatus() == 'done'
+                                     && curHelper() == request.auth.uid
+                                     && newHelper() == request.auth.uid
+                                     && newAcceptedAt() == curAcceptedAt()
+                                     && validTaskTime(newDoneAt())
+                                     && (curAcceptedAt() == null || newDoneAt() >= curAcceptedAt()))
+                                 // 放棄：已接受 → 等待中，限原本的 Helper，helperId 與兩個時間清為 null
+                                 || (curStatus() == 'accepted'
+                                     && newStatus() == 'waiting'
+                                     && curHelper() == request.auth.uid
+                                     && newHelper() == null
+                                     && newAcceptedAt() == null
+                                     && newDoneAt() == null)
+                               ))
+                           // 較新的 reportTime：只能是自己接下新的回報，而且原本不是別人 accepted 中
+                           || (request.resource.data.reportTime > resource.data.reportTime
+                               && acceptsNow()
+                               && (curStatus() != 'accepted' || curHelper() == request.auth.uid))
+                         );
+      }
+    }
+
+    // mesh_backfills/{reporterHandle}（#166、ADR-0015、docs/ADMIN_ENVELOPE_V1.md 9.3）：
+    // 管理後台處理過哪些 mesh_reports 以及處理結果，避免重複處理並留存稽核紀錄。
+    // 只有 Administrator 能讀寫與刪除。
+    match /mesh_backfills/{handle} {
+      function validMeshBackfill(handle) {
+        let data = request.resource.data;
+        let fields = ['reportTime', 'outcome', 'uid', 'processedAt', 'processedBy'];
+        return handle.matches('^[0-9a-f]{12}$')
+            && data.keys().hasAll(fields)
+            && data.keys().hasOnly(fields)
+            && data.reportTime is timestamp
+            && data.outcome in ['backfilled', 'backend_newer', 'no_key', 'no_account',
+                                'unregistered', 'bad_signature', 'bad_envelope']
+            && (data.uid == null || data.uid is string)
+            && data.processedAt == request.time
+            && data.processedBy == request.auth.uid;
+      }
+
+      allow read: if isAdmin();
+      allow delete: if false;
+      allow create, update: if isAdmin() && validMeshBackfill(handle) && (envelopeTriplet(envelopeGate().reporterUid, handle) || envelopeFailure(handle));
     }
 
     // admin_notices/{messageId}：Administrator 發出的 Admin Notice（docs/ADMIN_NOTICE_V1.md、
@@ -334,6 +597,115 @@ service cloud.firestore {
     //     撈到一堆永不過期的文件。有效期最長 24 小時，多的 1 小時留給簽章時間與寫入時間的差距。
     //
     // 任何登入帳號都能讀：任何登入帳號都可能是 Gateway。
+    function noticeRecordPath(id) { return /databases/$(database)/documents/admin_notice_records/$(id); }
+    function noticeWirePath(id) { return /databases/$(database)/documents/admin_notices/$(id); }
+    function noticeGuardPath(id) { return /databases/$(database)/documents/admin_notice_records/$(id)/replacements/current; }
+    function noticeIdValid(id) { return id is string && id.matches('^[0-9a-f]{16}$') && id != '0000000000000000'; }
+    function noticeHexByte(n) {
+      let h = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'];
+      return h[int(n / 16)] + h[n % 16];
+    }
+    function noticeTimeHex(t) {
+      return noticeHexByte(int(t / 72057594037927936) % 256)
+        + noticeHexByte(int(t / 281474976710656) % 256)
+        + noticeHexByte(int(t / 1099511627776) % 256)
+        + noticeHexByte(int(t / 4294967296) % 256)
+        + noticeHexByte(int(t / 16777216) % 256)
+        + noticeHexByte(int(t / 65536) % 256)
+        + noticeHexByte(int(t / 256) % 256) + noticeHexByte(t % 256);
+    }
+    function noticeHeaderPattern(d, id) {
+      return '01' + (d.kind == 'broadcast' ? '01' : '02')
+        + '01'
+        + (d.level == 'info' ? '01' : d.level == 'important' ? '02' : '03')
+        + id + noticeTimeHex(d.issuedAt.toMillis()) + noticeTimeHex(d.expiresAt.toMillis())
+        + (d.replaces == null ? '0000000000000000' : d.replaces);
+    }
+    function noticeWireMatches(w, d, id) {
+      let header = noticeHeaderPattern(d, id);
+      return w.toHexString().lower().matches('^' + header
+        + (d.kind == 'broadcast'
+           ? d.content.toUtf8().toHexString().lower() + '[0-9a-f]{128}'
+           : '[0-9a-f]{64}0' + string(d.recipientCount)
+             + '[0-9a-f]{' + string(80 * d.recipientCount) + '}[0-9a-f]{24}[0-9a-f]{34,632}[0-9a-f]{128}') + '$');
+    }
+    function noticeRecordBasic(d, id) {
+      return noticeIdValid(id)
+        && d.keys().hasAll(['kind','level','content','issuedAt','expiresAt','replaces','batchId','createdBy','createdAt'])
+        && d.keys().hasOnly(['kind','level','content','issuedAt','expiresAt','replaces','batchId','createdBy','createdAt','recipientUids','recipientHandles','recipientCount','recipientDevices'])
+        && d.kind in ['broadcast','targeted'] && d.level in ['info','important','urgent']
+        && d.content is string && d.content.toUtf8().size() <= 300
+        && d.issuedAt is timestamp && d.expiresAt is timestamp
+        && d.issuedAt.toMillis() >= 0 && d.expiresAt.toMillis() <= 9007199254740991
+        && d.issuedAt <= request.time + duration.value(1,'m')
+        && d.expiresAt > request.time && d.expiresAt > d.issuedAt
+        && d.expiresAt <= d.issuedAt + duration.value(24,'h')
+        && (d.replaces == null || (noticeIdValid(d.replaces) && d.replaces != id))
+        && (d.content != '' || (d.kind == 'broadcast' && d.replaces != null))
+        && noticeIdValid(d.batchId) && d.createdBy == request.auth.uid && d.createdAt == request.time
+        && (d.kind == 'broadcast'
+          ? !d.keys().hasAny(['recipientUids','recipientHandles','recipientCount','recipientDevices'])
+          : d.content != '' && d.recipientCount is int && d.recipientCount >= 1 && d.recipientCount <= 5
+            && d.recipientDevices is list && d.recipientDevices.size() == d.recipientCount
+            && d.recipientUids is list && d.recipientHandles is list);
+    }
+    function noticeBatchValid(d, id) {
+      let first = getAfter(noticeRecordPath(d.batchId)).data;
+      return d.batchId == id || (first.batchId == d.batchId && first.createdAt == request.time
+        && first.createdBy == request.auth.uid && first.kind == d.kind && first.level == d.level
+        && first.content == d.content && first.issuedAt == d.issuedAt
+        && first.expiresAt == d.expiresAt && first.replaces == d.replaces);
+    }
+    function noticeReplacementValid(d, id) {
+      let original = d.replaces == null ? null : get(noticeRecordPath(d.replaces));
+      let guard = d.replaces == null ? null : getAfter(noticeGuardPath(d.replaces));
+      return d.replaces == null || (
+        original != null && original.data.content != ''
+        && d.expiresAt >= original.data.expiresAt
+        && (original.data.kind != 'targeted' || d.content == '' || d.kind == 'targeted')
+        && !exists(noticeGuardPath(d.replaces)) && guard != null
+        && guard.data.createdAt == request.time && guard.data.createdBy == request.auth.uid
+        && guard.data.batchId == d.batchId && id in guard.data.replacementIds);
+    }
+    function pairedWireValid(id) {
+      let d = request.resource.data;
+      let record = getAfter(noticeRecordPath(id));
+      return !exists(noticeRecordPath(id)) && record != null
+        && d.keys().hasAll(['wire','expiresAt','createdAt','createdBy'])
+        && d.keys().hasOnly(['wire','expiresAt','createdAt','createdBy'])
+        && d.wire is bytes && d.wire.size() >= 100 && d.wire.size() <= 661
+        && d.createdBy == request.auth.uid && d.createdAt == request.time
+        && record.data.createdBy == d.createdBy && record.data.createdAt == request.time
+        && record.data.issuedAt is timestamp && record.data.expiresAt is timestamp
+        && d.expiresAt == record.data.expiresAt && noticeWireMatches(d.wire, record.data, id);
+    }
+    function pairedRecordValid(id) {
+      let d = request.resource.data;
+      let wire = getAfter(noticeWirePath(id));
+      return !exists(noticeWirePath(id)) && wire != null
+        && noticeRecordBasic(d, id) && noticeBatchValid(d, id) && noticeReplacementValid(d, id)
+        && wire.data.createdAt == request.time && wire.data.createdBy == request.auth.uid
+        && wire.data.expiresAt == d.expiresAt;
+    }
+    function guardChildValid(original, id, batchId) {
+      let child = getAfter(noticeRecordPath(id));
+      return noticeIdValid(id) && !exists(noticeRecordPath(id)) && child != null
+        && child.data.replaces == original && child.data.batchId == batchId
+        && child.data.createdAt == request.time && child.data.createdBy == request.auth.uid;
+    }
+    function replacementGuardValid(original) {
+      let d = request.resource.data;
+      return noticeIdValid(original)
+        && d.keys().hasAll(['schemaVersion','replacementIds','batchId','createdBy','createdAt'])
+        && d.keys().hasOnly(['schemaVersion','replacementIds','batchId','createdBy','createdAt'])
+        && d.schemaVersion == 1 && d.createdBy == request.auth.uid && d.createdAt == request.time
+        && noticeIdValid(d.batchId) && d.replacementIds is list
+        && d.replacementIds.size() >= 1 && d.replacementIds.size() <= 2
+        && d.replacementIds.toSet().size() == d.replacementIds.size()
+        && guardChildValid(original,d.replacementIds[0],d.batchId)
+        && (d.replacementIds.size() == 1 || guardChildValid(original,d.replacementIds[1],d.batchId));
+    }
+
     match /admin_notices/{messageId} {
       function validAdminNotice(messageId) {
         let data = request.resource.data;
@@ -352,13 +724,13 @@ service cloud.firestore {
       }
 
       allow read: if request.auth != null;
-      allow create: if isAdmin() && validAdminNotice(messageId);
+      allow create: if isAdmin() && productionNoticeEnabled() && pairedWireValid(messageId);
       // 公告一進到 mesh 就收不回來，改文件也改不到已經在傳的副本；更正與撤回只能發一則新的
       // Admin Notice（docs/ADMIN_NOTICE_V1.md「撤回與取代」）。messageId 撞號時 set() 會變成
       // update 而被擋，管理端換一個 messageId 重試。
       allow update: if false;
       // 刪除只是清理 Firestore，不算撤回：Gateway 收到刪除事件時什麼都不做。
-      allow delete: if isAdmin();
+      allow delete: if false;
 
       // receipts/{uid}：定向公告的回條（#143、docs/ADMIN_NOTICE_V1.md「回條」）。收件帳號每個一份，
       // 同一帳號的多台裝置共用，以最後寫入的為準。App 由 Kotlin 端的 Firestore SDK 分兩次 merge 寫入：
@@ -400,8 +772,14 @@ service cloud.firestore {
     // 連 Administrator 也不行，紀錄才能當稽核依據。欄位名稱見 docs/ADMIN_NOTICE_V1.md「Firestore」；
     // 規則刻意不檢查欄位：這份文件只給 Administrator 讀寫，不會流到用戶端。
     match /admin_notice_records/{messageId} {
-      allow read, create: if isAdmin();
+      allow read: if isAdmin();
+      allow create: if isAdmin() && productionNoticeEnabled() && pairedRecordValid(messageId);
       allow update, delete: if false;
+      match /replacements/{lockId} {
+        allow read: if isAdmin();
+        allow create: if lockId == 'current' && isAdmin() && productionNoticeEnabled() && replacementGuardValid(messageId);
+        allow update, delete: if false;
+      }
     }
 
     // mesh_supply_packets/{packetId}：Gateway 代傳上來的物資需求／捐贈（SUPPLY_EXCHANGE 封包，
@@ -459,34 +837,96 @@ service cloud.firestore {
       allow update: if false;
     }
 
+    // supply_counted/{exchangeId}：某一筆物資申請／捐贈「已經計入 supply_items 總量」的標記。
+    // exchangeId 是 supply_requests／supply_pledges 的文件 ID（UUID 去連字號），也是 mesh 物資
+    // 封包裡的 exchangeId，所以申請者本人和代傳的 Gateway 會用到同一份標記。
+    //
+    // 只能建立、不能修改：第二個來計同一筆的人（本人離線佇列晚一步送到，或另一支 Gateway）
+    // 會被擋下，總量因此不會重複加。建立時必須在同一個 batch 把 supply_items 的對應總量加上
+    // 同樣的數量（另一個方向由 supply_items 規則裡的 countedInThisBatch 檢查）。
+    //
+    // 已知限制：伺服器不驗 mesh 簽章，不需要 Firebase 帳號，只要在 mesh 上送出簽章有效的封包，
+    // 就能讓收到的每一支 Gateway 把它計入總量；countedBy 記的是代傳的 Gateway，不是發送者，
+    // 追查要看 mesh_supply_packets 的 originPeerId 與 rawPacket。任何登入帳號也能不寫申請紀錄
+    // 直接計數，且紀錄上的數量與計入的數量沒有綁在一起；聽到別人 exchangeId 的人也可以搶先用
+    // 錯的數量建立標記，讓正確的那筆計不進去。緩解方式為單筆上限（9,999）、Gateway 對同一個
+    // senderPeerID 限流，以及 Administrator 校正總量（詳見 docs/MESH_SUPPLY_PACKETS.md）。
+    match /supply_counted/{exchangeId} {
+      function validCount(exchangeId) {
+        let data = request.resource.data;
+        let fields = ['exchangeId', 'action', 'itemId', 'quantity', 'countedBy', 'countedAt'];
+        let item = /databases/$(database)/documents/supply_items/$(data.itemId);
+        return request.auth != null
+            && data.keys().hasAll(fields)
+            && data.keys().hasOnly(fields)
+            && exchangeId.matches('^[0-9a-f]{32}$')
+            && data.exchangeId == exchangeId
+            && data.action in ['request', 'offer']
+            && data.itemId is string
+            && data.itemId.size() > 0 && data.itemId.size() <= 64
+            && data.quantity is int
+            // 單筆上限與 Kotlin SupplyExchangePacket.MAX_COUNTED_QUANTITY、
+            // Dart SupplyExchangePacket.maxCountedQuantity 一致。
+            && data.quantity > 0 && data.quantity <= 9999
+            && data.countedBy == request.auth.uid
+            && data.countedAt == request.time
+            && exists(item)
+            && getAfter(item).data.get('lastExchangeId', null) == exchangeId;
+      }
+
+      allow read, delete: if isAdmin();
+      allow create: if validCount(exchangeId);
+      allow update: if false;
+    }
+
     // supply_items 是所有使用者共用的型錄；套用欄位限制而非擁有者限制，
     // 讓使用者能在任何物資上登記需求或捐贈，但不能竄改描述欄位。
+    //
+    // 庫存（inventoryQty）、建立型錄與刪除對所有客戶端（含 Administrator）一律關閉，
+    // 只能從後台（Firebase console 或 Admin SDK）異動；需求／捐贈兩個總量可由
+    // Administrator 校正（例如被 mesh 封包灌大，或申請取消後的扣回）。
     match /supply_items/{docId} {
       allow read: if request.auth != null;
 
-      // 客戶端在型錄為空時寫入固定種子；不可藉由種子資料偽造需求或捐贈總量。
-      allow create: if request.auth != null
-                    && request.resource.data.keys().hasOnly(
-                         ['name', 'unit', 'category', 'inventoryQty',
-                          'totalRequestedQty', 'totalPledgedQty'])
-                    && request.resource.data.keys().hasAll(
-                         ['name', 'unit', 'category', 'inventoryQty',
-                          'totalRequestedQty', 'totalPledgedQty'])
-                    && request.resource.data.name is string
-                    && request.resource.data.unit is string
-                    && request.resource.data.category is string
-                    && isNonNegativeInt(request.resource.data.inventoryQty)
-                    && request.resource.data.totalRequestedQty == 0
-                    && request.resource.data.totalPledgedQty == 0;
+      allow create: if false;
 
-      // 需求／捐贈登記會以 increment 更新共用計數；其餘欄位及負數計數不可寫入。
+      // 需求／捐贈總量（totalRequestedQty／totalPledgedQty）只能隨一份 supply_counted 標記一起
+      // 增加：同一個 batch 裡建立 supply_counted/{lastExchangeId}，且加的數量等於標記上的數量。
+      // 一筆申請可能由申請者本人（有網路時）或任何一支收到 mesh 封包的 Gateway 來計，標記
+      // 只能建立一次，所以不論誰先來，同一筆只會加一次（docs/MESH_SUPPLY_PACKETS.md）。
+      // 從 Firebase console 建立的品項可能沒有 totalRequestedQty／totalPledgedQty，新舊兩側都
+      // 以 0 為預設值，並要求兩個新值都是整數（避免總量被寫成浮點數）。
+      function countedInThisBatch(itemId) {
+        let exchangeId = request.resource.data.get('lastExchangeId', null);
+        let marker = /databases/$(database)/documents/supply_counted/$(exchangeId);
+        let counted = getAfter(marker).data;
+        let newRequested = request.resource.data.get('totalRequestedQty', 0);
+        let newPledged = request.resource.data.get('totalPledgedQty', 0);
+        let requested = newRequested - resource.data.get('totalRequestedQty', 0);
+        let pledged = newPledged - resource.data.get('totalPledgedQty', 0);
+        return exchangeId is string
+            && !exists(marker)
+            && existsAfter(marker)
+            && newRequested is int
+            && newPledged is int
+            && counted.itemId == itemId
+            && ((counted.action == 'request' && requested == counted.quantity && pledged == 0)
+                || (counted.action == 'offer' && pledged == counted.quantity && requested == 0));
+      }
+
       allow update: if request.auth != null
                     && request.resource.data.diff(resource.data)
                          .affectedKeys().hasOnly(
-                           ['inventoryQty', 'totalRequestedQty', 'totalPledgedQty'])
-                    && isNonNegativeInt(request.resource.data.inventoryQty)
-                    && isNonNegativeInt(request.resource.data.totalRequestedQty)
-                    && isNonNegativeInt(request.resource.data.totalPledgedQty);
+                           ['totalRequestedQty', 'totalPledgedQty', 'lastExchangeId'])
+                    && countedInThisBatch(docId);
+
+      // Administrator 可直接將兩個總量校正成非負整數（被 mesh 封包灌大、申請取消後的扣回）。
+      // 庫存（inventoryQty）與其他型錄欄位不在允許清單內，仍只能從後台修改。
+      allow update: if isAdmin()
+                    && request.resource.data.diff(resource.data)
+                         .affectedKeys().hasOnly(['totalRequestedQty', 'totalPledgedQty'])
+                    && isNonNegativeInt(request.resource.data.get('totalRequestedQty', 0))
+                    && isNonNegativeInt(request.resource.data.get('totalPledgedQty', 0));
 
       allow delete: if false;
     }
@@ -547,6 +987,7 @@ service cloud.firestore {
                     && request.resource.data.pledgedAt is timestamp;
 
       allow update: if isOwner(resource.data.userId)
+          && !exists(/databases/$(database)/documents/supply_pledge_receipts/$(pledgeId))
                     && request.resource.data.userId == resource.data.userId
                     && request.resource.data.itemId == resource.data.itemId
                     && request.resource.data.diff(resource.data)
@@ -559,35 +1000,8 @@ service cloud.firestore {
                     && request.resource.data.status in
                          ['pledged', 'delivered', 'cancelled'];
 
-      allow delete: if isOwner(resource.data.userId);
-    }
-
-    // 舊版 pledges 路徑保留既有擁有者保護，避免影響尚未遷移的資料。
-    match /pledges/{docId} {
-      allow read: if request.auth != null;
-
-      allow create: if request.auth != null
-                    && request.resource.data.userId == request.auth.uid
-                    && request.resource.data.keys().hasOnly(
-                         ['userId', 'userName', 'itemId', 'itemName',
-                          'unit', 'quantity', 'status', 'pledgedAt'])
-                    && request.resource.data.keys().hasAll(
-                         ['userId', 'itemId', 'quantity', 'status'])
-                    && request.resource.data.itemId is string
-                    && request.resource.data.status is string
-                    && request.resource.data.quantity is int
-                    && request.resource.data.quantity > 0;
-
-      // 只有擁有者能改自己的認領，且不得把文件「轉手」給別人或換成別的物資。
-      allow update: if request.auth != null
-                    && resource.data.userId == request.auth.uid
-                    && request.resource.data.userId == resource.data.userId
-                    && request.resource.data.itemId == resource.data.itemId
-                    && request.resource.data.quantity is int
-                    && request.resource.data.quantity > 0;
-
-      allow delete: if request.auth != null
-                    && resource.data.userId == request.auth.uid;
+      allow delete: if isOwner(resource.data.userId)
+          && !exists(/databases/$(database)/documents/supply_pledge_receipts/$(pledgeId));
     }
   }
 }

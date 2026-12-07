@@ -1,10 +1,14 @@
 package com.bitchat.android.service
 
 import android.os.Build
+import com.bitchat.android.protocol.AdminEnvelope
+import com.bitchat.android.protocol.AdminEnvelopeFields
 import com.bitchat.android.protocol.BitchatPacket
 import com.bitchat.android.protocol.HealthReportPayload
 import com.bitchat.android.protocol.ReportLocation
 import com.bitchat.android.protocol.HealthStatus
+import com.bitchat.android.testsupport.TestAdminEnvelopeOpener
+import com.bitchat.android.testsupport.hex
 import com.bitchat.android.util.AppConstants
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +63,21 @@ class StandingReportRebroadcasterTest {
         val experiment = report(HealthStatus.SEVERE, sos = false, at = base, reporterHandle = "ee0000000003")
 
         assertTrue(StandingHealthReport.next(experiment, base) is StandingHealthReport.Idle)
+    }
+
+    @Test
+    fun `a version-3 report is not standing and is never re-sent`() {
+        val v3Payload = byteArrayOf(
+            0x03,
+            0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(), 0x01, 0x23, 0x45,
+            0x02,
+            0x01,
+            0x65, 0x53, 0xF1.toByte(), 0x00
+        )
+        val v3Packet = HealthReportBroadcast.packet(myPeerID, v3Payload, timestamp = base).copy(signature = SIGNATURE)
+
+        assertTrue(!StandingHealthReport.isStanding(v3Packet))
+        assertTrue(StandingHealthReport.next(v3Packet, base) is StandingHealthReport.Idle)
     }
 
     @Test
@@ -121,15 +140,30 @@ class StandingReportRebroadcasterTest {
     }
 
     @Test
-    fun `every re-send carries the same Broadcast Tier bytes`() = runTest {
-        val original = report(HealthStatus.UNDECLARED, sos = true, at = base - interval)
+    fun `every re-send carries the same version-4 payload including sealed Admin Envelope`() = runTest {
+        val sealedEnvelope = AdminEnvelope.seal(
+            fields = AdminEnvelopeFields(uid = "uid-standing", name = "王小明", phone = "0912345678"),
+            reporterHandle = hex(handle),
+            keyTable = TestAdminEnvelopeOpener.TEST_KEY_TABLE_1
+        )
+        val original = report(HealthStatus.UNDECLARED, sos = true, at = base - interval, adminEnvelope = sealedEnvelope)
         val mesh = FakeMesh(this, original)
         mesh.start()
 
         advanceTimeBy(2 * interval + 1)
 
         assertEquals(3, mesh.payloads.size)
-        mesh.payloads.forEach { assertArrayEquals(original.payload.copyOfRange(1, original.payload.size), it) }
+        val expected = original.payload.copyOfRange(1, original.payload.size)
+        mesh.payloads.forEach { resent ->
+            assertEquals(HealthReportPayload.VERSION.toByte(), resent[0])
+            assertEquals(HealthReportPayload.MAX_ENCODED_SIZE, resent.size)
+            assertArrayEquals(expected, resent)
+            val decoded = HealthReportPayload.decode(resent)!!
+            assertArrayEquals(sealedEnvelope, decoded.adminEnvelope)
+            val opened = TestAdminEnvelopeOpener.open(decoded.adminEnvelope, hex(handle))
+            assertEquals("uid-standing", opened.uid)
+            assertEquals("王小明", opened.name)
+        }
     }
 
     @Test
@@ -246,10 +280,18 @@ class StandingReportRebroadcasterTest {
         status: HealthStatus,
         sos: Boolean,
         at: Long,
-        reporterHandle: String = handle
+        reporterHandle: String = handle,
+        adminEnvelope: ByteArray = HealthReportPayload.noKeyAdminEnvelope()
     ): BitchatPacket {
         // reportTime is when the Reporter made the statement; re-sends never change it
-        val payload = HealthReportPayload(reporterHandle, status, ReportLocation(250_330_000, 1_215_654_000), reportTimeMillis = at, sos = sos).encode()
+        val payload = HealthReportPayload(
+            reporterHandle,
+            status,
+            ReportLocation(250_330_000, 1_215_654_000),
+            reportTimeMillis = at,
+            sos = sos,
+            adminEnvelope = adminEnvelope
+        ).encode()
         return HealthReportBroadcast.packet(myPeerID, payload, timestamp = at).copy(signature = SIGNATURE)
     }
 

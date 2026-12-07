@@ -1,5 +1,9 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_ui/models/field_caps.dart';
 import 'package:flutter_ui/models/health_report.dart';
+import 'package:flutter_ui/models/health_survey.dart';
 
 HealthReport _report({DateTime? reportTime, String? description, bool sos = false}) => HealthReport(
       reporterId: 'uid-1',
@@ -129,6 +133,47 @@ void main() {
       expect(detailOnly.medicalInfo, isNull);
       expect(both.phone, '0912345678');
       expect(both.emergencyContactRelation, '父親');
+    });
+
+    test('超長欄位在 UTF-8 字元邊界截斷後寫進 Detail Tier 與 Sensitive Tier（ADR-0015）', () {
+      final report = HealthReport(
+        reporterId: 'uid-1',
+        name: 'a王小明王大明王', // 1 + 21 = 22 bytes → 上限 18 → 'a王小明王大' (16B)
+        area: '😀' * 10, // 40 bytes → 上限 30 → 7 個 emoji (28B)，不切斷 surrogate pair
+        status: '輕傷',
+        reportTime: DateTime.utc(2026, 9, 28, 12),
+        phone: '0912-345-678-901234', // 19B → 16B
+        medicalInfo: 'ab${'病' * 25}', // 77B → 上限 60 → 'ab' + 19 個「病」(59B)
+        emergencyContactName: '一二三四五六七', // 21B → 18B
+        emergencyContactPhone: '0987-654-321-012345', // 19B → 16B
+        emergencyContactRelation: 'a親戚朋友同學', // 19B → 上限 12 → 'a親戚朋' (10B)
+        survey: HealthSurvey(notes: '  ${'說' * 26}  '), // trim 後 78B → 75B
+      );
+
+      final detail = report.toDetailJson();
+      final sensitive = report.toSensitiveJson();
+
+      expect(detail['name'], 'a王小明王大');
+      expect(detail['area'], '😀' * 7);
+      expect(sensitive['phone'], '0912-345-678-901');
+      expect(sensitive['medicalInfo'], 'ab${'病' * 19}');
+      expect(sensitive['emergencyContactName'], '一二三四五六');
+      expect(sensitive['emergencyContactPhone'], '0987-654-321-012');
+      expect(sensitive['emergencyContactRelation'], 'a親戚朋');
+      expect((sensitive['surveySensitive'] as Map)['notes'], '說' * 25);
+
+      expect(utf8.encode(detail['name'] as String).length, lessThanOrEqualTo(FieldCaps.name));
+      expect(utf8.encode(detail['area'] as String).length, lessThanOrEqualTo(FieldCaps.area));
+      expect(utf8.encode(sensitive['phone'] as String).length, lessThanOrEqualTo(FieldCaps.phone));
+      expect(utf8.encode(sensitive['medicalInfo'] as String).length, lessThanOrEqualTo(FieldCaps.medicalInfo));
+      expect(utf8.encode(sensitive['emergencyContactName'] as String).length,
+          lessThanOrEqualTo(FieldCaps.emergencyContactName));
+      expect(utf8.encode(sensitive['emergencyContactPhone'] as String).length,
+          lessThanOrEqualTo(FieldCaps.emergencyContactPhone));
+      expect(utf8.encode(sensitive['emergencyContactRelation'] as String).length,
+          lessThanOrEqualTo(FieldCaps.emergencyContactRelation));
+      expect(utf8.encode((sensitive['surveySensitive'] as Map)['notes'] as String).length,
+          lessThanOrEqualTo(FieldCaps.notes));
     });
   });
 

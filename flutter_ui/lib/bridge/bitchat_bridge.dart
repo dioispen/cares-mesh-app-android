@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 
+import '../models/admin_envelope_fields.dart';
+
 /// 聊天 method 名稱，對應 Kotlin `ChatBridge` 的 companion 常數（命名規則 `chat_<動詞><受詞>`）。
 abstract final class ChatMethods {
   static const sendMessage = 'chat_sendMessage';
@@ -377,12 +379,14 @@ class BitchatBridge {
     await _method.invokeMethod<void>(ChatMethods.clearSuggestions);
   }
 
-  /// 經 BLE mesh 廣播一份 Health Report 的 Broadcast Tier。
+  /// 經 BLE mesh 廣播一份 Health Report（Broadcast Tier ＋ 加密給 Administrator 的 Admin Envelope，
+  /// ADR-0015、docs/ADMIN_ENVELOPE_V1.md 第 5、7.1 節）。
   ///
-  /// 只帶 Broadcast Tier 的欄位：[reporterHandle]、[status]（中文 label）、[sos]、[reportTime]，
-  /// 以及精確的 [lat]/[lng]（與 Detail Tier 同一份，ADR-0008）。姓名、電話、血型、自由文字等
-  /// Detail Tier 欄位不會、也不該進入廣播（見 ADR-0003）。「未宣告」只能和 [sos] 一起送，「安全」
-  /// 不能帶 [sos]（ADR-0004），否則原生回 [HealthReportErrors.invalidFormat]。
+  /// Broadcast Tier 包含 [reporterHandle]、[status]（中文 label）、[sos]、[reportTime] 與精確的
+  /// [lat]/[lng]（與 Detail Tier 同一份，ADR-0008）；[adminEnvelope] 則是 uid、Detail Tier 與
+  /// Sensitive Tier 的明文欄位，交由 Kotlin 依上限截斷、編碼並以 Administrator 公鑰加密接在尾端
+  /// （轉送的手機解不開）。「未宣告」只能和 [sos] 一起送，「安全」不能帶 [sos]（ADR-0004），
+  /// 否則原生回 [HealthReportErrors.invalidFormat]。
   ///
   /// [reportTime] 必須是寫進後端的同一個時間：互助任務以座標與時間比對後端與 mesh 上的同一份
   /// Health Report（ADR-0010）。線路上只留到秒。
@@ -397,6 +401,7 @@ class BitchatBridge {
     required double? lng,
     required bool sos,
     required DateTime reportTime,
+    required AdminEnvelopeFields adminEnvelope,
   }) =>
       _method.invokeMethod<void>('sendHealthReport', <String, dynamic>{
         'reporterHandle': reporterHandle,
@@ -405,6 +410,7 @@ class BitchatBridge {
         'lng': lng,
         'sos': sos,
         'reportTimeMs': reportTime.millisecondsSinceEpoch,
+        'adminEnvelope': adminEnvelope.toBridgeMap(),
       });
 
   /// 經 BLE mesh 廣播一筆物資需求（[action] 為 `request`）或捐贈（`offer`）。

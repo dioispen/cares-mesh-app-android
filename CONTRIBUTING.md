@@ -1,7 +1,7 @@
 # 開發規範
 
 本檔案定義本專題的分支策略與 commit 規範（[PLAN.md](docs/PLAN.md) 的 R9）。
-架構細節與程式碼風格見 [AGENTS.md](AGENTS.md)；領域用詞見 [CONTEXT.md](CONTEXT.md)。
+架構細節與程式碼風格見 [AGENTS.md](AGENTS.md)；領域用詞見 [GLOSSARY.md](GLOSSARY.md)。
 
 ---
 
@@ -83,7 +83,7 @@ repo admin 在緊急情況下可 bypass 保護規則 — 這是逃生口，不�
 ### 語言
 
 - Title 與 description **一律使用繁體中文**。
-- 例外一：[CONTEXT.md](CONTEXT.md) 定義的領域語彙（Health Report、Status、Reporter、Broadcast Tier、Detail Tier、Severity、Severity Inflation、Relay Decision）**維持原文**，不翻譯、不改寫，以免與 CONTEXT.md 的 _Avoid_ 清單衝突。
+- 例外一：[GLOSSARY.md](GLOSSARY.md) 定義的領域語彙（Health Report、Status、Reporter、Broadcast Tier、Detail Tier、Severity、Severity Inflation、Relay Decision）**維持原文**，不翻譯、不改寫，以免與 GLOSSARY.md 的 _Avoid_ 清單衝突。
 - 例外二：技術識別字（類別名、檔名、指令、type prefix）保留原文。
 
 ### 寫法

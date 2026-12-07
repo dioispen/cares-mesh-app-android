@@ -17,8 +17,14 @@ class InMemoryHealthReportStore implements HealthReportStore {
   /// 每次寫入給的錯誤，例如規則擋下；null 表示寫入成功。
   Object? writeError;
 
+  /// 開著時 [readCachedOwnReport] 拋出這個錯誤，用來驗證本機快取失敗時不擋 SOS。
+  Object? cacheReadError;
+
   /// 依發出順序記下每一份寫進 `health_reports` 的欄位。
   final List<Map<String, Object?>> detailWrites = [];
+
+  /// 依發出順序記下每一份寫進 `health_report_sensitive` 的欄位與是否 merge。
+  final List<({Map<String, Object?> data, bool merge})> sensitiveWrites = [];
 
   /// 開著時寫入留在本機，要等 [releaseAcks] 才算伺服器確認。
   bool holdAcks = false;
@@ -77,6 +83,17 @@ class InMemoryHealthReportStore implements HealthReportStore {
   }
 
   @override
+  Future<({Map<String, dynamic>? detail, Map<String, dynamic>? sensitive})> readCachedOwnReport(String uid) async {
+    final error = cacheReadError;
+    if (error != null) throw error;
+    if (unreadable) return (detail: null, sensitive: null);
+    return (
+      detail: detail.isEmpty ? null : Map.of(detail),
+      sensitive: sensitive.isEmpty ? null : Map.of(sensitive),
+    );
+  }
+
+  @override
   Stream<Map<String, dynamic>?> watchOwnDetail(String uid) => _detailSnapshots.stream;
 
   @override
@@ -89,6 +106,7 @@ class InMemoryHealthReportStore implements HealthReportStore {
     final error = writeError;
     if (error != null) return Future.error(error);
     detailWrites.add(detail);
+    sensitiveWrites.add((data: Map.of(sensitive), merge: mergeSensitive));
     this.detail = {...this.detail, ...detail};
     this.sensitive = mergeSensitive ? {...this.sensitive, ...sensitive} : Map.of(sensitive);
     if (!holdAcks) return Future.value();

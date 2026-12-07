@@ -1,6 +1,6 @@
 # Health Report 採分層揭露
 
-> **後端的分級見 [ADR-0005](0005-detail-tier-for-all-sensitive-tier-for-helping-verified-rescuers.md)**：Firestore 上的 Detail Tier（姓名、居住區域、傷勢細項、精確座標）對所有登入帳號公開，電話、血型、病史與緊急聯絡人另外列為 Sensitive Tier。**位置見 [ADR-0008](0008-broadcast-tier-carries-precise-location.md)**：Broadcast Tier 與 Detail Tier 共用同一份精確座標。
+> **後端的分級見 [ADR-0005](0005-detail-tier-for-all-sensitive-tier-for-helping-verified-rescuers.md)**：Firestore 上的 Detail Tier（姓名、居住區域、傷勢細項、精確座標）對所有登入帳號公開，電話、血型、病史與緊急聯絡人另外列為 Sensitive Tier。**位置見 [ADR-0008](0008-broadcast-tier-carries-precise-location.md)**：Broadcast Tier 與 Detail Tier 共用同一份精確座標。**Admin Envelope 見 [ADR-0015](0015-health-report-carries-admin-envelope.md)**：每份 Health Report 另帶一份加密給 Administrator 的 uid、Detail Tier 與 Sensitive Tier，payload 從約 21 bytes 變成 390 bytes，改變了下文實驗 5 比較的封包大小；A2 仍未實作，Admin Envelope 不取代它。
 
 原本的做法是把姓名、手機、血型、狀態、補充說明與精確經緯度包成單一明文結構，廣播給藍牙範圍內的所有裝置。我們把它拆成兩層：
 
